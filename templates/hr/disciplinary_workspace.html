@@ -1,0 +1,164 @@
+{% extends "base.html" %}
+{% block title %}{% if is_new %}New Disciplinary Case{% else %}{{ case.reference|default:"Draft case" }} · Employee Disciplinary{% endif %}{% endblock %}
+{% block page_title %}{% if is_new %}New Employee Disciplinary{% else %}Employee Disciplinary · {{ case.reference|default:"Draft" }}{% endif %}{% endblock %}
+{% block content %}
+<section class="disciplinary-workspace">
+  <header class="disciplinary-hero disciplinary-hero--{% if is_new %}draft{% else %}{{ case.status }}{% endif %}">
+    <div class="disciplinary-hero__glow" aria-hidden="true"></div>
+    <div class="disciplinary-hero__main">
+      <div class="disciplinary-avatar" aria-hidden="true">{% if is_new %}HR{% else %}{{ case.employee.name|slice:":1"|upper }}{% endif %}</div>
+      <div>
+        <p class="eyebrow">Employee relations · Disciplinary workspace</p>
+        {% if is_new %}
+          <h2>Open a new disciplinary case</h2>
+          <p>Start with the employee, stage, incident date, and reason. The history and lifecycle workspace opens after save.</p>
+        {% else %}
+          <h2>{{ case.employee.name }} <small>· {{ case.employee.employee_id }}</small></h2>
+          <p>{{ case.stage|default:"Stage not selected" }} · {{ case.incident_date|date:"d M Y" }} · {{ case.company.name }}</p>
+        {% endif %}
+      </div>
+    </div>
+    <div class="disciplinary-hero__actions">
+      {% if not is_new %}{% include "core/_record_navigator.html" %}<span class="disciplinary-state disciplinary-state--{{ case.status }}">{{ case.get_status_display }}</span>{% else %}<span class="disciplinary-state disciplinary-state--draft">Not saved</span>{% endif %}
+      <a class="btn btn-secondary" href="{% url 'entity_list' 'employee-disciplinary' %}">Back to cases</a>
+    </div>
+  </header>
+
+  {% if not is_new %}
+  <ol class="disciplinary-statusline" aria-label="Disciplinary lifecycle">
+    {% for step in status_steps %}
+      <li class="disciplinary-statusline__step is-{{ step.state }}"><span>{{ forloop.counter }}</span><strong>{{ step.label }}</strong></li>
+    {% endfor %}
+  </ol>
+  {% endif %}
+
+  <nav class="disciplinary-tabs" aria-label="Disciplinary detail sections">
+    {% for key, label in tabs %}
+      {% if is_new %}<span class="{% if key == 'case' %}active{% endif %}">{{ label }}</span>{% else %}<a href="?tab={{ key }}" class="{% if active_tab == key %}active{% endif %}">{{ label }}</a>{% endif %}
+    {% endfor %}
+  </nav>
+
+  {% if active_tab == 'case' %}
+  <div class="disciplinary-layout">
+    <section class="panel disciplinary-panel">
+      <header class="panel-head">
+        <div><p class="eyebrow">Case information</p><h2>{% if is_new %}Draft setup{% else %}Reason & employee context{% endif %}</h2></div>
+        {% if not is_new %}<span class="status">{% if can_edit_case %}Draft editable{% else %}Lifecycle locked{% endif %}</span>{% endif %}
+      </header>
+      {% if is_new or can_edit_case %}
+      <form method="post" class="disciplinary-form">
+        {% csrf_token %}{% if not is_new %}<input type="hidden" name="workspace_action" value="save_case">{% endif %}
+        {% if case_form.non_field_errors %}<div class="message error">{{ case_form.non_field_errors }}</div>{% endif %}
+        <div class="disciplinary-form__grid">
+          {% for field in case_form %}
+          <div class="field {% if field.field.widget.input_type == 'checkbox' %}field-checkbox disciplinary-form__wide{% endif %}">
+            <label for="{{ field.id_for_label }}">{{ field.label }}{% if field.field.required %}<span class="required">*</span>{% endif %}</label>
+            {{ field }}{% if field.help_text %}<small>{{ field.help_text }}</small>{% endif %}
+            {% for error in field.errors %}<p class="field-error">{{ error }}</p>{% endfor %}
+          </div>
+          {% endfor %}
+        </div>
+        <div class="form-actions"><button class="btn btn-primary" type="submit">{% if is_new %}Create draft case{% else %}Save draft changes{% endif %}</button></div>
+      </form>
+      {% else %}
+      <dl class="disciplinary-facts">
+        <div><dt>Disciplinary number</dt><dd>{{ case.reference }}</dd></div>
+        <div><dt>Employee</dt><dd>{{ case.employee }} </dd></div>
+        <div><dt>Department</dt><dd>{{ case.employee.department_record|default:case.employee.department|default:"—" }}</dd></div>
+        <div><dt>Job position</dt><dd>{{ case.employee.job_position|default:case.employee.position|default:"—" }}</dd></div>
+        <div><dt>Stage</dt><dd><span class="disciplinary-level">L{{ case.stage.sequence }}</span> {{ case.stage.name }}</dd></div>
+        <div><dt>Disciplined date</dt><dd>{{ case.incident_date|date:"d M Y" }}</dd></div>
+        <div class="disciplinary-facts__wide"><dt>Reason of disciplinary</dt><dd>{{ case.violation|linebreaksbr }}</dd></div>
+        <div class="disciplinary-facts__wide"><dt>Management action / notes</dt><dd>{{ case.action_taken|default:"—"|linebreaksbr }}</dd></div>
+        {% if case.notes %}<div class="disciplinary-facts__wide"><dt>Internal notes</dt><dd>{{ case.notes|linebreaksbr }}</dd></div>{% endif %}
+      </dl>
+      {% endif %}
+    </section>
+
+    <aside class="disciplinary-sidebar">
+      <section class="panel disciplinary-panel disciplinary-validity">
+        <div class="disciplinary-validity__head"><div><p class="eyebrow">Validity pulse</p><h2>{{ progress.label }}</h2></div><span>{{ progress.percentage }}%</span></div>
+        <div class="disciplinary-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="{{ progress.percentage }}"><i style="width: {{ progress.percentage }}%"></i></div>
+        <div class="disciplinary-metrics">
+          <div><span>Issued</span><strong>{{ case.incident_date|date:"d M Y"|default:"After save" }}</strong></div>
+          <div><span>Valid until</span><strong>{{ case.expiry_date|date:"d M Y"|default:"After confirmation" }}</strong></div>
+          <div><span>Stage level</span><strong>{% if case.stage %}{{ case.stage.sequence }} · {{ case.stage.name }}{% else %}Not selected{% endif %}</strong></div>
+        </div>
+      </section>
+
+      {% if not is_new %}
+      <section class="panel disciplinary-panel disciplinary-actions">
+        <p class="eyebrow">Lifecycle actions</p><h2>What happens next?</h2>
+        {% if can_confirm %}
+        <p class="muted">Confirmation allocates the official number, calculates validity, and supersedes any lower On Going stage.</p>
+        <form method="post" data-confirm-action="Confirm this disciplinary case?">
+          {% csrf_token %}<input type="hidden" name="workspace_action" value="confirm_case"><button class="btn btn-primary btn-block" type="submit">Confirm & start validity</button>
+        </form>
+        {% elif can_cancel %}
+        <details class="disciplinary-cancel-drawer">
+          <summary>Cancel On Going case</summary>
+          <form method="post">
+            {% csrf_token %}<input type="hidden" name="workspace_action" value="cancel_case">
+            <div class="field"><label for="cancel-reason">Cancellation reason<span class="required">*</span></label><textarea class="form-control" id="cancel-reason" name="cancel_reason" rows="4" required></textarea><small>A valid superseded stage will be restored automatically.</small></div>
+            <button class="btn btn-danger btn-block" type="submit">Yes, cancel case</button>
+          </form>
+        </details>
+        {% else %}<p class="disciplinary-locked-note">This record is retained as immutable employee-relations history.</p>{% endif %}
+      </section>
+      {% endif %}
+
+      {% if case.cancel_reason %}
+      <section class="panel disciplinary-panel disciplinary-callout disciplinary-callout--danger"><p class="eyebrow">Cancellation</p><strong>{{ case.cancel_reason }}</strong><span>{{ case.cancelled_by }} · {{ case.cancelled_at|date:"d M Y H:i" }}</span></section>
+      {% elif case.superseded_by %}
+      <section class="panel disciplinary-panel disciplinary-callout"><p class="eyebrow">Superseded</p><strong>Replaced by {{ case.superseded_by.reference }}</strong><span>{{ case.superseded_by.stage }}</span></section>
+      {% endif %}
+    </aside>
+  </div>
+
+  {% elif active_tab == 'history' %}
+  <div class="disciplinary-layout">
+    <section class="panel disciplinary-panel">
+      <header class="panel-head"><div><p class="eyebrow">Cross-case context</p><h2>{{ case.employee.name }}'s disciplinary history</h2><p>Newest records first, bounded to the latest 100 cases.</p></div><span class="disciplinary-count">{{ employee_cases|length }} prior</span></header>
+      <div class="disciplinary-timeline">
+        {% for item in employee_cases %}
+        <article><span class="disciplinary-timeline__dot disciplinary-timeline__dot--{{ item.status }}"></span><div><header><strong>{{ item.reference|default:"Draft" }}</strong><span class="disciplinary-state disciplinary-state--{{ item.status }}">{{ item.get_status_display }}</span></header><p>{{ item.violation }}</p><small>{{ item.incident_date|date:"d M Y" }} · {% if item.stage %}L{{ item.stage.sequence }} {{ item.stage.name }}{% else %}No stage{% endif %}{% if item.expiry_date %} · valid until {{ item.expiry_date|date:"d M Y" }}{% endif %}</small></div><a href="{% url 'entity_edit' 'employee-disciplinary' item.pk %}">Open</a></article>
+        {% empty %}<div class="disciplinary-empty"><span>✓</span><h3>No prior disciplinary case</h3><p>This is the first retained case for this employee.</p></div>{% endfor %}
+      </div>
+    </section>
+    <aside class="panel disciplinary-panel"><p class="eyebrow">Current case events</p><h2>Transition snapshots</h2><div class="disciplinary-event-list">{% for event in transition_history %}<div><span class="disciplinary-event-icon">{{ forloop.revcounter }}</span><p><strong>{{ event.get_status_display }}</strong><small>{{ event.created_at|date:"d M Y H:i" }} · {{ event.actor|default:"System" }}</small></p></div>{% empty %}<p class="muted">Snapshots start when the draft is confirmed.</p>{% endfor %}</div></aside>
+  </div>
+
+  {% elif active_tab == 'letter' %}
+  <div class="disciplinary-letter-layout">
+    <section class="disciplinary-letter panel" id="disciplinary-letter-preview">
+      <div class="disciplinary-letter__brand"><div><span>{{ case.company.code }}</span><strong>{{ case.company.name }}</strong></div><button type="button" class="btn btn-secondary" data-print-letter>Print preview</button></div>
+      <p class="eyebrow">Rendered letter preview</p><h2>{{ subject }}</h2><div class="disciplinary-letter__rule"></div><div class="disciplinary-letter__body">{{ letter_body|linebreaks }}</div>
+      <footer><span>{{ case.reference }}</span><span>Stage {{ case.stage.sequence }} · {{ case.stage.name }}</span></footer>
+    </section>
+    <aside class="panel disciplinary-panel"><p class="eyebrow">Safe template variables</p><h2>Available placeholders</h2><p class="muted">Configure the letter on the Disciplinary Stage. Unknown variables remain visible instead of executing template code.</p><div class="disciplinary-variable-cloud">{% for variable in letter_variables %}<button type="button" data-copy-variable="{{ variable }}" title="Copy variable">&#123;&#123;{{ variable }}&#125;&#125;</button>{% endfor %}</div><p class="disciplinary-copy-feedback" aria-live="polite"></p></aside>
+  </div>
+
+  {% else %}
+  <section class="panel disciplinary-panel">
+    <header class="panel-head"><div><p class="eyebrow">Immutable activity</p><h2>Disciplinary audit trail</h2></div><span class="disciplinary-count">{{ audits|length }} events</span></header>
+    <div class="table-wrap"><table><thead><tr><th>Time</th><th>Action</th><th>State change</th><th>Actor</th><th>Details</th></tr></thead><tbody>{% for audit in audits %}<tr><td>{{ audit.occurred_at|date:"d M Y H:i" }}</td><td><strong>{{ audit.action|title }}</strong></td><td>{{ audit.previous_status|default:"—" }} → {{ audit.new_status|default:"—" }}</td><td>{{ audit.actor }}</td><td><code>{{ audit.details }}</code></td></tr>{% empty %}<tr><td colspan="5" class="empty">No audit activity has been retained yet.</td></tr>{% endfor %}</tbody></table></div>
+  </section>
+  {% endif %}
+</section>
+<script>
+document.querySelectorAll('[data-confirm-action]').forEach(function (form) {
+  form.addEventListener('submit', function (event) { if (!window.confirm(form.dataset.confirmAction)) event.preventDefault(); });
+});
+document.querySelectorAll('[data-copy-variable]').forEach(function (button) {
+  button.addEventListener('click', function () {
+    var value = String.fromCharCode(123, 123) + button.dataset.copyVariable + String.fromCharCode(125, 125);
+    navigator.clipboard.writeText(value).then(function () {
+      var feedback = document.querySelector('.disciplinary-copy-feedback');
+      if (feedback) feedback.textContent = value + ' copied';
+    });
+  });
+});
+var printButton = document.querySelector('[data-print-letter]');
+if (printButton) printButton.addEventListener('click', function () { window.print(); });
+</script>
+{% endblock %}

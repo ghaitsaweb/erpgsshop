@@ -157,7 +157,7 @@ def apply_approval_lifecycle(target, action, actor, reason=""):
     if label == "gsshop_hr.employeechangerequest":
         from modules.hr.change_requests import transition_employee_change_request
 
-        return transition_employee_change_request(target, action, actor)
+        return transition_employee_change_request(target, action, actor, reason=reason)
     if label == "gsshop_hr.attendancechangerequest":
         from modules.hr.attendance_changes import transition_attendance_change_request
 
@@ -188,7 +188,7 @@ def apply_approval_result(target, action, actor, reason=""):
     if label == "gsshop_hr.employeechangerequest":
         from modules.hr.change_requests import transition_employee_change_request
 
-        transition_employee_change_request(target, action, actor)
+        transition_employee_change_request(target, action, actor, reason=reason)
         return target
     if label == "gsshop_hr.attendancechangerequest":
         from modules.hr.attendance_changes import transition_attendance_change_request

@@ -32,7 +32,7 @@ CHANGE_REQUEST_TRANSITIONS = {
     "submit": ("draft", "submitted"),
     "approve": ("submitted", "approved"),
     "reject": ("submitted", "rejected"),
-    "cancel": ("draft", "cancelled"),
+    "cancel": (("draft", "submitted"), "cancelled"),
 }
 
 
@@ -422,15 +422,21 @@ def _apply_relation_history(change_request, histories):
 
 
 @transaction.atomic
-def transition_employee_change_request(change_request, action, actor):
+def transition_employee_change_request(change_request, action, actor, *, reason=""):
     """Transition a locked request and apply its values exactly on approval.
 
     The caller scopes the request by the actor's access rights. Both the request
     and its employee are locked so a concurrent approval cannot apply stale data.
     """
     transition = CHANGE_REQUEST_TRANSITIONS.get(action)
-    if transition is None or change_request.status != transition[0]:
+    allowed_statuses = () if transition is None else transition[0]
+    if isinstance(allowed_statuses, str):
+        allowed_statuses = (allowed_statuses,)
+    if transition is None or change_request.status not in allowed_statuses:
         raise ValidationError("That employee change action is not available for the current status.")
+    normalized_reason = (reason or "").strip()
+    if action == "reject" and not normalized_reason:
+        raise ValidationError("Enter a rejection reason.")
 
     employee = None
     if action in {"submit", "approve"}:
@@ -470,6 +476,8 @@ def transition_employee_change_request(change_request, action, actor):
             ]
         )
         change_request.submitted_at = timezone.now()
+        change_request.requester = actor
+        change_request.rejection_reason = ""
 
     if action == "approve":
         if change_request.effective_date > timezone.localdate():
@@ -539,11 +547,17 @@ def transition_employee_change_request(change_request, action, actor):
     change_request.status = transition[1]
     update_fields = ["status", "updated_at"]
     if action == "submit":
-        update_fields.append("submitted_at")
+        update_fields.extend(["submitted_at", "requester", "rejection_reason"])
     if action in {"approve", "reject"}:
         change_request.approver = actor
         update_fields.append("approver")
     if action == "approve":
         update_fields.append("approved_at")
+    if action == "reject":
+        change_request.rejection_reason = normalized_reason
+        update_fields.append("rejection_reason")
+    if action == "cancel":
+        change_request.cancelled_at = timezone.now()
+        update_fields.append("cancelled_at")
     change_request.save(update_fields=update_fields)
     return change_request

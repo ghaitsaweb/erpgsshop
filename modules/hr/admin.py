@@ -21,8 +21,15 @@ for model in [
     hr_models.CompanyHoliday,
     hr_models.EmployeeChangeRequest,
     hr_models.EmployeeDisciplinary,
+    hr_models.EmployeeDisciplinaryHistory,
+    hr_models.EmployeeDisciplinarySequence,
     hr_models.EmployeeChecklist,
     hr_models.RawAttendance,
+    hr_models.AttendanceStatusDefinition,
+    hr_models.AttendanceFormulaRule,
+    hr_models.AttendanceCalculation,
+    hr_models.AttendanceStatusLine,
+    hr_models.AttendanceIntegrityCase,
     hr_models.Shift,
     hr_models.WorkSchedule,
     hr_models.ScheduleAssignment,
@@ -64,6 +71,7 @@ for model in [
     hr_models.ContractAttachment,
     hr_models.DisciplinaryStage,
     hr_models.AttendanceChangeRequest,
+    hr_models.AttendanceChangeRequestLine,
     hr_models.LiveTrackingSession,
     hr_models.AttendanceRecompute,
     hr_models.LeaveStructure,
@@ -87,6 +95,9 @@ for model in [
     hr_models.HRAnnouncement,
     hr_models.ContractAllowanceHistory,
     hr_models.EmployeeDocumentBulkUpload,
+    hr_models.EmployeeDocumentBulkUploadLine,
+    hr_models.EmployeeDocumentNotification,
+    hr_models.EmployeeDocumentSequence,
     hr_models.AttendanceRecomputeTransaction,
     hr_models.LeaveBulkOperation,
     hr_models.EmployeeLoanOffer,
@@ -112,12 +123,23 @@ class EmployeeDocumentAdmin(admin.ModelAdmin):
     def has_change_permission(self, request, obj=None):
         return (
             self._is_hr_reviewer(request)
-            and (obj is None or obj.status == hr_models.EmployeeDocument.Status.DRAFT)
+            and (
+                obj is None
+                or obj.status in {
+                    hr_models.EmployeeDocument.Status.DRAFT,
+                    hr_models.EmployeeDocument.Status.ACTIVE,
+                }
+            )
             and super().has_change_permission(request, obj)
         )
 
     def get_readonly_fields(self, request, obj=None):
-        return ("status", "verified", "version", "parent_document", "replaced_by")
+        return (
+            "company", "document_code", "category", "department", "job_position",
+            "status", "document_status", "compliance_status", "is_compliant",
+            "verified", "version", "parent_document", "is_latest_version", "replaced_by",
+            "expiry_window_start", "next_notification_date", "last_notification_date",
+        )
 
     def has_delete_permission(self, request, obj=None):
         return False

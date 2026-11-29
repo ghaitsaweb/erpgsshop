@@ -58,6 +58,7 @@ SELF_SERVICE_VIEW_MODELS = {
     "employeerelation",
     "scheduleexchange",
     "attendancechangerequest",
+    "attendancechangerequestline",
     "livetrackingsession",
     "leaveopeningbalance",
     "leavemovement",
@@ -75,6 +76,8 @@ SELF_SERVICE_VIEW_MODELS = {
     "employeedocumenthistory",
     "employeeloanoffer",
     "facerecognitionprofile",
+    "attendancecalculation",
+    "attendancestatusline",
 }
 SELF_SERVICE_REQUEST_MODELS = {
     "leaverequest",
@@ -93,6 +96,7 @@ SELF_SERVICE_REQUEST_MODELS = {
     "expenseclaim",
     "scheduleexchange",
     "attendancechangerequest",
+    "attendancechangerequestline",
     "leaveencashment",
     "employeeloanrequest",
     "trainingrequest",

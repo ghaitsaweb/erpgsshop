@@ -15,7 +15,7 @@ def _authorize(document, actor):
     if actor.is_superuser:
         return
     if not actor.groups.filter(name__in=FULL_HR_GROUPS).exists():
-        raise ValidationError("Only an HR manager can verify employee documents.")
+        raise ValidationError("Only an HR manager can manage employee documents.")
     if document.employee.company_id not in access_scope(actor)[0]:
         raise ValidationError("The document is outside your company scope.")
 
@@ -64,7 +64,11 @@ def transition_employee_document(record, action, actor, *, replacement_document_
         document.status = EmployeeDocument.Status.EXPIRED
         update_fields = ["status", "updated_at"]
     elif action == "replace":
-        if document.status != EmployeeDocument.Status.ACTIVE or document.replaced_by_id:
+        if (
+            document.status != EmployeeDocument.Status.ACTIVE
+            or document.replaced_by_id
+            or not document.is_latest_version
+        ):
             raise ValidationError("Only an active latest document can be replaced.")
         if document.document_type.allow_multiple_versions:
             raise ValidationError("This document type allows independent versions; verify the new draft directly.")
@@ -95,9 +99,14 @@ def transition_employee_document(record, action, actor, *, replacement_document_
             raise ValidationError("The replacement requires an expiry date.")
         replacement.status = EmployeeDocument.Status.ACTIVE
         replacement.verified = True
+        replacement.active = True
+        replacement.is_latest_version = True
         replacement.parent_document = document
         replacement.version = document.version + 1
-        replacement.save(update_fields=["status", "verified", "parent_document", "version", "updated_at"])
+        replacement.save(update_fields=[
+            "status", "verified", "active", "is_latest_version",
+            "parent_document", "version", "updated_at",
+        ])
         EmployeeDocumentHistory.objects.create(
             document=replacement,
             action="replacement_verified",
@@ -107,39 +116,21 @@ def transition_employee_document(record, action, actor, *, replacement_document_
             note=f"Replaces document {document.pk}",
         )
         document.status = EmployeeDocument.Status.REPLACED
+        document.is_latest_version = False
         document.replaced_by = replacement
-        update_fields = ["status", "replaced_by", "updated_at"]
+        update_fields = ["status", "is_latest_version", "replaced_by", "updated_at"]
     elif action == "archive":
         if document.status == EmployeeDocument.Status.ARCHIVED:
             raise ValidationError("The document is already archived.")
         document.status = EmployeeDocument.Status.ARCHIVED
-        update_fields = ["status", "updated_at"]
+        document.active = False
+        update_fields = ["status", "active", "updated_at"]
     elif action == "unarchive":
         if document.status != EmployeeDocument.Status.ARCHIVED:
             raise ValidationError("Only an archived document can be restored.")
-        archived_from = document.history.filter(action="archive").order_by("-pk").values_list(
-            "previous_status", flat=True
-        ).first()
-        if archived_from not in {
-            EmployeeDocument.Status.DRAFT, EmployeeDocument.Status.ACTIVE,
-            EmployeeDocument.Status.EXPIRED, EmployeeDocument.Status.REPLACED,
-        }:
-            raise ValidationError("The archived document has no valid previous state.")
-        restored_status = archived_from
-        if archived_from == EmployeeDocument.Status.ACTIVE and (
-            document.expiry_date and document.expiry_date <= timezone.localdate()
-        ):
-            restored_status = EmployeeDocument.Status.EXPIRED
-        if restored_status == EmployeeDocument.Status.ACTIVE and not document.document_type.allow_multiple_versions:
-            if EmployeeDocument.objects.filter(
-                employee_id=document.employee_id,
-                document_type_id=document.document_type_id,
-                status=EmployeeDocument.Status.ACTIVE,
-                verified=True,
-            ).exclude(pk=document.pk).exists():
-                raise ValidationError("Another active version must be archived before restoring this document.")
-        document.status = restored_status
-        update_fields = ["status", "updated_at"]
+        document.status = EmployeeDocument.Status.ACTIVE
+        document.active = True
+        update_fields = ["status", "active", "updated_at"]
     else:
         raise ValidationError("Unsupported document lifecycle action.")
     document.save(update_fields=update_fields)
@@ -170,11 +161,32 @@ def _expire_employee_document_batch(*, today, batch_size):
         if not document_ids:
             return 0
         now = timezone.now()
+        due_rows = list(
+            EmployeeDocument.objects.filter(pk__in=document_ids)
+            .values_list("pk", "document_type__mandatory")
+        )
         changed = EmployeeDocument.objects.filter(
             pk__in=document_ids, status=EmployeeDocument.Status.ACTIVE
-        ).update(status=EmployeeDocument.Status.EXPIRED, updated_at=now)
+        ).update(
+            status=EmployeeDocument.Status.EXPIRED,
+            active=False,
+            document_status=EmployeeDocument.DocumentStatus.EXPIRED,
+            updated_at=now,
+        )
         if changed != len(document_ids):
             raise ValidationError("A document changed while the expiry batch was running.")
+        mandatory_ids = [document_id for document_id, mandatory in due_rows if mandatory]
+        optional_ids = [document_id for document_id, mandatory in due_rows if not mandatory]
+        if mandatory_ids:
+            EmployeeDocument.objects.filter(pk__in=mandatory_ids).update(
+                is_compliant=False,
+                compliance_status=EmployeeDocument.ComplianceStatus.NON_COMPLIANT,
+            )
+        if optional_ids:
+            EmployeeDocument.objects.filter(pk__in=optional_ids).update(
+                is_compliant=True,
+                compliance_status=EmployeeDocument.ComplianceStatus.NOT_REQUIRED,
+            )
         EmployeeDocumentHistory.objects.bulk_create([
             EmployeeDocumentHistory(
                 document_id=document_id,
@@ -203,3 +215,36 @@ def expire_employee_documents(*, today=None, batch_size=500, max_batches=20):
         if not changed:
             break
     return touched
+
+
+@transaction.atomic
+def refresh_employee_document_compliance(*, after_id=0, batch_size=500, today=None):
+    """Refresh one deterministic dashboard page without loading full history."""
+    if not 1 <= batch_size <= 1000:
+        raise ValueError("batch_size must be between 1 and 1000")
+    today = today or timezone.localdate()
+    documents = list(
+        EmployeeDocument.objects.select_for_update(of=("self",))
+        .filter(pk__gt=after_id)
+        .select_related("employee", "document_type")
+        .order_by("pk")[:batch_size]
+    )
+    if not documents:
+        return {"updated": 0, "next_cursor": after_id, "complete": True}
+    for document in documents:
+        document._sync_parity_fields(today=today)
+        document.updated_at = timezone.now()
+    EmployeeDocument.objects.bulk_update(
+        documents,
+        [
+            "company", "name", "category", "department", "job_position",
+            "document_status", "compliance_status", "is_compliant",
+            "expiry_window_start", "next_notification_date", "updated_at",
+        ],
+        batch_size=500,
+    )
+    return {
+        "updated": len(documents),
+        "next_cursor": documents[-1].pk,
+        "complete": len(documents) < batch_size,
+    }

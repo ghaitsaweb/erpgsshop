@@ -1,11 +1,12 @@
 from decimal import Decimal, ROUND_HALF_UP
+from datetime import timedelta
 import re
 import uuid
 
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.core.validators import MaxValueValidator, MinValueValidator
-from django.db import models
+from django.db import models, transaction
 from django.utils import timezone
 
 from core.models import Company, Employee, TimeStampedModel
@@ -46,21 +47,51 @@ class EmploymentContract(TimeStampedModel):
         INTERN = "intern", "Intern"
 
     class Status(models.TextChoices):
-        DRAFT = "draft", "Draft"
+        DRAFT = "draft", "New"
         SUBMITTED = "submitted", "Submitted for Approval"
-        ACTIVE = "active", "Active"
+        ACTIVE = "active", "Running"
         REJECTED = "rejected", "Rejected"
         CANCELLED = "cancelled", "Cancelled"
         EXPIRED = "expired", "Expired"
         TERMINATED = "terminated", "Terminated"
 
+    class SchedulePay(models.TextChoices):
+        MONTHLY = "monthly", "Monthly"
+        QUARTERLY = "quarterly", "Quarterly"
+        SEMI_ANNUALLY = "semi_annually", "Semi-Annually"
+        ANNUALLY = "annually", "Annually"
+        WEEKLY = "weekly", "Weekly"
+
     employee = models.ForeignKey(Employee, on_delete=models.PROTECT, related_name="contracts")
+    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="employment_contracts")
+    department = models.ForeignKey(
+        "Department", on_delete=models.SET_NULL, blank=True, null=True, related_name="employment_contracts"
+    )
+    job_position = models.ForeignKey(
+        "JobPosition", on_delete=models.SET_NULL, blank=True, null=True, related_name="employment_contracts"
+    )
+    branch = models.ForeignKey(
+        "organization.Branch", on_delete=models.SET_NULL, blank=True, null=True, related_name="employment_contracts"
+    )
+    manager = models.ForeignKey(
+        Employee, on_delete=models.SET_NULL, blank=True, null=True, related_name="managed_employment_contracts"
+    )
+    work_location = models.ForeignKey(
+        "WorkLocation", on_delete=models.SET_NULL, blank=True, null=True, related_name="employment_contracts"
+    )
     salary_package = models.ForeignKey(
         "SalaryPackage",
         on_delete=models.SET_NULL,
         blank=True,
         null=True,
         related_name="contracts",
+    )
+    pesangon_package = models.ForeignKey(
+        "SalaryPackage",
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="pesangon_contracts",
     )
     letter_template = models.ForeignKey(
         "ContractLetterTemplate",
@@ -69,17 +100,56 @@ class EmploymentContract(TimeStampedModel):
         null=True,
         related_name="contracts",
     )
-    number = models.CharField(max_length=40, unique=True)
+    number = models.CharField(max_length=40, unique=True, blank=True)
     contract_type = models.CharField(max_length=20, choices=ContractType.choices)
+    contract_type_record = models.ForeignKey(
+        "ContractType", on_delete=models.PROTECT, blank=True, null=True, related_name="contracts"
+    )
     start_date = models.DateField()
     end_date = models.DateField(blank=True, null=True)
+    first_contract_date = models.DateField(blank=True, null=True, editable=False)
+    currency = models.CharField(max_length=3, default="IDR")
     base_salary = models.DecimalField(max_digits=18, decimal_places=2, default=0)
     daily_wage = models.DecimalField(max_digits=18, decimal_places=2, blank=True, null=True)
+    hourly_wage = models.DecimalField(max_digits=18, decimal_places=2, blank=True, null=True)
+    arrears_date = models.DateField("Rapel date", blank=True, null=True)
+    promotion_date = models.DateField(blank=True, null=True)
+    schedule_pay = models.CharField(max_length=20, choices=SchedulePay.choices, blank=True)
+    previous_contract = models.ForeignKey(
+        "self", on_delete=models.SET_NULL, blank=True, null=True, related_name="replacement_contracts"
+    )
+    career_transition_request = models.OneToOneField(
+        "CareerTransitionRequest",
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="replacement_contract",
+    )
     status = models.CharField(max_length=16, choices=Status.choices, default=Status.DRAFT)
     notes = models.TextField(blank=True)
 
     class Meta:
         ordering = ["-start_date", "number"]
+        indexes = [
+            models.Index(fields=["company", "status", "end_date"], name="hr_contract_company_exp_idx"),
+            models.Index(fields=["employee", "status", "start_date"], name="hr_contract_employee_idx"),
+            models.Index(fields=["branch", "status", "start_date"], name="hr_contract_branch_idx"),
+        ]
+
+    def apply_employee_defaults(self):
+        if not self.employee_id:
+            return
+        employee = self.employee
+        self.company_id = employee.company_id
+        self.department_id = self.department_id or employee.department_record_id
+        self.job_position_id = self.job_position_id or employee.job_position_id
+        self.branch_id = self.branch_id or employee.branch_id
+        self.manager_id = self.manager_id or employee.supervisor_id
+        self.work_location_id = self.work_location_id or employee.work_location_id
+        self.currency = self.currency or employee.company.currency
+        if not self.base_salary and employee.grade_id and employee.grade.maximum_salary is not None:
+            self.base_salary = employee.grade.maximum_salary
+        self.first_contract_date = self.start_date
 
     def clean(self):
         super().clean()
@@ -92,11 +162,64 @@ class EmploymentContract(TimeStampedModel):
             errors["base_salary"] = "Base salary cannot be negative."
         if self.daily_wage is not None and self.daily_wage < 0:
             errors["daily_wage"] = "Daily wage cannot be negative."
+        if self.hourly_wage is not None and self.hourly_wage < 0:
+            errors["hourly_wage"] = "Hourly wage cannot be negative."
+        if self.employee_id:
+            employee_company_id = self.employee.company_id
+            if self.company_id and self.company_id != employee_company_id:
+                errors["company"] = "The contract company must match the employee company."
+            for field_name, label in (
+                ("department", "Department"),
+                ("job_position", "Job position"),
+                ("branch", "Branch"),
+                ("manager", "Manager"),
+                ("work_location", "Work location"),
+            ):
+                related_id = getattr(self, f"{field_name}_id")
+                if related_id and getattr(self, field_name).company_id != employee_company_id:
+                    errors[field_name] = f"{label} must belong to the employee company."
+            if self.manager_id and self.manager_id == self.employee_id:
+                errors["manager"] = "An employee cannot be their own contract manager."
+            if self.job_position_id and self.department_id:
+                position_department_id = self.job_position.department_id
+                if position_department_id and position_department_id != self.department_id:
+                    errors["job_position"] = "Job position must belong to the selected department."
+            grade = self.employee.grade
+            if grade:
+                if grade.minimum_salary is not None and self.base_salary < grade.minimum_salary:
+                    errors["base_salary"] = (
+                        f"Wage cannot be lower than the Minimum Salary for employee grade "
+                        f"{grade.name} ({grade.minimum_salary:,.2f})."
+                    )
+                if grade.maximum_salary is not None and self.base_salary > grade.maximum_salary:
+                    errors["base_salary"] = (
+                        f"Wage cannot exceed the Maximum Salary for employee grade "
+                        f"{grade.name} ({grade.maximum_salary:,.2f})."
+                    )
+            if self.status != self.Status.EXPIRED:
+                current_contracts = EmploymentContract.objects.filter(
+                    employee_id=self.employee_id,
+                    status__in=[self.Status.DRAFT, self.Status.SUBMITTED, self.Status.ACTIVE],
+                ).exclude(pk=self.pk)
+                if self.previous_contract_id:
+                    current_contracts = current_contracts.exclude(pk=self.previous_contract_id)
+                if current_contracts.exists():
+                    errors["employee"] = "This employee already has an active contract."
         if self.salary_package_id and self.employee_id:
             if self.salary_package.company_id != self.employee.company_id:
                 errors["salary_package"] = "The salary package must belong to the employee company."
             if not self.salary_package.active:
                 errors["salary_package"] = "Select an active salary package."
+        if self.pesangon_package_id and self.employee_id:
+            if self.pesangon_package.company_id != self.employee.company_id:
+                errors["pesangon_package"] = "The pesangon package must belong to the employee company."
+            if not self.pesangon_package.active:
+                errors["pesangon_package"] = "Select an active pesangon package."
+        if self.contract_type_record_id and self.employee_id:
+            if self.contract_type_record.company_id != self.employee.company_id:
+                errors["contract_type_record"] = "The contract type must belong to the employee company."
+            elif not self.contract_type_record.active:
+                errors["contract_type_record"] = "Select an active contract type."
         if self.letter_template_id and self.employee_id:
             if self.letter_template.company_id != self.employee.company_id:
                 errors["letter_template"] = "The letter template must belong to the employee company."
@@ -105,8 +228,54 @@ class EmploymentContract(TimeStampedModel):
         if errors:
             raise ValidationError(errors)
 
+    @property
+    def reference(self):
+        return f"Contract - {self.employee.name}" if self.employee_id else "Contract"
+
+    @property
+    def total_allowance(self):
+        return self.allowance_lines.filter(active=True).aggregate(total=models.Sum("amount"))["total"] or Decimal("0.00")
+
+    @property
+    def overtime_hourly_rate(self):
+        included = self.overtime_components.filter(
+            active=True,
+            status="included",
+        ).aggregate(total=models.Sum("source_amount"))["total"] or Decimal("0.00")
+        return (included / Decimal("173")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+    def save(self, *args, **kwargs):
+        self.apply_employee_defaults()
+        if not self.number:
+            from .contracts import allocate_contract_number
+
+            self.number = allocate_contract_number(self.company_id)
+        super().save(*args, **kwargs)
+        if self.branch_id and self.employee_id:
+            Employee.objects.filter(pk=self.employee_id).exclude(branch_id=self.branch_id).update(branch_id=self.branch_id)
+
+    def delete(self, *args, **kwargs):
+        if self.status != self.Status.DRAFT:
+            raise ValidationError("Only a New contract can be deleted.")
+        return super().delete(*args, **kwargs)
+
     def __str__(self):
         return self.number
+
+
+class EmploymentContractSequence(TimeStampedModel):
+    company = models.ForeignKey(Company, on_delete=models.CASCADE, related_name="employment_contract_sequences")
+    year = models.PositiveIntegerField()
+    next_number = models.PositiveIntegerField(default=1)
+
+    class Meta:
+        ordering = ["company__code", "year"]
+        constraints = [
+            models.UniqueConstraint(fields=["company", "year"], name="unique_employment_contract_sequence")
+        ]
+
+    def __str__(self):
+        return f"{self.company.code}/{self.year} → {self.next_number}"
 
 
 class LeaveRequest(TimeStampedModel):
@@ -344,6 +513,8 @@ class EmployeeGrade(TimeStampedModel):
     code = models.CharField(max_length=30)
     name = models.CharField(max_length=100)
     rank = models.PositiveIntegerField(default=1)
+    minimum_salary = models.DecimalField(max_digits=18, decimal_places=2, blank=True, null=True)
+    maximum_salary = models.DecimalField(max_digits=18, decimal_places=2, blank=True, null=True)
     active = models.BooleanField(default=True)
 
     class Meta:
@@ -352,6 +523,15 @@ class EmployeeGrade(TimeStampedModel):
 
     def __str__(self):
         return f"{self.code} - {self.name}"
+
+    def clean(self):
+        super().clean()
+        if (
+            self.minimum_salary is not None
+            and self.maximum_salary is not None
+            and self.maximum_salary < self.minimum_salary
+        ):
+            raise ValidationError({"maximum_salary": "Maximum salary must be greater than or equal to minimum salary."})
 
 
 class Skill(TimeStampedModel):
@@ -370,20 +550,69 @@ class Skill(TimeStampedModel):
 
 
 class DocumentType(TimeStampedModel):
+    class Category(models.TextChoices):
+        IDENTITY = "identity", "Identity Document"
+        LEGAL = "legal", "Legal Document"
+        TAX = "tax", "Tax Document"
+        EMPLOYMENT = "employment", "Employment Document"
+        MEDICAL = "medical", "Medical Document"
+
+    class NotifyFrequency(models.TextChoices):
+        WEEKLY = "weekly", "Weekly"
+        MONTHLY = "monthly", "Monthly"
+
     company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="employee_document_types")
     code = models.CharField(max_length=30)
     name = models.CharField(max_length=100)
+    category = models.CharField(max_length=20, choices=Category.choices, blank=True)
     mandatory = models.BooleanField(default=False)
     has_expiry = models.BooleanField(default=False)
+    expiry_notification_days = models.PositiveIntegerField(blank=True, null=True)
+    notify_frequency = models.CharField(max_length=12, choices=NotifyFrequency.choices, blank=True)
+    notify_employee = models.BooleanField(default=False)
+    notify_manager = models.BooleanField(default=False)
+    notified_employees = models.ManyToManyField(
+        Employee,
+        blank=True,
+        related_name="document_notification_types",
+    )
     allow_multiple_versions = models.BooleanField(default=False)
     active = models.BooleanField(default=True)
 
     class Meta:
         ordering = ["name"]
-        constraints = [models.UniqueConstraint(fields=["company", "code"], name="unique_document_type_code_per_company")]
+        constraints = [
+            models.UniqueConstraint(fields=["company", "code"], name="unique_document_type_code_per_company"),
+            models.UniqueConstraint(fields=["company", "name"], name="unique_document_type_name_per_company"),
+        ]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.has_expiry:
+            if not self.expiry_notification_days:
+                errors["expiry_notification_days"] = "Notify Before (Days) is required and must be greater than 0."
+            if not self.notify_frequency:
+                errors["notify_frequency"] = "Notify Frequency is required."
+        if errors:
+            raise ValidationError(errors)
 
     def __str__(self):
         return f"{self.code} - {self.name}"
+
+
+class EmployeeDocumentSequence(TimeStampedModel):
+    """Company-scoped HMX DOC sequence, locked during exact-record creation."""
+
+    company = models.OneToOneField(
+        Company,
+        on_delete=models.CASCADE,
+        related_name="employee_document_sequence",
+    )
+    next_number = models.PositiveBigIntegerField(default=1)
+
+    def __str__(self):
+        return f"{self.company} - {self.next_number}"
 
 
 class HRYear(TimeStampedModel):
@@ -424,6 +653,14 @@ class CompanyHoliday(TimeStampedModel):
 
 class EmployeeChangeRequest(TimeStampedModel):
     employee = models.ForeignKey(Employee, on_delete=models.PROTECT, related_name="change_requests")
+    requester = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="requested_employee_changes",
+        editable=False,
+    )
     field_name = models.CharField(max_length=80, blank=True)
     current_value = models.TextField(blank=True)
     requested_value = models.TextField(blank=True)
@@ -436,6 +673,8 @@ class EmployeeChangeRequest(TimeStampedModel):
     approver = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, blank=True, null=True, related_name="employee_change_approvals")
     submitted_at = models.DateTimeField(blank=True, null=True, editable=False)
     approved_at = models.DateTimeField(blank=True, null=True, editable=False)
+    cancelled_at = models.DateTimeField(blank=True, null=True, editable=False)
+    rejection_reason = models.TextField(blank=True, editable=False)
 
     class Meta:
         ordering = ["-created_at"]
@@ -761,9 +1000,45 @@ class EmployeeDocument(TimeStampedModel):
         REPLACED = "replaced", "Replaced"
         ARCHIVED = "archived", "Archived"
 
+    class DocumentStatus(models.TextChoices):
+        VALID = "valid", "Active & Valid"
+        EXPIRING = "expiring", "Expiring Soon"
+        EXPIRED = "expired", "Expired"
+        ARCHIVED = "archived", "Archived"
+
+    class ComplianceStatus(models.TextChoices):
+        COMPLIANT = "compliant", "Compliant"
+        NON_COMPLIANT = "non_compliant", "Non-Compliant"
+        NOT_REQUIRED = "not_required", "Not Required"
+
+    company = models.ForeignKey(
+        Company,
+        on_delete=models.PROTECT,
+        related_name="employee_documents",
+        editable=False,
+    )
     employee = models.ForeignKey(Employee, on_delete=models.PROTECT, related_name="documents")
     document_type = models.ForeignKey(DocumentType, on_delete=models.PROTECT, related_name="employee_documents")
+    name = models.CharField(max_length=255, blank=True)
+    document_code = models.CharField(max_length=50, blank=True, editable=False)
     document_number = models.CharField(max_length=80, blank=True)
+    category = models.CharField(max_length=20, blank=True, editable=False)
+    department = models.ForeignKey(
+        Department,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="employee_documents",
+        editable=False,
+    )
+    job_position = models.ForeignKey(
+        "JobPosition",
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="employee_documents",
+        editable=False,
+    )
     version = models.PositiveIntegerField(default=1, editable=False)
     parent_document = models.ForeignKey(
         "self", on_delete=models.PROTECT, blank=True, null=True,
@@ -775,8 +1050,27 @@ class EmployeeDocument(TimeStampedModel):
     attachment_name = models.CharField(max_length=255, blank=True, editable=False)
     attachment_content_type = models.CharField(max_length=120, blank=True, editable=False)
     attachment_content = models.BinaryField(blank=True, null=True, editable=False)
-    verified = models.BooleanField(default=False)
-    status = models.CharField(max_length=16, choices=Status.choices, default=Status.DRAFT)
+    attachment_checksum = models.CharField(max_length=64, blank=True, editable=False)
+    verified = models.BooleanField(default=True)
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.ACTIVE)
+    document_status = models.CharField(
+        max_length=16,
+        choices=DocumentStatus.choices,
+        default=DocumentStatus.VALID,
+        editable=False,
+    )
+    compliance_status = models.CharField(
+        max_length=20,
+        choices=ComplianceStatus.choices,
+        default=ComplianceStatus.NOT_REQUIRED,
+        editable=False,
+    )
+    is_compliant = models.BooleanField(default=True, editable=False)
+    expiry_window_start = models.DateField(blank=True, null=True, editable=False)
+    next_notification_date = models.DateField(blank=True, null=True, editable=False)
+    last_notification_date = models.DateField(blank=True, null=True, editable=False)
+    is_latest_version = models.BooleanField(default=True, editable=False)
+    active = models.BooleanField(default=True)
     replaced_by = models.ForeignKey(
         "self",
         on_delete=models.SET_NULL,
@@ -790,10 +1084,80 @@ class EmployeeDocument(TimeStampedModel):
         ordering = ["employee__name", "document_type__name"]
         indexes = [
             models.Index(fields=["status", "expiry_date", "id"], name="hr_document_expiry_idx"),
+            models.Index(
+                fields=["company", "active", "document_status", "expiry_date", "id"],
+                name="hr_document_compliance_idx",
+            ),
         ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["company", "document_code"],
+                condition=~models.Q(document_code=""),
+                name="unique_employee_document_code_company",
+            ),
+            models.UniqueConstraint(
+                fields=["employee", "document_type", "attachment_checksum"],
+                condition=~models.Q(attachment_checksum=""),
+                name="unique_employee_document_content",
+            ),
+        ]
+
+    @property
+    def days_to_expiry(self):
+        if not self.expiry_date:
+            return None
+        return (self.expiry_date - timezone.localdate()).days
+
+    def _sync_parity_fields(self, *, today=None):
+        today = today or timezone.localdate()
+        if self.employee_id:
+            self.company_id = self.employee.company_id
+            self.department_id = self.employee.department_record_id
+            self.job_position_id = self.employee.job_position_id
+        if self.document_type_id:
+            self.category = self.document_type.category
+            if not self.name and self.employee_id:
+                self.name = f"{self.employee.name} - {self.document_type.name}"
+            if self.expiry_date and self.document_type.expiry_notification_days:
+                self.expiry_window_start = self.expiry_date - timedelta(
+                    days=self.document_type.expiry_notification_days
+                )
+                if self.last_notification_date is None:
+                    self.next_notification_date = self.expiry_window_start
+            else:
+                self.expiry_window_start = None
+                self.next_notification_date = None
+
+        if self.status == self.Status.ARCHIVED or not self.active:
+            self.document_status = self.DocumentStatus.ARCHIVED
+        elif self.status == self.Status.EXPIRED or (self.expiry_date and self.expiry_date < today):
+            self.document_status = self.DocumentStatus.EXPIRED
+        elif (
+            self.status == self.Status.ACTIVE
+            and self.expiry_date
+            and self.document_type_id
+            and (self.expiry_date - today).days <= (self.document_type.expiry_notification_days or 0)
+        ):
+            self.document_status = self.DocumentStatus.EXPIRING
+        else:
+            self.document_status = self.DocumentStatus.VALID
+
+        if self.document_type_id and not self.document_type.mandatory:
+            self.is_compliant = True
+            self.compliance_status = self.ComplianceStatus.NOT_REQUIRED
+        elif self.status == self.Status.ACTIVE and self.document_status in {
+            self.DocumentStatus.VALID,
+            self.DocumentStatus.EXPIRING,
+        }:
+            self.is_compliant = True
+            self.compliance_status = self.ComplianceStatus.COMPLIANT
+        else:
+            self.is_compliant = False
+            self.compliance_status = self.ComplianceStatus.NON_COMPLIANT
 
     def clean(self):
         super().clean()
+        self._sync_parity_fields()
         if self.employee_id and self.document_type_id and self.employee.company_id != self.document_type.company_id:
             raise ValidationError({"document_type": "The document type must belong to the employee company."})
         if self.issued_date and self.issued_date > timezone.localdate():
@@ -803,25 +1167,141 @@ class EmployeeDocument(TimeStampedModel):
         if self.document_type_id and self.document_type.has_expiry and not self.expiry_date:
             raise ValidationError({"expiry_date": "This document type requires an expiry date."})
 
+    def save(self, *args, **kwargs):
+        self._sync_parity_fields()
+        update_fields = kwargs.get("update_fields")
+        parity_fields = {
+            "company", "name", "category", "department", "job_position",
+            "document_status", "compliance_status", "is_compliant",
+            "expiry_window_start", "next_notification_date", "active",
+        }
+        if update_fields:
+            kwargs["update_fields"] = set(update_fields) | parity_fields
+        if self._state.adding:
+            with transaction.atomic():
+                Employee.objects.select_for_update().get(pk=self.employee_id)
+                Company.objects.select_for_update().get(pk=self.company_id)
+                if not self.document_code:
+                    sequence, _created = EmployeeDocumentSequence.objects.get_or_create(company_id=self.company_id)
+                    number = sequence.next_number
+                    sequence.next_number += 1
+                    sequence.save(update_fields=["next_number", "updated_at"])
+                    now = timezone.localdate()
+                    self.document_code = f"DOC/EMP/{now.year:04d}/{now.month:02d}/{number:03d}"
+                previous = None
+                if not self.document_type.allow_multiple_versions:
+                    previous = (
+                        EmployeeDocument.objects.select_for_update(of=("self",))
+                        .filter(
+                            employee_id=self.employee_id,
+                            document_type_id=self.document_type_id,
+                            active=True,
+                            is_latest_version=True,
+                        )
+                        .order_by("-version", "-pk")
+                        .first()
+                    )
+                replaces_previous = bool(previous and (self.attachment_name or self.attachment_url))
+                if previous:
+                    self.parent_document = previous
+                    self.version = previous.version + 1
+                    self.name = f"{previous.employee.name} - {previous.document_type.name} v.{self.version}"
+                    self.is_latest_version = replaces_previous
+                saved = super().save(*args, **kwargs)
+                if replaces_previous:
+                    EmployeeDocument.objects.filter(pk=previous.pk).update(
+                        status=self.Status.REPLACED,
+                        document_status=self.DocumentStatus.VALID,
+                        is_compliant=not previous.document_type.mandatory,
+                        compliance_status=(
+                            self.ComplianceStatus.NOT_REQUIRED
+                            if not previous.document_type.mandatory
+                            else self.ComplianceStatus.NON_COMPLIANT
+                        ),
+                        is_latest_version=False,
+                        replaced_by_id=self.pk,
+                        updated_at=timezone.now(),
+                    )
+                    EmployeeDocumentHistory.objects.create(
+                        document=previous,
+                        action="replace",
+                        previous_status=self.Status.ACTIVE,
+                        new_status=self.Status.REPLACED,
+                        actor=None,
+                        note=f"Replaced by document {self.pk}",
+                    )
+                return saved
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        if self.status == self.Status.ACTIVE:
+            raise ValidationError("Active employee documents cannot be deleted. Archive the document first.")
+        return super().delete(*args, **kwargs)
+
     def __str__(self):
         return f"{self.employee} - {self.document_type}"
+
+
+class EmployeeDocumentNotification(TimeStampedModel):
+    class RecipientRole(models.TextChoices):
+        EMPLOYEE = "employee", "Employee"
+        MANAGER = "manager", "Manager"
+        DELEGATE = "delegate", "Specific Employee"
+
+    class Status(models.TextChoices):
+        QUEUED = "queued", "Queued"
+        PROCESSING = "processing", "Processing"
+        SENT = "sent", "Sent"
+        FAILED = "failed", "Failed"
+
+    document = models.ForeignKey(
+        EmployeeDocument,
+        on_delete=models.CASCADE,
+        related_name="notifications",
+    )
+    recipient_email = models.EmailField()
+    recipient_role = models.CharField(max_length=12, choices=RecipientRole.choices)
+    scheduled_for = models.DateField()
+    status = models.CharField(max_length=12, choices=Status.choices, default=Status.QUEUED)
+    attempts = models.PositiveSmallIntegerField(default=0)
+    last_error = models.TextField(blank=True)
+    sent_at = models.DateTimeField(blank=True, null=True)
+
+    class Meta:
+        ordering = ["scheduled_for", "pk"]
+        indexes = [
+            models.Index(
+                fields=["status", "scheduled_for", "id"],
+                name="hr_doc_notify_queue_idx",
+            )
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["document", "recipient_email", "scheduled_for"],
+                name="unique_employee_document_notification",
+            )
+        ]
+
+    def __str__(self):
+        return f"{self.document} - {self.recipient_email}"
 
 
 class EmployeeDisciplinary(TimeStampedModel):
     class Status(models.TextChoices):
         DRAFT = "draft", "Draft"
-        REVIEW = "review", "Under Review"
-        DECIDED = "decided", "Decision Issued"
-        CLOSED = "closed", "Closed"
+        CONFIRMED = "confirmed", "On Going"
+        EXPIRED = "expired", "Expired"
+        CANCELLED = "cancelled", "Cancelled"
+        SUPERSEDED = "superseded", "Superseded"
 
     company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="disciplinary_cases")
     employee = models.ForeignKey(Employee, on_delete=models.PROTECT, related_name="disciplinary_cases")
-    reference = models.CharField(max_length=40)
+    reference = models.CharField(max_length=64, blank=True, null=True)
     incident_date = models.DateField()
     violation = models.CharField(max_length=160)
     stage = models.ForeignKey(
         "DisciplinaryStage",
-        on_delete=models.SET_NULL,
+        on_delete=models.PROTECT,
         blank=True,
         null=True,
         related_name="cases",
@@ -830,13 +1310,129 @@ class EmployeeDisciplinary(TimeStampedModel):
     action_taken = models.TextField(blank=True)
     status = models.CharField(max_length=16, choices=Status.choices, default=Status.DRAFT)
     notes = models.TextField(blank=True)
+    send_email_notification = models.BooleanField(
+        default=False,
+        help_text="Notify the employee and their supervisor when the case changes state.",
+    )
+    cancel_reason = models.TextField(blank=True)
+    cancelled_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="cancelled_disciplinary_cases",
+    )
+    cancelled_at = models.DateTimeField(blank=True, null=True)
+    expiry_notified = models.BooleanField(default=False)
+    superseded_by = models.ForeignKey(
+        "self",
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="superseded_cases",
+    )
 
     class Meta:
-        ordering = ["-incident_date"]
-        constraints = [models.UniqueConstraint(fields=["company", "reference"], name="unique_disciplinary_reference_per_company")]
+        ordering = ["-incident_date", "-pk"]
+        indexes = [
+            models.Index(
+                fields=["company", "status", "expiry_date", "id"],
+                name="hr_disc_expiry_idx",
+            ),
+            models.Index(
+                fields=["company", "employee", "status", "id"],
+                name="hr_disc_employee_idx",
+            ),
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["company", "reference"],
+                name="unique_disciplinary_reference_per_company",
+            )
+        ]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.employee_id and self.company_id and self.employee.company_id != self.company_id:
+            errors["employee"] = "Employee must belong to the disciplinary case company."
+        if self.stage_id and self.company_id and self.stage.company_id != self.company_id:
+            errors["stage"] = "Disciplinary stage must belong to the disciplinary case company."
+        if self.status != self.Status.DRAFT and not self.stage_id:
+            errors["stage"] = "Select a disciplinary stage before confirming the case."
+        if errors:
+            raise ValidationError(errors)
+
+    def delete(self, *args, **kwargs):
+        if self.status != self.Status.DRAFT:
+            raise ValidationError("Only a Draft disciplinary case can be deleted.")
+        return super().delete(*args, **kwargs)
 
     def __str__(self):
-        return self.reference
+        return self.reference or f"Draft disciplinary #{self.pk or 'new'}"
+
+
+class EmployeeDisciplinarySequence(TimeStampedModel):
+    company = models.ForeignKey(
+        Company,
+        on_delete=models.CASCADE,
+        related_name="employee_disciplinary_sequences",
+    )
+    year = models.PositiveIntegerField()
+    next_number = models.PositiveIntegerField(default=1)
+
+    class Meta:
+        ordering = ["company__code", "year"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["company", "year"],
+                name="unique_employee_disciplinary_sequence",
+            )
+        ]
+
+    def __str__(self):
+        return f"{self.company.code}/{self.year} → {self.next_number}"
+
+
+class EmployeeDisciplinaryHistory(TimeStampedModel):
+    disciplinary = models.ForeignKey(
+        EmployeeDisciplinary,
+        on_delete=models.CASCADE,
+        related_name="history_entries",
+    )
+    employee = models.ForeignKey(
+        Employee,
+        on_delete=models.PROTECT,
+        related_name="disciplinary_history_entries",
+    )
+    stage = models.ForeignKey(
+        "DisciplinaryStage",
+        on_delete=models.PROTECT,
+        related_name="history_entries",
+    )
+    incident_date = models.DateField()
+    expiry_date = models.DateField(blank=True, null=True)
+    violation = models.CharField(max_length=160)
+    status = models.CharField(max_length=16, choices=EmployeeDisciplinary.Status.choices)
+    actor = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="employee_disciplinary_history_entries",
+    )
+
+    class Meta:
+        ordering = ["-created_at", "-pk"]
+        indexes = [
+            models.Index(
+                fields=["employee", "-created_at", "-id"],
+                name="hr_disc_history_employee_idx",
+            )
+        ]
+
+    def __str__(self):
+        return f"{self.disciplinary} - {self.get_status_display()}"
 
 
 class EmployeeChecklist(TimeStampedModel):
@@ -974,21 +1570,86 @@ class RawAttendance(TimeStampedModel):
     class EventType(models.TextChoices):
         CHECK_IN = "check_in", "Check In"
         CHECK_OUT = "check_out", "Check Out"
+        BREAK_OUT = "break_out", "Break Out"
+        BREAK_IN = "break_in", "Break In"
+
+    class ApprovalStatus(models.TextChoices):
+        APPROVED = "approved", "Approved"
+        PENDING = "pending", "Pending Approval"
+        REJECTED = "rejected", "Rejected"
 
     employee = models.ForeignKey(Employee, on_delete=models.PROTECT, related_name="raw_attendance_events")
     captured_at = models.DateTimeField(default=timezone.now)
     event_type = models.CharField(max_length=16, choices=EventType.choices)
     source = models.CharField(max_length=40, default="manual")
     device_identifier = models.CharField(max_length=100, blank=True)
+    source_event_key = models.CharField(max_length=160, blank=True)
+    work_location = models.ForeignKey(
+        "WorkLocation",
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="raw_attendance_events",
+    )
+    latitude = models.DecimalField(max_digits=10, decimal_places=7, blank=True, null=True)
+    longitude = models.DecimalField(max_digits=10, decimal_places=7, blank=True, null=True)
+    mock_location = models.BooleanField(default=False)
+    face_similarity = models.DecimalField(max_digits=5, decimal_places=2, blank=True, null=True)
+    approval_status = models.CharField(
+        max_length=16,
+        choices=ApprovalStatus.choices,
+        default=ApprovalStatus.APPROVED,
+    )
+    approval_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="reviewed_raw_attendance_events",
+        editable=False,
+    )
+    approval_at = models.DateTimeField(blank=True, null=True, editable=False)
+    rejection_reason = models.TextField(blank=True, editable=False)
     processed = models.BooleanField(default=False)
+    processing_error = models.TextField(blank=True)
     note = models.CharField(max_length=200, blank=True)
 
     class Meta:
         ordering = ["-captured_at"]
-        indexes = [models.Index(fields=["employee", "captured_at"], name="hr_raw_emp_captured_idx")]
+        indexes = [
+            models.Index(fields=["employee", "captured_at"], name="hr_raw_emp_captured_idx"),
+            models.Index(
+                fields=["approval_status", "processed", "captured_at"],
+                name="hr_raw_process_queue_idx",
+            ),
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["source", "device_identifier", "source_event_key"],
+                condition=~models.Q(source_event_key=""),
+                name="unique_raw_attendance_source_event",
+            )
+        ]
 
     def __str__(self):
         return f"{self.employee} - {self.captured_at}"
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.employee_id and self.work_location_id:
+            if self.work_location.company_id != self.employee.company_id:
+                errors["work_location"] = "Work location must belong to the employee company."
+        if (self.latitude is None) != (self.longitude is None):
+            errors["latitude"] = "Latitude and longitude must be supplied together."
+        if self.latitude is not None and not -90 <= self.latitude <= 90:
+            errors["latitude"] = "Latitude must be between -90 and 90."
+        if self.longitude is not None and not -180 <= self.longitude <= 180:
+            errors["longitude"] = "Longitude must be between -180 and 180."
+        if self.face_similarity is not None and not 0 <= self.face_similarity <= 100:
+            errors["face_similarity"] = "Face similarity must be between 0 and 100."
+        if errors:
+            raise ValidationError(errors)
 
 
 class Shift(TimeStampedModel):
@@ -1063,6 +1724,294 @@ class ScheduleAssignment(TimeStampedModel):
 
     def __str__(self):
         return f"{self.employee} - {self.schedule}"
+
+
+class AttendanceStatusDefinition(TimeStampedModel):
+    class Category(models.TextChoices):
+        PRIMARY = "primary", "Primary"
+        SECONDARY = "secondary", "Secondary"
+
+    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="attendance_status_definitions")
+    code = models.CharField(max_length=40)
+    name = models.CharField(max_length=120)
+    category = models.CharField(max_length=16, choices=Category.choices)
+    sequence = models.PositiveSmallIntegerField(default=10)
+    active = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ["sequence", "code"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["company", "code"],
+                name="unique_attendance_status_code_company",
+            )
+        ]
+
+    def __str__(self):
+        return f"{self.code} - {self.name}"
+
+
+class AttendanceFormulaRule(TimeStampedModel):
+    class Scope(models.TextChoices):
+        ALL = "all", "All Employees"
+        EMPLOYEE = "employee", "Employee"
+        DEPARTMENT = "department", "Department"
+        JOB_POSITION = "job_position", "Job Position"
+
+    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="attendance_formula_rules")
+    name = models.CharField(max_length=120)
+    status_definition = models.ForeignKey(
+        AttendanceStatusDefinition,
+        on_delete=models.PROTECT,
+        related_name="formula_rules",
+    )
+    scope = models.CharField(max_length=20, choices=Scope.choices, default=Scope.ALL)
+    employee = models.ForeignKey(
+        Employee,
+        on_delete=models.CASCADE,
+        blank=True,
+        null=True,
+        related_name="attendance_formula_rules",
+    )
+    department = models.ForeignKey(
+        "Department",
+        on_delete=models.CASCADE,
+        blank=True,
+        null=True,
+        related_name="attendance_formula_rules",
+    )
+    job_position = models.ForeignKey(
+        "JobPosition",
+        on_delete=models.CASCADE,
+        blank=True,
+        null=True,
+        related_name="attendance_formula_rules",
+    )
+    conditions = models.JSONField(default=dict)
+    priority = models.PositiveSmallIntegerField(default=100)
+    effective_from = models.DateField(blank=True, null=True)
+    effective_to = models.DateField(blank=True, null=True)
+    active = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ["priority", "pk"]
+        indexes = [
+            models.Index(
+                fields=["company", "active", "effective_from", "effective_to", "priority"],
+                name="hr_att_formula_active_idx",
+            )
+        ]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.status_definition_id and self.company_id:
+            if self.status_definition.company_id != self.company_id:
+                errors["status_definition"] = "Attendance status must belong to the formula company."
+        for field_name in ("employee", "department", "job_position"):
+            related_id = getattr(self, f"{field_name}_id")
+            if related_id and self.company_id and getattr(self, field_name).company_id != self.company_id:
+                errors[field_name] = "Formula scope records must belong to the formula company."
+        selected = {
+            self.Scope.EMPLOYEE: self.employee_id,
+            self.Scope.DEPARTMENT: self.department_id,
+            self.Scope.JOB_POSITION: self.job_position_id,
+        }
+        if self.scope == self.Scope.ALL and any(selected.values()):
+            errors["scope"] = "An all-employee rule cannot select a narrower scope."
+        elif self.scope != self.Scope.ALL and not selected.get(self.scope):
+            errors["scope"] = "Select the record required by the formula scope."
+        if self.effective_from and self.effective_to and self.effective_to < self.effective_from:
+            errors["effective_to"] = "Effective end must be on or after effective start."
+        if not isinstance(self.conditions, dict) or set(self.conditions) - {"all", "any"}:
+            errors["conditions"] = "Conditions must be an object containing only all/any groups."
+        else:
+            allowed_fields = {
+                "has_check_in", "has_check_out", "worked_minutes", "break_minutes",
+                "late_minutes", "early_leave_minutes", "overtime_minutes", "missing_check_out",
+            }
+            allowed_operators = {"eq", "ne", "gt", "gte", "lt", "lte"}
+            for group_name in ("all", "any"):
+                group = self.conditions.get(group_name, [])
+                if not isinstance(group, list):
+                    errors["conditions"] = "Each all/any condition group must be a list."
+                    break
+                for condition in group:
+                    if (
+                        not isinstance(condition, dict)
+                        or set(condition) != {"field", "operator", "value"}
+                        or condition.get("field") not in allowed_fields
+                        or condition.get("operator") not in allowed_operators
+                    ):
+                        errors["conditions"] = "Each condition needs a supported field, operator, and value."
+                        break
+        if errors:
+            raise ValidationError(errors)
+
+    def __str__(self):
+        return self.name
+
+
+class AttendanceCalculation(TimeStampedModel):
+    attendance = models.OneToOneField(
+        "core.Attendance",
+        on_delete=models.CASCADE,
+        related_name="calculation",
+    )
+    schedule = models.ForeignKey(
+        WorkSchedule,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="attendance_calculations",
+    )
+    shift = models.ForeignKey(
+        Shift,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="attendance_calculations",
+    )
+    check_in_work_location = models.ForeignKey(
+        "WorkLocation",
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="attendance_check_ins",
+    )
+    check_out_work_location = models.ForeignKey(
+        "WorkLocation",
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="attendance_check_outs",
+    )
+    scheduled_start_at = models.DateTimeField(blank=True, null=True)
+    scheduled_end_at = models.DateTimeField(blank=True, null=True)
+    break_out_at = models.DateTimeField(blank=True, null=True)
+    break_in_at = models.DateTimeField(blank=True, null=True)
+    worked_minutes = models.PositiveIntegerField(default=0)
+    break_minutes = models.PositiveIntegerField(default=0)
+    late_minutes = models.PositiveIntegerField(default=0)
+    early_leave_minutes = models.PositiveIntegerField(default=0)
+    overtime_minutes = models.PositiveIntegerField(default=0)
+    missing_check_out = models.BooleanField(default=False)
+    source_fingerprint = models.CharField(max_length=64, blank=True)
+    calculated_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        ordering = ["-attendance__attendance_date", "attendance__employee__name"]
+
+    def __str__(self):
+        return f"{self.attendance} calculation"
+
+
+class AttendanceStatusLine(TimeStampedModel):
+    attendance = models.ForeignKey(
+        "core.Attendance",
+        on_delete=models.CASCADE,
+        related_name="status_lines",
+    )
+    status_definition = models.ForeignKey(
+        AttendanceStatusDefinition,
+        on_delete=models.PROTECT,
+        related_name="attendance_lines",
+    )
+    formula_rule = models.ForeignKey(
+        AttendanceFormulaRule,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="attendance_lines",
+    )
+    is_primary = models.BooleanField(default=False)
+    sequence = models.PositiveSmallIntegerField(default=10)
+
+    class Meta:
+        ordering = ["sequence", "pk"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["attendance", "status_definition"],
+                name="unique_attendance_status_line",
+            ),
+            models.UniqueConstraint(
+                fields=["attendance"],
+                condition=models.Q(is_primary=True),
+                name="one_primary_status_per_attendance",
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.attendance} - {self.status_definition}"
+
+
+class AttendanceIntegrityCase(TimeStampedModel):
+    class CaseType(models.TextChoices):
+        SHARED_PUNCH = "shared_punch", "Shared Punch"
+        LOW_FACE_SIMILARITY = "low_face_similarity", "Low Face Similarity"
+        MOCK_GPS = "mock_gps", "Mock GPS"
+        IMPOSSIBLE_TRAVEL = "impossible_travel", "Impossible Travel"
+        LEAVE_CONFLICT = "leave_conflict", "Punch on Approved Leave"
+
+    class Severity(models.TextChoices):
+        LOW = "low", "Low"
+        MEDIUM = "medium", "Medium"
+        HIGH = "high", "High"
+
+    class Status(models.TextChoices):
+        OPEN = "open", "Open"
+        CONFIRMED = "confirmed", "Confirmed"
+        DISMISSED = "dismissed", "Dismissed"
+        ASKED = "asked", "Asked Employee"
+
+    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="attendance_integrity_cases")
+    employee = models.ForeignKey(Employee, on_delete=models.PROTECT, related_name="attendance_integrity_cases")
+    case_key = models.CharField(max_length=64)
+    attendance = models.ForeignKey(
+        "core.Attendance",
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="integrity_cases",
+    )
+    case_type = models.CharField(max_length=32, choices=CaseType.choices)
+    severity = models.CharField(max_length=12, choices=Severity.choices, default=Severity.MEDIUM)
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.OPEN)
+    evidence = models.JSONField(default=dict)
+    resolution_reason = models.TextField(blank=True)
+    reviewed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="reviewed_attendance_integrity_cases",
+    )
+    reviewed_at = models.DateTimeField(blank=True, null=True)
+    disciplinary_case = models.OneToOneField(
+        "EmployeeDisciplinary",
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="attendance_integrity_case",
+    )
+
+    class Meta:
+        ordering = ["-created_at"]
+        indexes = [
+            models.Index(
+                fields=["company", "status", "severity", "-created_at"],
+                name="hr_att_integrity_queue_idx",
+            )
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["company", "case_key"],
+                name="unique_attendance_integrity_case_key",
+            )
+        ]
+
+    def __str__(self):
+        return f"{self.employee} - {self.get_case_type_display()}"
 
 
 class LeaveType(TimeStampedModel):
@@ -2249,6 +3198,16 @@ class ContractType(TimeStampedModel):
     def __str__(self):
         return f"{self.code} - {self.name}"
 
+    def clean(self):
+        super().clean()
+        code = (self.code or "").strip()
+        if not code:
+            raise ValidationError({"code": "Code is required."})
+        if " " in code:
+            raise ValidationError({"code": "Code cannot contain spaces."})
+        if not code.replace("_", "").isalnum():
+            raise ValidationError({"code": "Code must contain only alphanumeric characters and underscores."})
+
 
 CONTRACT_LETTER_VARIABLES = {
     "company_name",
@@ -2352,8 +3311,36 @@ class ContractAllowance(TimeStampedModel):
 class ContractOvertimeComponent(TimeStampedModel):
     """Effective-dated overtime component settings for one employment contract."""
 
+    class SourceType(models.TextChoices):
+        CONTRACT_FIELD = "contract_field", "Contract Field"
+        ALLOWANCE = "allowance", "Allowance"
+        MANUAL = "manual", "Manual"
+
+    class RateBasis(models.TextChoices):
+        MONTHLY = "monthly", "Monthly"
+        DAILY = "daily", "Daily"
+        HOURLY = "hourly", "Hourly"
+
+    class Status(models.TextChoices):
+        INCLUDED = "included", "Included"
+        NOT_INCLUDED = "not_included", "Not Included"
+
     contract = models.ForeignKey(EmploymentContract, on_delete=models.CASCADE, related_name="overtime_components")
-    component = models.ForeignKey(SalaryComponent, on_delete=models.PROTECT, related_name="contract_overtime_components")
+    component = models.ForeignKey(
+        SalaryComponent,
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="contract_overtime_components",
+    )
+    sequence = models.PositiveIntegerField(default=10)
+    source_type = models.CharField(max_length=32, choices=SourceType.choices, default=SourceType.MANUAL)
+    component_key = models.CharField(max_length=128, blank=True)
+    code = models.CharField(max_length=64, blank=True)
+    name = models.CharField(max_length=120, blank=True)
+    rate_basis = models.CharField(max_length=16, choices=RateBasis.choices, default=RateBasis.MONTHLY)
+    source_amount = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.NOT_INCLUDED)
     rate_multiplier = models.DecimalField(max_digits=7, decimal_places=3, default=1)
     effective_date = models.DateField(default=timezone.localdate)
     end_date = models.DateField(blank=True, null=True)
@@ -2361,23 +3348,40 @@ class ContractOvertimeComponent(TimeStampedModel):
     notes = models.TextField(blank=True)
 
     class Meta:
-        ordering = ["-effective_date", "component__name"]
+        ordering = ["sequence", "pk"]
         constraints = [
             models.UniqueConstraint(
                 fields=["contract", "component", "effective_date"],
                 name="unique_contract_overtime_effective_date",
             ),
+            models.UniqueConstraint(
+                fields=["contract", "component_key"],
+                condition=~models.Q(component_key=""),
+                name="unique_contract_overtime_component_key",
+            ),
             models.CheckConstraint(
                 condition=models.Q(rate_multiplier__gt=0),
                 name="contract_overtime_multiplier_positive",
             ),
+            models.CheckConstraint(
+                condition=models.Q(source_amount__gte=0),
+                name="contract_overtime_source_nonnegative",
+            ),
         ]
+        indexes = [models.Index(fields=["contract", "status", "sequence"], name="hr_contract_ot_status_idx")]
 
     def clean(self):
         super().clean()
         errors = {}
         if self.end_date and self.end_date < self.effective_date:
             errors["end_date"] = "End date must be on or after effective date."
+        if self.source_amount is not None and self.source_amount < 0:
+            errors["source_amount"] = "Overtime source amount cannot be negative."
+        if self.contract_id and self.contract.status in {
+            EmploymentContract.Status.SUBMITTED,
+            EmploymentContract.Status.EXPIRED,
+        }:
+            errors["contract"] = "You cannot edit overtime components on a submitted or expired contract."
         if self.contract_id and self.component_id:
             if self.component.company_id != self.contract.employee.company_id:
                 errors["component"] = "The overtime component must belong to the contract company."
@@ -2385,11 +3389,15 @@ class ContractOvertimeComponent(TimeStampedModel):
                 errors["effective_date"] = "An overtime component cannot start before the contract."
             if self.contract.end_date and self.effective_date > self.contract.end_date:
                 errors["effective_date"] = "An overtime component cannot start after the contract ends."
+        if self.source_type == self.SourceType.MANUAL and not self.component_id:
+            errors["component"] = "Choose a salary component for a manual overtime row."
+        if self.source_type != self.SourceType.MANUAL and not self.component_key:
+            errors["component_key"] = "A synchronized overtime row requires a component key."
         if errors:
             raise ValidationError(errors)
 
     def __str__(self):
-        return f"{self.contract} - {self.component}"
+        return f"{self.contract} - {self.name or self.component or self.code}"
 
 
 class ContractLetter(TimeStampedModel):
@@ -2480,13 +3488,41 @@ class DisciplinaryStage(TimeStampedModel):
     name = models.CharField(max_length=120)
     sequence = models.PositiveIntegerField(default=10)
     validity_days = models.PositiveIntegerField(default=0)
+    validity_months = models.PositiveIntegerField(default=3)
+    send_email = models.BooleanField(default=False)
+    letter_content = models.TextField(
+        blank=True,
+        help_text=(
+            "Optional subject and body separated by ---. Supported variables include "
+            "{{employee.name}}, {{case.reference}}, {{case.incident_date}}, "
+            "{{case.expiry_date}}, {{case.violation}}, {{stage.name}}, and {{company.name}}."
+        ),
+    )
     active = models.BooleanField(default=True)
 
     class Meta:
         ordering = ["sequence", "name"]
         constraints = [
-            models.UniqueConstraint(fields=["company", "code"], name="unique_disciplinary_stage_code_per_company")
+            models.UniqueConstraint(fields=["company", "code"], name="unique_disciplinary_stage_code_per_company"),
+            models.CheckConstraint(
+                condition=models.Q(sequence__gt=0),
+                name="disciplinary_stage_level_gt_zero",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(validity_months__gt=0),
+                name="disciplinary_stage_validity_months_gt_zero",
+            ),
         ]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.sequence <= 0:
+            errors["sequence"] = "Disciplinary stage must be greater than 0."
+        if self.validity_months <= 0:
+            errors["validity_months"] = "Valid for months must be greater than 0."
+        if errors:
+            raise ValidationError(errors)
 
     def __str__(self):
         return f"{self.code} - {self.name}"
@@ -2495,6 +3531,7 @@ class DisciplinaryStage(TimeStampedModel):
 class AttendanceChangeRequest(TimeStampedModel):
     employee = models.ForeignKey(Employee, on_delete=models.PROTECT, related_name="attendance_change_requests")
     attendance_date = models.DateField()
+    date_end = models.DateField(blank=True, null=True)
     requested_check_in = models.TimeField(blank=True, null=True)
     requested_check_out = models.TimeField(blank=True, null=True)
     snapshot_captured = models.BooleanField(default=False)
@@ -2525,8 +3562,64 @@ class AttendanceChangeRequest(TimeStampedModel):
             ),
         ]
 
+    def clean(self):
+        super().clean()
+        end_date = self.date_end or self.attendance_date
+        if self.attendance_date and end_date and end_date < self.attendance_date:
+            raise ValidationError({"date_end": "End date must be on or after the start date."})
+        if self.attendance_date and end_date and (end_date - self.attendance_date).days > 31:
+            raise ValidationError({"date_end": "One correction request can cover at most 32 calendar days."})
+
     def __str__(self):
-        return f"{self.employee} - {self.attendance_date}"
+        end_date = self.date_end or self.attendance_date
+        return f"{self.employee} - {self.attendance_date} to {end_date}"
+
+
+class AttendanceChangeRequestLine(TimeStampedModel):
+    request = models.ForeignKey(
+        AttendanceChangeRequest,
+        on_delete=models.CASCADE,
+        related_name="correction_lines",
+    )
+    attendance_date = models.DateField()
+    requested_check_in = models.TimeField(blank=True, null=True)
+    requested_check_out = models.TimeField(blank=True, null=True)
+    snapshot_captured = models.BooleanField(default=False, editable=False)
+    had_attendance = models.BooleanField(default=False, editable=False)
+    original_check_in = models.TimeField(blank=True, null=True, editable=False)
+    original_check_out = models.TimeField(blank=True, null=True, editable=False)
+    original_check_in_at = models.DateTimeField(blank=True, null=True, editable=False)
+    original_check_out_at = models.DateTimeField(blank=True, null=True, editable=False)
+    original_from_raw_attendance = models.BooleanField(default=False, editable=False)
+    original_status = models.CharField(max_length=16, blank=True, editable=False)
+
+    class Meta:
+        ordering = ["attendance_date", "pk"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["request", "attendance_date"],
+                name="unique_attendance_change_request_date",
+            )
+        ]
+
+    def clean(self):
+        super().clean()
+        if self.request_id and self.request.status != ApprovalStatus.DRAFT:
+            raise ValidationError("Attendance correction lines can only be changed while the request is a draft.")
+        if self.request_id:
+            end_date = self.request.date_end or self.request.attendance_date
+            if not self.request.attendance_date <= self.attendance_date <= end_date:
+                raise ValidationError({"attendance_date": "Correction date is outside the request range."})
+        if self.requested_check_in is None and self.requested_check_out is None:
+            raise ValidationError("Enter a corrected check-in or check-out time.")
+
+    def delete(self, *args, **kwargs):
+        if self.request.status != ApprovalStatus.DRAFT:
+            raise ValidationError("Attendance correction lines can only be deleted while the request is a draft.")
+        return super().delete(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.request.employee} - {self.attendance_date}"
 
 
 class LiveTrackingSession(TimeStampedModel):
@@ -3210,30 +4303,156 @@ class ContractAllowanceHistory(TimeStampedModel):
 class EmployeeDocumentBulkUpload(TimeStampedModel):
     class Status(models.TextChoices):
         DRAFT = "draft", "Draft"
-        PROCESSING = "processing", "Processing"
-        COMPLETED = "completed", "Completed"
-        PARTIAL = "partial", "Partially Completed"
-        FAILED = "failed", "Failed"
+        PROCESSED = "processed", "Processed"
+        DONE = "done", "Done"
 
     company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="employee_document_bulk_uploads")
-    document_type = models.ForeignKey(DocumentType, on_delete=models.PROTECT, related_name="bulk_uploads")
-    source_file_url = models.URLField()
+    name = models.CharField(max_length=100, blank=True)
+    notes = models.TextField(blank=True)
+    employee = models.ForeignKey(
+        Employee,
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="document_bulk_uploads",
+    )
+    document_type = models.ForeignKey(
+        DocumentType,
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="bulk_uploads",
+    )
+    issue_date = models.DateField(blank=True, null=True)
+    expiry_date = models.DateField(blank=True, null=True)
+    source_file_url = models.URLField(blank=True)
     status = models.CharField(max_length=16, choices=Status.choices, default=Status.DRAFT)
+    total_files = models.PositiveIntegerField(default=0, editable=False)
+    ready_count = models.PositiveIntegerField(default=0, editable=False)
+    missing_count = models.PositiveIntegerField(default=0, editable=False)
+    duplicate_count = models.PositiveIntegerField(default=0, editable=False)
+    invalid_count = models.PositiveIntegerField(default=0, editable=False)
+    imported_count = models.PositiveIntegerField(default=0, editable=False)
+    completed_at = models.DateTimeField(blank=True, null=True, editable=False)
+    active = models.BooleanField(default=True)
+    # Legacy counters remain for compatibility with batches created before HMX parity.
     total_rows = models.PositiveIntegerField(default=0)
     successful_rows = models.PositiveIntegerField(default=0)
     failed_rows = models.PositiveIntegerField(default=0)
-    processed_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="employee_document_bulk_uploads")
+    processed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="employee_document_bulk_uploads",
+    )
     error_log = models.TextField(blank=True)
 
     class Meta:
         ordering = ["-created_at"]
 
     def __str__(self):
-        return f"{self.document_type} - {self.created_at:%Y-%m-%d}"
+        return self.name or f"Bulk Documents {self.created_at:%Y-%m-%d}"
+
+    def clean(self):
+        super().clean()
+        if self.employee_id and self.employee.company_id != self.company_id:
+            raise ValidationError({"employee": "The employee must belong to the selected company."})
+        if self.document_type_id and self.document_type.company_id != self.company_id:
+            raise ValidationError({"document_type": "The document type must belong to the selected company."})
+        if self.issue_date and self.expiry_date and self.expiry_date <= self.issue_date:
+            raise ValidationError({"expiry_date": "Expiry must be after the issue date."})
+
+    def delete(self, *args, **kwargs):
+        if self.status != self.Status.DRAFT:
+            raise ValidationError("Bulk Upload Document can only be deleted while it is in Draft status.")
+        return super().delete(*args, **kwargs)
+
+
+class EmployeeDocumentBulkUploadLine(TimeStampedModel):
+    class Status(models.TextChoices):
+        READY = "ready", "Ready"
+        MISSING = "missing", "Missing Info"
+        DUPLICATE = "duplicate", "Duplicate"
+        INVALID = "invalid", "Invalid"
+
+    batch = models.ForeignKey(
+        EmployeeDocumentBulkUpload,
+        on_delete=models.CASCADE,
+        related_name="lines",
+    )
+    sequence = models.PositiveIntegerField(default=1)
+    file_data = models.BinaryField()
+    file_name = models.CharField(max_length=255)
+    content_type = models.CharField(max_length=120, blank=True)
+    file_size = models.PositiveIntegerField(default=0)
+    file_checksum = models.CharField(max_length=64, blank=True)
+    employee = models.ForeignKey(
+        Employee,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="document_bulk_upload_lines",
+    )
+    document_type = models.ForeignKey(
+        DocumentType,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="bulk_upload_lines",
+    )
+    issue_date = models.DateField(blank=True, null=True)
+    expiry_date = models.DateField(blank=True, null=True)
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.MISSING)
+    status_message = models.CharField(max_length=255, blank=True)
+    existing_document = models.ForeignKey(
+        EmployeeDocument,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="duplicate_bulk_upload_lines",
+    )
+    imported_document = models.ForeignKey(
+        EmployeeDocument,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="bulk_imported_lines",
+    )
+    import_error = models.CharField(max_length=255, blank=True)
+
+    class Meta:
+        ordering = ["batch_id", "sequence", "pk"]
+        indexes = [
+            models.Index(fields=["batch", "status", "id"], name="hr_doc_bulk_line_idx"),
+        ]
+        constraints = [
+            models.UniqueConstraint(fields=["batch", "sequence"], name="unique_document_bulk_line_sequence"),
+        ]
+
+    def clean(self):
+        super().clean()
+        if self.batch_id and self.batch.status not in {
+            EmployeeDocumentBulkUpload.Status.DRAFT,
+            EmployeeDocumentBulkUpload.Status.PROCESSED,
+        }:
+            raise ValidationError("Completed bulk upload lines cannot be edited.")
+        if self.employee_id and self.employee.company_id != self.batch.company_id:
+            raise ValidationError({"employee": "The employee must belong to the batch company."})
+        if self.document_type_id and self.document_type.company_id != self.batch.company_id:
+            raise ValidationError({"document_type": "The document type must belong to the batch company."})
+
+    def delete(self, *args, **kwargs):
+        if self.batch.status == EmployeeDocumentBulkUpload.Status.DONE:
+            raise ValidationError("Completed bulk upload lines cannot be deleted.")
+        return super().delete(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.batch} - {self.file_name}"
 
 
 class EmployeeDocumentHistory(TimeStampedModel):
-    document = models.ForeignKey(EmployeeDocument, on_delete=models.PROTECT, related_name="history")
+    document = models.ForeignKey(EmployeeDocument, on_delete=models.CASCADE, related_name="history")
     action = models.CharField(max_length=40)
     previous_status = models.CharField(max_length=16, blank=True)
     new_status = models.CharField(max_length=16)

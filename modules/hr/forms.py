@@ -1,12 +1,16 @@
 from pathlib import Path
 from io import BytesIO
 from zipfile import BadZipFile, ZipFile
+from hashlib import sha256
+import re
 
 from decimal import Decimal, ROUND_HALF_UP
 
 from django import forms
 from django.forms.models import BaseInlineFormSet
+from django.db.models import Max, Q
 from django.urls import reverse
+from django.utils import timezone
 
 from core.forms import SearchableMasterWidget, StyledModelForm
 
@@ -14,15 +18,24 @@ from .change_requests import clean_requested_value, serialize_employee_value
 from .employee_change_fields import CHANGE_REQUEST_FIELDS
 from .models import (
     AttendanceChangeRequest,
+    AttendanceChangeRequestLine,
+    ApprovalStatus,
     CareerTransitionRequest,
     CashAdvance,
     CashAdvanceLine,
     ContractAllowance,
     ContractAttachment,
     ContractOvertimeComponent,
+    DisciplinaryStage,
     EmployeeChangeRequest,
     EmployeeChangeRequestLine,
     EmployeeDocument,
+    EmployeeDocumentBulkUpload,
+    EmployeeDocumentBulkUploadLine,
+    EmployeeDisciplinary,
+    EmployeeChecklist,
+    EmployeeOffboarding,
+    EmployeeOnboarding,
     ExpenseProduct,
     EmploymentContract,
     LeaveAllocation,
@@ -33,6 +46,158 @@ from .models import (
     TrainingConductParticipant,
     TrainingConductSchedule,
 )
+
+
+DISCIPLINARY_LETTER_VARIABLES = {
+    "case.reference",
+    "case.incident_date",
+    "case.expiry_date",
+    "case.violation",
+    "case.status",
+    "employee.employee_id",
+    "employee.name",
+    "employee.email",
+    "employee.department",
+    "employee.position",
+    "stage.code",
+    "stage.name",
+    "stage.level",
+    "company.code",
+    "company.name",
+}
+
+
+class EmployeeChecklistForm(StyledModelForm):
+    class Meta:
+        model = EmployeeChecklist
+        fields = [
+            "company",
+            "name",
+            "lifecycle",
+            "description",
+            "responsible_role",
+            "sequence",
+            "requires_evidence",
+            "active",
+        ]
+        widgets = {"description": forms.Textarea(attrs={"rows": 4})}
+
+
+class EmployeeOnboardingForm(StyledModelForm):
+    class Meta:
+        model = EmployeeOnboarding
+        fields = ["employee", "start_date", "owner", "notes"]
+        widgets = {"notes": forms.Textarea(attrs={"rows": 5})}
+
+    def clean(self):
+        cleaned = super().clean()
+        employee = cleaned.get("employee")
+        if employee and self.instance.status == self.instance._meta.model._meta.get_field("status").default:
+            duplicate = EmployeeOnboarding.objects.filter(
+                employee=employee,
+                status=ApprovalStatus.SUBMITTED,
+            ).exclude(pk=self.instance.pk)
+            if duplicate.exists():
+                self.add_error("employee", "This employee already has an active onboarding process.")
+        return cleaned
+
+
+class EmployeeOffboardingForm(StyledModelForm):
+    class Meta:
+        model = EmployeeOffboarding
+        fields = ["employee", "last_working_date", "owner", "reason", "notes"]
+        widgets = {
+            "reason": forms.Textarea(attrs={"rows": 4}),
+            "notes": forms.Textarea(attrs={"rows": 5}),
+        }
+
+    def clean(self):
+        cleaned = super().clean()
+        employee = cleaned.get("employee")
+        if employee and self.instance.status == self.instance._meta.model._meta.get_field("status").default:
+            duplicate = EmployeeOffboarding.objects.filter(
+                employee=employee,
+                status=ApprovalStatus.SUBMITTED,
+            ).exclude(pk=self.instance.pk)
+            if duplicate.exists():
+                self.add_error("employee", "This employee already has an active offboarding process.")
+        return cleaned
+
+
+class EmployeeDisciplinaryForm(StyledModelForm):
+    class Meta:
+        model = EmployeeDisciplinary
+        fields = [
+            "employee",
+            "stage",
+            "incident_date",
+            "violation",
+            "action_taken",
+            "send_email_notification",
+            "notes",
+        ]
+        labels = {
+            "incident_date": "Disciplined date",
+            "violation": "Reason of disciplinary",
+            "action_taken": "Management action / notes",
+            "send_email_notification": "Send updates via email",
+        }
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        current_stage_id = self.instance.stage_id if self.instance and self.instance.pk else None
+        self.fields["stage"].queryset = DisciplinaryStage.objects.filter(active=True)
+        if current_stage_id:
+            self.fields["stage"].queryset = DisciplinaryStage.objects.filter(
+                Q(active=True) | Q(pk=current_stage_id)
+            )
+        self.fields["stage"].required = True
+        self.fields["incident_date"].widget.attrs["max"] = timezone.localdate().isoformat()
+
+    def clean(self):
+        cleaned = super().clean()
+        employee = cleaned.get("employee")
+        stage = cleaned.get("stage")
+        if employee and stage and employee.company_id != stage.company_id:
+            self.add_error("stage", "Disciplinary stage must belong to the employee company.")
+        if stage and not stage.active and stage.pk != self.instance.stage_id:
+            self.add_error("stage", "Select an active disciplinary stage.")
+        if employee:
+            self.instance.company_id = employee.company_id
+        return cleaned
+
+
+class DisciplinaryStageForm(StyledModelForm):
+    class Meta:
+        model = DisciplinaryStage
+        fields = [
+            "company",
+            "code",
+            "name",
+            "sequence",
+            "validity_months",
+            "send_email",
+            "letter_content",
+            "active",
+        ]
+        labels = {
+            "sequence": "Disciplinary stage level",
+            "validity_months": "Valid for months",
+            "send_email": "Email by default",
+        }
+        widgets = {
+            "letter_content": forms.Textarea(attrs={"rows": 12, "data-letter-template": "disciplinary"}),
+        }
+
+    def clean_letter_content(self):
+        content = self.cleaned_data.get("letter_content", "")
+        variables = set(re.findall(r"\{\{\s*([a-zA-Z0-9_.]+)\s*\}\}", content))
+        invalid = sorted(variables - DISCIPLINARY_LETTER_VARIABLES)
+        if invalid:
+            raise forms.ValidationError(
+                "These variables are not available: " + ", ".join(invalid)
+            )
+        return content
 
 
 class CashAdvanceForm(StyledModelForm):
@@ -100,6 +265,7 @@ class CashAdvanceLineFormSet(BaseInlineFormSet):
 
 
 class EmployeeDocumentForm(StyledModelForm):
+    replacement_document = forms.IntegerField(required=False, widget=forms.HiddenInput)
     attachment = forms.FileField(
         required=False,
         help_text="PDF, PNG, JPEG, Word, or DOCX file; maximum 10 MB. An existing file remains unless replaced.",
@@ -108,9 +274,16 @@ class EmployeeDocumentForm(StyledModelForm):
     class Meta:
         model = EmployeeDocument
         fields = [
-            "employee", "document_type", "document_number", "issued_date",
+            "employee", "document_type", "name", "document_number", "issued_date",
             "expiry_date", "attachment_url", "notes",
         ]
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        replacement_id = self.data.get("replacement_document") or self.initial.get("replacement_document")
+        if str(replacement_id or "").isdecimal():
+            self.fields["employee"].disabled = True
+            self.fields["document_type"].disabled = True
 
     def clean_attachment(self):
         attachment = self.cleaned_data.get("attachment")
@@ -143,6 +316,28 @@ class EmployeeDocumentForm(StyledModelForm):
             raise forms.ValidationError("Attachment content does not match its file type.")
         return attachment
 
+    def clean(self):
+        cleaned = super().clean()
+        replacement_id = cleaned.get("replacement_document")
+        if not replacement_id:
+            return cleaned
+        replacement = EmployeeDocument.objects.select_related("document_type").filter(
+            pk=replacement_id,
+            status=EmployeeDocument.Status.ACTIVE,
+            is_latest_version=True,
+            document_type__allow_multiple_versions=False,
+        ).first()
+        if replacement is None:
+            raise forms.ValidationError("The document selected for replacement is no longer replaceable.")
+        if (
+            cleaned.get("employee") != replacement.employee
+            or cleaned.get("document_type") != replacement.document_type
+        ):
+            raise forms.ValidationError("A replacement must keep the original employee and document type.")
+        if not cleaned.get("attachment"):
+            self.add_error("attachment", "Upload a replacement file before saving the new version.")
+        return cleaned
+
     def save(self, commit=True):
         instance = super().save(commit=False)
         attachment = self.cleaned_data.get("attachment")
@@ -158,9 +353,113 @@ class EmployeeDocumentForm(StyledModelForm):
             }[Path(attachment.name).suffix.lower()]
             attachment.seek(0)
             instance.attachment_content = attachment.read()
+            instance.attachment_checksum = sha256(instance.attachment_content).hexdigest()
         if commit:
             instance.save()
             self.save_m2m()
+        return instance
+
+
+class EmployeeDocumentMultipleFileInput(forms.ClearableFileInput):
+    allow_multiple_selected = True
+
+
+class EmployeeDocumentMultipleFileField(forms.FileField):
+    def clean(self, data, initial=None):
+        files = data if isinstance(data, (list, tuple)) else [data] if data else []
+        return [super(EmployeeDocumentMultipleFileField, self).clean(item, initial) for item in files]
+
+
+class EmployeeDocumentBulkUploadForm(StyledModelForm):
+    MAX_FILES = 100
+    MAX_FILE_SIZE = 10 * 1024 * 1024
+    MAX_TOTAL_SIZE = 100 * 1024 * 1024
+
+    documents = EmployeeDocumentMultipleFileField(
+        required=False,
+        label="Documents",
+        widget=EmployeeDocumentMultipleFileInput(
+            attrs={"accept": ".pdf,.jpg,.jpeg,.png"},
+        ),
+        help_text="PDF, JPG, or PNG; maximum 10 MB each, 100 files/100 MB per batch.",
+    )
+
+    class Meta:
+        model = EmployeeDocumentBulkUpload
+        fields = [
+            "name", "notes", "company", "employee", "document_type",
+            "issue_date", "expiry_date",
+        ]
+
+    def clean_documents(self):
+        uploads = self.cleaned_data.get("documents") or []
+        existing_count = self.instance.lines.count() if self.instance.pk else 0
+        if existing_count + len(uploads) > self.MAX_FILES:
+            raise forms.ValidationError(f"A bulk upload supports at most {self.MAX_FILES} files.")
+        if any(upload.size == 0 or upload.size > self.MAX_FILE_SIZE for upload in uploads):
+            raise forms.ValidationError("Each document must be between 1 byte and 10 MB.")
+        if sum(upload.size for upload in uploads) > self.MAX_TOTAL_SIZE:
+            raise forms.ValidationError("New documents must total 100 MB or less.")
+        return uploads
+
+    def clean(self):
+        cleaned = super().clean()
+        company = cleaned.get("company")
+        employee = cleaned.get("employee")
+        document_type = cleaned.get("document_type")
+        if employee and company and employee.company_id != company.pk:
+            self.add_error("employee", "The employee must belong to the selected company.")
+        if document_type and company and document_type.company_id != company.pk:
+            self.add_error("document_type", "The document type must belong to the selected company.")
+        return cleaned
+
+    def _save_upload_lines(self, instance, uploads):
+        if not uploads:
+            return
+        next_sequence = (
+            instance.lines.aggregate(maximum=Max("sequence"))["maximum"] or 0
+        ) + 1
+        rows = []
+        for offset, upload in enumerate(uploads):
+            upload.seek(0)
+            content = upload.read()
+            rows.append(EmployeeDocumentBulkUploadLine(
+                batch=instance,
+                sequence=next_sequence + offset,
+                file_data=content,
+                file_name=Path(upload.name).name[:255],
+                content_type=str(getattr(upload, "content_type", ""))[:120],
+                file_size=len(content),
+                file_checksum=sha256(content).hexdigest(),
+                employee=instance.employee,
+                document_type=instance.document_type,
+                issue_date=instance.issue_date,
+                expiry_date=instance.expiry_date,
+            ))
+        EmployeeDocumentBulkUploadLine.objects.bulk_create(rows, batch_size=100)
+        instance.total_files = instance.lines.count()
+        EmployeeDocumentBulkUpload.objects.filter(pk=instance.pk).update(
+            total_files=instance.total_files,
+            total_rows=instance.total_files,
+        )
+
+    def save(self, commit=True):
+        instance = super().save(commit=False)
+        uploads = list(self.cleaned_data.get("documents") or [])
+        if not instance.name:
+            instance.name = f"Bulk Documents {timezone.localdate().isoformat()}"
+        if commit:
+            instance.save()
+            self._save_m2m()
+            self._save_upload_lines(instance, uploads)
+        else:
+            django_save_m2m = self.save_m2m
+
+            def save_m2m():
+                django_save_m2m()
+                self._save_upload_lines(instance, uploads)
+
+            self.save_m2m = save_m2m
         return instance
 
 
@@ -241,18 +540,84 @@ class LeaveEncashmentForm(StyledModelForm):
 class RawAttendanceForm(StyledModelForm):
     class Meta:
         model = RawAttendance
-        fields = ["employee", "captured_at", "event_type", "source", "device_identifier", "note"]
+        fields = [
+            "employee",
+            "captured_at",
+            "event_type",
+            "source",
+            "device_identifier",
+            "source_event_key",
+            "work_location",
+            "latitude",
+            "longitude",
+            "mock_location",
+            "face_similarity",
+            "note",
+        ]
+
+    def clean(self):
+        cleaned = super().clean()
+        if self.instance.pk and self.instance.approval_status != RawAttendance.ApprovalStatus.PENDING:
+            raise forms.ValidationError("Only a pending raw punch can be edited.")
+        return cleaned
+
+    def save(self, commit=True):
+        instance = super().save(commit=False)
+        if instance._state.adding:
+            # UI-entered punches must pass the same explicit review gate as
+            # devices configured with require_approval.
+            instance.approval_status = RawAttendance.ApprovalStatus.PENDING
+            instance.approval_by = None
+            instance.approval_at = None
+            instance.rejection_reason = ""
+            instance.processed = False
+            instance.processing_error = ""
+        if commit:
+            instance.save()
+            self.save_m2m()
+        return instance
 
 
 class AttendanceChangeRequestForm(StyledModelForm):
     class Meta:
         model = AttendanceChangeRequest
-        fields = ["employee", "attendance_date", "requested_check_in", "requested_check_out", "reason"]
+        fields = [
+            "employee", "attendance_date", "date_end",
+            "requested_check_in", "requested_check_out", "reason",
+        ]
 
     def clean(self):
         cleaned = super().clean()
-        if cleaned.get("requested_check_in") is None and cleaned.get("requested_check_out") is None:
+        start_date = cleaned.get("attendance_date")
+        end_date = cleaned.get("date_end") or start_date
+        if start_date and end_date and end_date < start_date:
+            self.add_error("date_end", "End date must be on or after the start date.")
+        if start_date and end_date and (end_date - start_date).days > 31:
+            self.add_error("date_end", "One correction request can cover at most 32 calendar days.")
+        if (
+            start_date == end_date
+            and cleaned.get("requested_check_in") is None
+            and cleaned.get("requested_check_out") is None
+            and not (self.instance.pk and self.instance.correction_lines.exists())
+        ):
             self.add_error("requested_check_in", "Enter a corrected check-in or check-out time.")
+        return cleaned
+
+
+class AttendanceChangeRequestLineForm(StyledModelForm):
+    class Meta:
+        model = AttendanceChangeRequestLine
+        fields = ["request", "attendance_date", "requested_check_in", "requested_check_out"]
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields["request"].queryset = self.fields["request"].queryset.filter(status="draft")
+
+    def clean(self):
+        cleaned = super().clean()
+        request = cleaned.get("request")
+        if self.instance.pk and request and request.pk != self.instance.request_id:
+            self.add_error("request", "The parent request cannot be changed after this line is created.")
         return cleaned
 
 
@@ -263,17 +628,66 @@ class EmploymentContractForm(StyledModelForm):
             "employee",
             "number",
             "contract_type",
+            "contract_type_record",
+            "department",
+            "job_position",
+            "branch",
+            "manager",
+            "work_location",
             "start_date",
             "end_date",
+            "currency",
             "salary_package",
+            "pesangon_package",
             "base_salary",
             "daily_wage",
+            "hourly_wage",
+            "arrears_date",
+            "promotion_date",
+            "schedule_pay",
             "letter_template",
+            "previous_contract",
+            "career_transition_request",
             "notes",
         ]
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields["number"].required = False
+        self.fields["number"].help_text = "Leave blank to allocate the next company/year contract number."
+        self.fields["currency"].required = False
+        self.fields["currency"].help_text = "Defaults to the employee company currency."
+        selected_employee_id = self.instance.employee_id if self.instance and self.instance.pk else None
+        unavailable_employee_ids = EmploymentContract.objects.filter(
+            status__in=[
+                EmploymentContract.Status.DRAFT,
+                EmploymentContract.Status.SUBMITTED,
+                EmploymentContract.Status.ACTIVE,
+            ]
+        ).exclude(pk=self.instance.pk).values_list("employee_id", flat=True)
+        employee_queryset = self.fields["employee"].queryset.exclude(pk__in=unavailable_employee_ids)
+        if selected_employee_id:
+            employee_queryset = self.fields["employee"].queryset.filter(
+                Q(pk=selected_employee_id) | ~Q(pk__in=unavailable_employee_ids)
+            )
+        self.fields["employee"].queryset = employee_queryset
+
     def clean(self):
         cleaned = super().clean()
+        employee = cleaned.get("employee")
+        if employee:
+            self.instance.employee = employee
+            self.instance.company = employee.company
+            self.instance.department = cleaned.get("department") or employee.department_record
+            self.instance.job_position = cleaned.get("job_position") or employee.job_position
+            self.instance.branch = cleaned.get("branch") or employee.branch
+            self.instance.manager = cleaned.get("manager") or employee.supervisor
+            self.instance.work_location = cleaned.get("work_location") or employee.work_location
+            self.instance.currency = cleaned.get("currency") or employee.company.currency
+            grade = employee.grade
+            if grade and grade.maximum_salary is not None and not cleaned.get("base_salary"):
+                cleaned["base_salary"] = grade.maximum_salary
+                self.instance.base_salary = grade.maximum_salary
         salary_package = cleaned.get("salary_package")
         if salary_package and cleaned.get("base_salary") == 0:
             cleaned["base_salary"] = salary_package.base_salary
@@ -321,7 +735,37 @@ class ContractAllowanceWorkspaceForm(ContractAllowanceForm):
 class ContractOvertimeComponentForm(StyledModelForm):
     class Meta:
         model = ContractOvertimeComponent
-        fields = ["component", "rate_multiplier", "effective_date", "end_date", "active", "notes"]
+        fields = [
+            "component", "source_amount", "status", "rate_basis", "rate_multiplier",
+            "effective_date", "end_date", "active", "notes",
+        ]
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        for field_name in ("source_amount", "status", "rate_basis"):
+            self.fields[field_name].required = False
+        self.fields["source_amount"].help_text = (
+            "Defaults to the selected salary component amount."
+        )
+
+    def clean(self):
+        cleaned = super().clean()
+        component = cleaned.get("component")
+        if component:
+            self.instance.source_type = ContractOvertimeComponent.SourceType.MANUAL
+            self.instance.component_key = ""
+            self.instance.code = component.code
+            self.instance.name = component.name
+            if cleaned.get("source_amount") in (None, 0):
+                cleaned["source_amount"] = component.default_amount
+                self.instance.source_amount = component.default_amount
+        if not cleaned.get("status"):
+            cleaned["status"] = ContractOvertimeComponent.Status.NOT_INCLUDED
+            self.instance.status = ContractOvertimeComponent.Status.NOT_INCLUDED
+        if not cleaned.get("rate_basis"):
+            cleaned["rate_basis"] = ContractOvertimeComponent.RateBasis.MONTHLY
+            self.instance.rate_basis = ContractOvertimeComponent.RateBasis.MONTHLY
+        return cleaned
 
 
 class ContractAttachmentForm(StyledModelForm):

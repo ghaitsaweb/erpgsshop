@@ -1,0 +1,59 @@
+{% extends "base.html" %}
+{% load static %}
+{% block title %}Manage Employee Documents · ERP GSSHOP{% endblock %}
+{% block page_title %}Manage Employee Documents{% endblock %}
+{% block extra_css %}<link rel="stylesheet" href="{% static 'hr/employee-document-dashboard.css' %}">{% endblock %}
+{% block content %}
+  <section class="edoc-dashboard">
+    <header class="edoc-dashboard__header">
+      <div><p class="eyebrow">Compliance</p><h1>Manage Employee Documents</h1><p>Monitor expiry and compliance across the organization.</p></div>
+      <div class="edoc-dashboard__actions">
+        <a class="btn btn-secondary" href="?view=table">Table View</a>
+        {% if can_bulk_upload %}<a class="btn btn-secondary" href="{% url 'entity_list' 'employee-document-bulk-uploads' %}">Bulk Upload</a>{% endif %}
+        {% if can_add %}<a class="btn btn-primary" href="{% url 'entity_create' entity %}">+ Add Employee Document</a>{% endif %}
+      </div>
+    </header>
+
+    <form class="edoc-dashboard__filters" method="get">
+      <input class="form-control" type="search" name="q" value="{{ query }}" placeholder="Search employee or document">
+      <select class="form-control" name="department">
+        <option value="">All Departments</option>
+        {% for item in departments %}<option value="{{ item.pk }}"{% if selected_department == item.pk %} selected{% endif %}>{{ item.name }}</option>{% endfor %}
+      </select>
+      <select class="form-control" name="document_type">
+        <option value="">All Document Types</option>
+        {% for item in document_types %}<option value="{{ item.pk }}"{% if selected_document_type == item.pk %} selected{% endif %}>{{ item.name }}</option>{% endfor %}
+      </select>
+      <select class="form-control" name="compliance">
+        <option value="">All Compliance</option>
+        <option value="compliant"{% if selected_compliance == 'compliant' %} selected{% endif %}>Compliant</option>
+        <option value="non_compliant"{% if selected_compliance == 'non_compliant' %} selected{% endif %}>Non-Compliant</option>
+        <option value="not_required"{% if selected_compliance == 'not_required' %} selected{% endif %}>Not Required</option>
+      </select>
+      <button class="btn btn-secondary" type="submit">Apply</button>
+    </form>
+
+    <div class="edoc-board">
+      {% for column in columns %}
+        <section class="edoc-column edoc-column--{{ column.key }}">
+          <header><h2>{{ column.label }}</h2><span>{{ column.count }}</span></header>
+          <div class="edoc-column__stack">
+            {% for document in column.records %}
+              <article class="edoc-card">
+                <div class="edoc-card__top"><div><strong>{{ document.name }}</strong><small>{{ document.document_type }} · Version {{ document.version }}</small></div>{% if document.document_type.mandatory %}<span class="edoc-pill edoc-pill--mandatory">Mandatory</span>{% endif %}</div>
+                <div class="edoc-card__employee"><span>{{ document.employee.name|slice:":1"|upper }}</span><div><strong>{{ document.employee.name }}</strong><small>{{ document.department|default:"No department" }} · {{ document.job_position|default:"No position" }}</small></div></div>
+                <div class="edoc-card__meta"><span>{% if document.expiry_date %}{{ document.days_to_expiry }} days · {{ document.expiry_date|date:"d M Y" }}{% else %}No expiry{% endif %}</span><span class="edoc-pill">{{ document.get_compliance_status_display }}</span></div>
+                <footer>
+                  <a class="btn btn-secondary btn-sm" href="{% url 'entity_edit' entity document.pk %}">Quick View</a>
+                  {% if can_change and document.document_status == 'expiring' %}<form method="post" action="{% url 'document_action' entity document.pk 'send-reminder' %}">{% csrf_token %}<button class="btn btn-secondary btn-sm" type="submit">Remind</button></form>{% endif %}
+                  {% if can_add and not document.document_type.allow_multiple_versions and document.status == 'active' and document.is_latest_version %}<a class="btn btn-primary btn-sm" href="{% url 'entity_create' entity %}?replace={{ document.pk }}">Replace</a>{% endif %}
+                </footer>
+              </article>
+            {% empty %}<div class="edoc-column__empty">No documents</div>{% endfor %}
+            {% if column.has_more %}<p class="edoc-column__more">Showing the first 50 records. Refine the filters to narrow the board.</p>{% endif %}
+          </div>
+        </section>
+      {% endfor %}
+    </div>
+  </section>
+{% endblock %}

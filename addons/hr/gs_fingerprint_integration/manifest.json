@@ -1,0 +1,14 @@
+{
+  "slug": "gs-fingerprint-integration",
+  "name": "GS Fingerprint Integration",
+  "category": "People Add-ons",
+  "summary": "Device-owned fingerprint enrollment and idempotent raw attendance synchronization.",
+  "icon": "FP",
+  "version": "1.0.0",
+  "status": "beta",
+  "enabled": true,
+  "sequence": 20,
+  "dependencies": ["hr"],
+  "route": "/admin/gs_fingerprint_integration/fingerprintdevice/",
+  "django_app": "addons.hr.gs_fingerprint_integration.apps.GSFingerprintIntegrationConfig"
+}

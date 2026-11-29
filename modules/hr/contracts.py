@@ -18,7 +18,9 @@ from .models import (
     ContractAllowance,
     ContractAllowanceHistory,
     ContractLetter,
+    ContractOvertimeComponent,
     EmploymentContract,
+    EmploymentContractSequence,
     SalaryComponent,
 )
 
@@ -32,6 +34,132 @@ CONTRACT_TRANSITIONS = {
     "expire": (EmploymentContract.Status.ACTIVE, EmploymentContract.Status.EXPIRED),
     "terminate": (EmploymentContract.Status.ACTIVE, EmploymentContract.Status.TERMINATED),
 }
+
+CONTRACT_STATE_BATCH_SIZE = 500
+
+
+@transaction.atomic
+def allocate_contract_number(company_id, contract_date=None):
+    """Allocate one company/year contract number under a row lock."""
+    if not company_id:
+        raise ValidationError("A company is required before allocating a contract number.")
+    contract_date = contract_date or timezone.localdate()
+    sequence, _created = EmploymentContractSequence.objects.select_for_update().get_or_create(
+        company_id=company_id,
+        year=contract_date.year,
+        defaults={"next_number": 1},
+    )
+    value = sequence.next_number
+    sequence.next_number = value + 1
+    sequence.save(update_fields=["next_number", "updated_at"])
+    company_code = sequence.company.code.upper()
+    return f"CON/{company_code}/{contract_date.year}/{value:05d}"
+
+
+def _overtime_source_values(contract):
+    basic_salary = _basic_salary(contract)
+    sources = [
+        {
+            "sequence": 10,
+            "source_type": ContractOvertimeComponent.SourceType.CONTRACT_FIELD,
+            "component_key": "field:wage",
+            "code": "WAGE",
+            "name": "Wage",
+            "rate_basis": ContractOvertimeComponent.RateBasis.MONTHLY,
+            "source_amount": basic_salary,
+            "status": (
+                ContractOvertimeComponent.Status.INCLUDED
+                if basic_salary else ContractOvertimeComponent.Status.NOT_INCLUDED
+            ),
+        },
+        {
+            "sequence": 20,
+            "source_type": ContractOvertimeComponent.SourceType.CONTRACT_FIELD,
+            "component_key": "field:wage_daily",
+            "code": "WAGE_DAILY",
+            "name": "Daily Wage",
+            "rate_basis": ContractOvertimeComponent.RateBasis.DAILY,
+            "source_amount": contract.daily_wage or Decimal("0.00"),
+            "status": (
+                ContractOvertimeComponent.Status.INCLUDED
+                if not basic_salary and contract.daily_wage and not contract.hourly_wage
+                else ContractOvertimeComponent.Status.NOT_INCLUDED
+            ),
+        },
+        {
+            "sequence": 30,
+            "source_type": ContractOvertimeComponent.SourceType.CONTRACT_FIELD,
+            "component_key": "field:wage_hourly",
+            "code": "WAGE_HOURLY",
+            "name": "Hourly Wage",
+            "rate_basis": ContractOvertimeComponent.RateBasis.HOURLY,
+            "source_amount": contract.hourly_wage or Decimal("0.00"),
+            "status": (
+                ContractOvertimeComponent.Status.INCLUDED
+                if not basic_salary and contract.hourly_wage
+                else ContractOvertimeComponent.Status.NOT_INCLUDED
+            ),
+        },
+    ]
+    current_allowances = {}
+    allowance_rows = (
+        ContractAllowance.objects.filter(contract=contract, active=True)
+        .select_related("component")
+        .order_by("component_id", "-effective_date", "-pk")
+        .iterator(chunk_size=500)
+    )
+    for allowance in allowance_rows:
+        current_allowances.setdefault(allowance.component_id, allowance)
+    for index, allowance in enumerate(current_allowances.values(), start=1):
+        sources.append(
+            {
+                "sequence": 100 + index,
+                "source_type": ContractOvertimeComponent.SourceType.ALLOWANCE,
+                "component_key": f"allowance:{allowance.component_id}",
+                "code": allowance.component.code,
+                "name": allowance.component.name,
+                "rate_basis": ContractOvertimeComponent.RateBasis.MONTHLY,
+                "source_amount": allowance.amount,
+                "status": ContractOvertimeComponent.Status.NOT_INCLUDED,
+            }
+        )
+    return sources
+
+
+@transaction.atomic
+def sync_contract_overtime_components(contract):
+    """Synchronize HMX-derived overtime sources while preserving user inclusion choices."""
+    sources = _overtime_source_values(contract)
+    source_by_key = {source["component_key"]: source for source in sources}
+    existing = list(
+        ContractOvertimeComponent.objects.select_for_update()
+        .filter(contract=contract)
+        .exclude(source_type=ContractOvertimeComponent.SourceType.MANUAL)
+        .order_by("pk")
+        .iterator(chunk_size=500)
+    )
+    existing_by_key = {line.component_key: line for line in existing}
+    to_update = []
+    to_create = []
+    update_fields = ["sequence", "source_type", "code", "name", "rate_basis", "source_amount", "updated_at"]
+    now = timezone.now()
+    for key, source in source_by_key.items():
+        line = existing_by_key.get(key)
+        if line is None:
+            to_create.append(ContractOvertimeComponent(contract=contract, **source))
+            continue
+        for field_name in update_fields[:-1]:
+            setattr(line, field_name, source[field_name])
+        line.updated_at = now
+        to_update.append(line)
+    obsolete_ids = [line.pk for line in existing if line.component_key not in source_by_key]
+    if obsolete_ids:
+        ContractOvertimeComponent.objects.filter(pk__in=obsolete_ids).delete()
+    if to_update:
+        ContractOvertimeComponent.objects.bulk_update(to_update, update_fields, batch_size=500)
+    if to_create:
+        ContractOvertimeComponent.objects.bulk_create(to_create, batch_size=500)
+    return len(to_update), len(to_create), len(obsolete_ids)
 
 
 def _allowance_total(contract, effective_date):
@@ -200,6 +328,7 @@ def add_contract_allowance_version(*, contract, component, amount, effective_dat
         reason=reason,
     )
     refresh_contract_compensation(contract, actor, effective_date=effective_date)
+    sync_contract_overtime_components(contract)
     return allowance
 
 
@@ -225,12 +354,25 @@ def transition_employment_contract(contract, action, actor=None):
             overlaps = overlaps.filter(start_date__lte=contract.end_date)
         if overlaps.exists():
             raise ValidationError("This employee already has an active contract for the same date range.")
+        if (
+            action == "activate"
+            and contract.previous_contract_id
+            and contract.previous_contract.status == EmploymentContract.Status.ACTIVE
+        ):
+            raise ValidationError(
+                "Cannot set this contract to Running because the previous contract is still Running. "
+                "Please expire the previous contract first."
+            )
     elif action == "expire":
-        if not contract.end_date or contract.end_date > timezone.localdate():
-            raise ValidationError("A contract can expire only on or after its end date.")
+        contract.end_date = timezone.localdate()
 
     contract.status = transition[1]
-    contract.save(update_fields=["status", "updated_at"])
+    update_fields = ["status", "updated_at"]
+    if action == "expire":
+        update_fields.append("end_date")
+    contract.save(update_fields=update_fields)
+    if action in {"submit", "activate"}:
+        sync_contract_overtime_components(contract)
     if action == "activate":
         compensation = refresh_contract_compensation(contract, actor)
         letter = generate_contract_letter(contract, actor) if actor is not None else None
@@ -239,3 +381,36 @@ def transition_employment_contract(contract, action, actor=None):
             "contract_letter_id": letter.pk if letter else None,
         }
     return contract
+
+
+@transaction.atomic
+def update_due_contract_states(today=None, batch_size=CONTRACT_STATE_BATCH_SIZE):
+    """Advance due contracts in a bounded, retry-safe cron batch."""
+    today = today or timezone.localdate()
+    batch_size = max(1, min(int(batch_size), CONTRACT_STATE_BATCH_SIZE))
+    submitted_ids = list(
+        EmploymentContract.objects.filter(
+            status=EmploymentContract.Status.SUBMITTED,
+            start_date__lte=today,
+        )
+        .order_by("start_date", "pk")
+        .values_list("pk", flat=True)[:batch_size]
+    )
+    running_ids = list(
+        EmploymentContract.objects.filter(
+            status=EmploymentContract.Status.ACTIVE,
+            end_date__isnull=False,
+            end_date__lte=today,
+        )
+        .order_by("end_date", "pk")
+        .values_list("pk", flat=True)[:batch_size]
+    )
+    activated = EmploymentContract.objects.filter(
+        pk__in=submitted_ids,
+        status=EmploymentContract.Status.SUBMITTED,
+    ).update(status=EmploymentContract.Status.ACTIVE, updated_at=timezone.now())
+    expired = EmploymentContract.objects.filter(
+        pk__in=running_ids,
+        status=EmploymentContract.Status.ACTIVE,
+    ).update(status=EmploymentContract.Status.EXPIRED, updated_at=timezone.now())
+    return {"activated": activated, "expired": expired}

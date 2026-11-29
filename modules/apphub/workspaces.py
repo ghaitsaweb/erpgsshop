@@ -1565,6 +1565,7 @@ APP_MENU_GROUPS = {
                 {"label": "Face Recognition Profiles", "entity": "face-recognition-profiles"},
                 {"label": "Contract Allowance History", "entity": "contract-allowance-history"},
                 {"label": "Document Bulk Uploads", "entity": "employee-document-bulk-uploads"},
+                {"label": "Document Bulk Upload Lines", "entity": "employee-document-bulk-upload-lines"},
                 {"label": "Employee Document History", "entity": "employee-document-history"},
             ],
         },

@@ -18,7 +18,12 @@ from core.record_navigation import build_record_navigation
 from modules.approval_workflow.models import ApprovalInstance
 from modules.approval_workflow.services import can_user_act
 
-from .contracts import add_contract_allowance_version, generate_contract_letter, refresh_contract_compensation
+from .contracts import (
+    add_contract_allowance_version,
+    generate_contract_letter,
+    refresh_contract_compensation,
+    sync_contract_overtime_components,
+)
 from .forms import (
     ContractAllowanceWorkspaceForm,
     ContractAttachmentForm,
@@ -64,6 +69,7 @@ def contract_create(request, config, *, scope_form):
     if form.is_valid():
         with transaction.atomic():
             contract = form.save()
+            sync_contract_overtime_components(contract)
             _audit(contract, request.user, "create", {"source": "contract_create_workspace"})
         messages.success(request, "Draft employment contract created. Add its related terms, then submit it for approval.")
         return redirect(_workspace_url(contract, "overview"))
@@ -78,6 +84,24 @@ def contract_create(request, config, *, scope_form):
             "is_new": True,
         },
     )
+
+
+def create_contract_allowance_from_form(*, form, actor):
+    """Persist a Contract allowance through the module-owned versioning contract."""
+    contract = form.cleaned_data["contract"]
+    if contract.status == contract.Status.ACTIVE:
+        return add_contract_allowance_version(
+            contract=contract,
+            component=form.cleaned_data["component"],
+            amount=form.cleaned_data["amount"],
+            effective_date=form.cleaned_data["effective_date"],
+            end_date=form.cleaned_data.get("end_date"),
+            actor=actor,
+            reason=form.cleaned_data["change_reason"],
+        )
+    allowance = form.save()
+    sync_contract_overtime_components(contract)
+    return allowance
 
 
 def _audit(contract, actor, action, details=None):
@@ -187,7 +211,21 @@ def _approval_level_progress(approval):
 def contract_workspace(request, config, scoped_queryset, pk, *, can_change, can_workflow, scope_form):
     """Render and mutate only the related records belonging to one visible Contract."""
     contract = get_object_or_404(
-        scoped_queryset.select_related("employee__company", "salary_package", "letter_template"),
+        scoped_queryset.select_related(
+            "employee__company",
+            "employee__grade",
+            "salary_package",
+            "pesangon_package",
+            "letter_template",
+            "contract_type_record",
+            "department",
+            "job_position",
+            "branch",
+            "manager",
+            "work_location",
+            "previous_contract",
+            "career_transition_request",
+        ),
         pk=pk,
     )
     tab = request.GET.get("tab", "overview")
@@ -205,16 +243,17 @@ def contract_workspace(request, config, scoped_queryset, pk, *, can_change, can_
             return redirect(_workspace_url(contract, tab))
         try:
             if action == "save_contract":
-                if contract.status != "draft":
-                    raise ValidationError("Only a draft contract can be edited. Use the contract workflow for lifecycle changes.")
+                if contract.status not in {"draft", "active"}:
+                    raise ValidationError("Submitted and historical contracts are locked from business-term changes.")
                 with transaction.atomic():
                     locked = get_object_or_404(
-                        scoped_queryset.select_for_update().select_related("employee__company"), pk=pk
+                        scoped_queryset.select_for_update().select_related("employee__company", "employee__grade"), pk=pk
                     )
                     form = EmploymentContractForm(request.POST, request.FILES, instance=locked)
                     scope_form(form)
                     if form.is_valid():
                         updated = form.save()
+                        sync_contract_overtime_components(updated)
                         _audit(updated, request.user, "edit", {"source": "contract_workspace"})
                         messages.success(request, "Employment contract updated.")
                         return redirect(_workspace_url(updated, "overview"))
@@ -251,6 +290,7 @@ def contract_workspace(request, config, scoped_queryset, pk, *, can_change, can_
                             allowance.contract = contract
                             allowance.full_clean()
                             allowance.save()
+                            sync_contract_overtime_components(contract)
                             _audit(contract, request.user, "add_allowance", {"allowance_id": allowance.pk})
                     messages.success(request, "Allowance version added to the contract.")
                     return redirect(_workspace_url(contract, "allowances"))
@@ -448,7 +488,7 @@ def contract_workspace(request, config, scoped_queryset, pk, *, can_change, can_
             "active_tab": tab,
             "can_change": can_change,
             "can_manage_terms": can_change and contract.status in {"draft", "active"},
-            "can_edit_contract": can_change and contract.status == "draft",
+            "can_edit_contract": can_change and contract.status in {"draft", "active"},
             "workflow_actions": actions,
             "compensation_snapshots": compensation_snapshots,
             "allowances": allowances,

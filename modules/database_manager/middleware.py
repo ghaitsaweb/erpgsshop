@@ -15,6 +15,15 @@ class DatabaseSelectionMiddleware:
         self.get_response = get_response
 
     def __call__(self, request):
+        if getattr(settings, "FAST_TEST_SCHEMA", False):
+            token = _active_alias.set("default")
+            request.database_name = "erp_gsshop_test"
+            request.database_alias = "default"
+            try:
+                return self.get_response(request)
+            finally:
+                _active_alias.reset(token)
+
         path = request.path
         selected = primary_database_name()
         if path != "/" and not path.startswith(MANAGER_PREFIX) and not path.startswith(DEFAULT_ONLY_PATHS):

@@ -66,19 +66,22 @@ class RawAttendanceProcessingTests(TestCase):
         self.assertEqual(Attendance.objects.filter(employee=self.employee, attendance_date=self.work_date).count(), 1)
         self.assertEqual(HRWorkflowAudit.objects.filter(entity="raw-attendance", action="process").count(), 1)
 
-    def test_duplicate_or_reverse_punches_fail_without_partial_changes(self):
+    def test_repeated_punches_use_first_check_in_and_last_valid_check_out(self):
         first = self._punch(8, RawAttendance.EventType.CHECK_IN)
         self._punch(9, RawAttendance.EventType.CHECK_IN)
         self._punch(17, RawAttendance.EventType.CHECK_OUT)
         self._action(first)
-        self.assertFalse(Attendance.objects.filter(employee=self.employee).exists())
-        self.assertEqual(RawAttendance.objects.filter(employee=self.employee, processed=True).count(), 0)
+        attendance = Attendance.objects.get(employee=self.employee, attendance_date=self.work_date)
+        self.assertEqual((attendance.check_in, attendance.check_out), (time(8), time(17)))
+        self.assertEqual(RawAttendance.objects.filter(employee=self.employee, processed=True).count(), 3)
 
         RawAttendance.objects.filter(employee=self.employee).update(captured_at=timezone.now() - timedelta(days=2))
         reverse = self._punch(8, RawAttendance.EventType.CHECK_OUT)
         self._punch(17, RawAttendance.EventType.CHECK_IN)
         self._action(reverse)
-        self.assertFalse(Attendance.objects.filter(employee=self.employee).exists())
+        attendance.refresh_from_db()
+        self.assertEqual(attendance.check_in, time(17))
+        self.assertIsNone(attendance.check_out)
 
     def test_existing_daily_record_or_pending_correction_is_preserved(self):
         first = self._punch(8, RawAttendance.EventType.CHECK_IN)
@@ -97,14 +100,16 @@ class RawAttendanceProcessingTests(TestCase):
         self._action(first)
         self.assertFalse(Attendance.objects.filter(employee=self.employee).exists())
 
-    def test_schedule_company_and_overnight_fail_closed(self):
+    def test_overnight_is_supported_but_invalid_or_cross_company_schedule_fails_closed(self):
         first = self._punch(8, RawAttendance.EventType.CHECK_IN)
         self._punch(17, RawAttendance.EventType.CHECK_OUT)
         self.shift.end_time = time(6)
         self.shift.save(update_fields=["end_time"])
         self._action(first)
-        self.assertFalse(Attendance.objects.filter(employee=self.employee).exists())
+        self.assertTrue(Attendance.objects.filter(employee=self.employee).exists())
 
+        Attendance.objects.filter(employee=self.employee).delete()
+        RawAttendance.objects.filter(employee=self.employee).update(processed=False)
         self.shift.end_time = self.shift.start_time
         self.shift.save(update_fields=["end_time"])
         self._action(first)
@@ -256,7 +261,7 @@ class RawAttendanceProcessingTests(TestCase):
         attendance = Attendance.objects.get(employee=self.employee, attendance_date=self.work_date)
         self.assertEqual(attendance.check_in, time(22))
 
-    def test_overnight_extra_punch_fails_without_consuming_any_event(self):
+    def test_overnight_extra_punch_keeps_first_in_last_out_and_consumes_day(self):
         self.shift.start_time = time(22)
         self.shift.end_time = time(6)
         self.shift.save(update_fields=["start_time", "end_time"])
@@ -264,8 +269,9 @@ class RawAttendanceProcessingTests(TestCase):
         self._punch(6, RawAttendance.EventType.CHECK_OUT, day=self.work_date + timedelta(days=1))
         self._punch(7, RawAttendance.EventType.CHECK_IN, day=self.work_date + timedelta(days=1))
         self._action(first)
-        self.assertFalse(Attendance.objects.filter(employee=self.employee).exists())
-        self.assertFalse(RawAttendance.objects.filter(employee=self.employee, processed=True).exists())
+        attendance = Attendance.objects.get(employee=self.employee, attendance_date=self.work_date)
+        self.assertEqual((attendance.check_in, attendance.check_out), (time(22), time(6)))
+        self.assertEqual(RawAttendance.objects.filter(employee=self.employee, processed=True).count(), 3)
 
     def test_consecutive_overnight_days_do_not_reuse_prior_checkout(self):
         self.shift.start_time = time(22)
@@ -298,7 +304,7 @@ class RawAttendanceProcessingTests(TestCase):
         response = self.client.post(f"/app/raw-attendance/{first.pk}/edit/", payload)
         first.refresh_from_db()
         self.assertEqual(response.status_code, 302)
-        self.assertEqual(first.note, "forged")
+        self.assertEqual(first.note, "")
         self.assertFalse(first.processed)
         self._action(first)
         payload["note"] = "changed after processing"

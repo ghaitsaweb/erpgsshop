@@ -1,9 +1,15 @@
 from celery import shared_task
+from django.core.mail import send_mail
 from django.utils import timezone
 
+from .disciplinary import expire_disciplinary_cases, render_disciplinary_letter
 from .leave_buckets import expire_leave_buckets
-from .document_lifecycle import expire_employee_documents
-from .models import EmployeeDocument, LeaveBucket
+from .document_lifecycle import expire_employee_documents, refresh_employee_document_compliance
+from .document_notifications import (
+    dispatch_document_expiry_notifications,
+    queue_document_expiry_notifications,
+)
+from .models import EmployeeDisciplinary, EmployeeDocument, EmployeeDocumentNotification, LeaveBucket
 from .payroll_runs import (
     mark_payroll_processing_failed,
     process_payroll_generation_batch,
@@ -34,6 +40,92 @@ def expire_employee_documents_task():
     ).exists():
         expire_employee_documents_task.apply_async(countdown=10)
     return touched
+
+
+@shared_task(name="hr.expire_disciplinary_cases", ignore_result=True)
+def expire_disciplinary_cases_task():
+    touched = expire_disciplinary_cases(batch_size=EXPIRY_BATCH_SIZE, max_batches=EXPIRY_MAX_BATCHES)
+    if touched == EXPIRY_BATCH_SIZE * EXPIRY_MAX_BATCHES and EmployeeDisciplinary.objects.filter(
+        status=EmployeeDisciplinary.Status.CONFIRMED,
+        expiry_date__lte=timezone.localdate(),
+    ).exists():
+        expire_disciplinary_cases_task.apply_async(countdown=10)
+    return touched
+
+
+@shared_task(
+    bind=True,
+    name="hr.send_disciplinary_notification",
+    autoretry_for=(Exception,),
+    retry_backoff=True,
+    retry_kwargs={"max_retries": 3},
+)
+def send_disciplinary_notification_task(self, case_id, event):
+    case = (
+        EmployeeDisciplinary.objects.select_related(
+            "company", "employee__supervisor", "stage"
+        )
+        .filter(pk=case_id)
+        .first()
+    )
+    if case is None:
+        return 0
+    recipients = {
+        email.strip()
+        for email in (
+            case.employee.email,
+            case.employee.supervisor.email if case.employee.supervisor_id else "",
+        )
+        if email and email.strip()
+    }
+    if not recipients:
+        return 0
+    subject, body = render_disciplinary_letter(case)
+    if event != "confirmed":
+        subject = f"{subject} · {event.title()}"
+    return send_mail(subject, body, None, sorted(recipients), fail_silently=False)
+
+
+@shared_task(name="hr.refresh_employee_document_compliance", ignore_result=True)
+def refresh_employee_document_compliance_task(after_id=0):
+    result = refresh_employee_document_compliance(
+        after_id=after_id,
+        batch_size=EXPIRY_BATCH_SIZE,
+    )
+    if result["complete"]:
+        queue_document_expiry_notifications_task.delay()
+    else:
+        refresh_employee_document_compliance_task.apply_async(
+            args=[result["next_cursor"]],
+            countdown=2,
+        )
+    return result["updated"]
+
+
+@shared_task(name="hr.queue_document_expiry_notifications", ignore_result=True)
+def queue_document_expiry_notifications_task(after_id=0):
+    result = queue_document_expiry_notifications(
+        after_id=after_id,
+        batch_size=EXPIRY_BATCH_SIZE,
+    )
+    dispatch_document_expiry_notifications_task.delay()
+    if not result["complete"]:
+        queue_document_expiry_notifications_task.apply_async(
+            args=[result["next_cursor"]],
+            countdown=2,
+        )
+    return result["created"]
+
+
+@shared_task(name="hr.dispatch_document_expiry_notifications", ignore_result=True)
+def dispatch_document_expiry_notifications_task():
+    sent = dispatch_document_expiry_notifications(batch_size=EXPIRY_BATCH_SIZE)
+    if sent == EXPIRY_BATCH_SIZE and EmployeeDocumentNotification.objects.filter(
+        status=EmployeeDocumentNotification.Status.QUEUED,
+        scheduled_for__lte=timezone.localdate(),
+    ).exists():
+        dispatch_document_expiry_notifications_task.apply_async(countdown=2)
+    return sent
 
 
 @shared_task(name="hr.process_payroll_preview", ignore_result=True)

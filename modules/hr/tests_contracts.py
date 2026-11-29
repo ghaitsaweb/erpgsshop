@@ -1,7 +1,5 @@
 from datetime import timedelta
 from decimal import Decimal
-from unittest.mock import patch
-
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
@@ -117,7 +115,11 @@ class EmploymentContractWorkflowTests(TestCase):
         response = self.client.post(
             "/app/contracts/new/",
             {
-                "employee": self.employee.pk,
+                "employee": Employee.objects.create(
+                    company=self.company,
+                    employee_id="HRC-CREATE",
+                    name="Contract Create Employee",
+                ).pk,
                 "number": "WORKSPACE-CREATE",
                 "contract_type": "permanent",
                 "start_date": self.today.isoformat(),
@@ -160,17 +162,13 @@ class EmploymentContractWorkflowTests(TestCase):
         self.assertEqual(first.number, "FIRST")
         self.assertEqual(first.base_salary, Decimal("5000000.00"))
 
-    def test_expiry_requires_end_date_and_allows_later_contract(self):
+    def test_expiry_sets_end_date_and_allows_later_contract(self):
         first = self._contract("ENDING", end_date=self.today + timedelta(days=2))
         self._action(first, "activate")
         self._action(first, "expire")
         first.refresh_from_db()
-        self.assertEqual(first.status, "active")
-
-        with patch("modules.hr.contracts.timezone.localdate", return_value=self.today + timedelta(days=3)):
-            self._action(first, "expire")
-        first.refresh_from_db()
         self.assertEqual(first.status, "expired")
+        self.assertEqual(first.end_date, self.today)
 
         later = self._contract("LATER", start_date=self.today + timedelta(days=3))
         self._action(later, "activate")

@@ -134,25 +134,13 @@ from modules.hr.models import (
     CashAdvanceLine,
     CompanyHoliday,
     CompensationBenefit,
-    ContractAllowance,
-    ContractLetter,
-    ContractLetterTemplate,
-    ContractType,
     Department,
-    DisciplinaryStage,
-    DocumentType,
     EmployeeAddress,
     EmployeeCategory,
     EmployeeChangeRequest,
-    EmployeeChecklist,
-    EmployeeDisciplinary,
     EmployeeDocument,
-    EmployeeGrade,
     EmployeeLoanRequest,
-    EmployeeOffboarding,
-    EmployeeOnboarding,
     EmployeeRelation,
-    EmploymentContract,
     ExpenseCycle,
     ExpenseLimitConsumption,
     ExpenseProduct,
@@ -225,7 +213,6 @@ from modules.hr.change_requests import (
 )
 from modules.hr.career_transitions import transition_career_request
 from modules.hr.attendance_changes import transition_attendance_change_request
-from modules.hr.contracts import add_contract_allowance_version, transition_employment_contract
 from modules.hr.leave_requests import transition_leave_request
 from modules.hr.leave_encashments import transition_leave_encashment
 from modules.hr.leave_opening_balances import finalize_leave_opening_balance
@@ -236,22 +223,17 @@ from modules.hr.payroll_runs import (
     start_payroll_preview,
 )
 from modules.hr.payroll_payments import prepare_payroll_disbursement, post_payroll_disbursement
-from modules.hr.lifecycle_checklists import complete_lifecycle_task, transition_lifecycle_process
-from modules.hr.document_lifecycle import transition_employee_document
 from modules.hr.leave_buckets import current_allocation_availability
 from modules.hr.forms import (
     AttendanceChangeRequestForm,
     CareerTransitionRequestForm,
-    ContractAllowanceForm,
     EmployeeChangeRequestForm,
-    EmployeeDocumentForm,
-    EmploymentContractForm,
     LeaveAllocationForm,
     LeaveEncashmentForm,
     LeaveRequestForm,
     RawAttendanceForm,
 )
-from modules.hr.raw_attendance import process_raw_attendance
+from modules.hr.raw_attendance import transition_raw_attendance
 from modules.localization.models import DocumentSequence, LocalizationPack, PayrollParameter, TaxRule
 from modules.operations.models import (
     Asset,
@@ -299,9 +281,6 @@ from modules.approval_workflow.services import (
     submit_for_approval,
 )
 from modules.hr.access import can_hr_entity_action, can_hr_workflow_action, scope_hr_form, scope_hr_queryset
-from modules.hr.contract_views import contract_attachment_download as serve_contract_attachment
-from modules.hr.contract_views import contract_create
-from modules.hr.contract_views import contract_workspace
 from modules.hr.training_views import training_conduct_form, training_conduct_list
 from modules.purchase.access import (
     can_purchase_entity_action,
@@ -364,16 +343,6 @@ LEAVE_ENCASHMENT_WORKFLOW = {
 
 LEAVE_OPENING_BALANCE_WORKFLOW = {
     "finalize": {"label": "Finalize Opening Balance", "from": ["draft"], "to": "finalized", "primary": True},
-}
-
-EMPLOYMENT_CONTRACT_WORKFLOW = {
-    "submit": {"label": "Submit for Approval", "from": ["draft"], "to": "submitted", "primary": True},
-    "approve": {"label": "Approve & Activate", "from": ["submitted"], "to": "active", "primary": True},
-    "reject": {"label": "Reject", "from": ["submitted"], "to": "rejected"},
-    "cancel": {"label": "Cancel", "from": ["draft", "submitted"], "to": "cancelled"},
-    "reset": {"label": "Reset to Draft", "from": ["rejected", "cancelled"], "to": "draft"},
-    "expire": {"label": "Expire", "from": ["active"], "to": "expired"},
-    "terminate": {"label": "Terminate", "from": ["active"], "to": "terminated"},
 }
 
 PAYROLL_RUN_WORKFLOW = {
@@ -583,17 +552,6 @@ ENTITY_CONFIG = {
         "form_fields": ["company", "code", "name", "manager", "active"],
         "select_related": ["company", "manager"],
     },
-    "contracts": {
-        "model": EmploymentContract,
-        "title": "Employment Contracts",
-        "singular": "Employment Contract",
-        "columns": [("number", "Number"), ("employee", "Employee"), ("contract_type", "Type"), ("start_date", "Start"), ("end_date", "End"), ("status", "Status")],
-        "search": ["number", "employee__employee_id", "employee__name"],
-        "form": EmploymentContractForm,
-        "select_related": ["employee"],
-        "workflow": EMPLOYMENT_CONTRACT_WORKFLOW,
-        "workflow_locked_statuses": {"active", "expired", "terminated"},
-    },
     "leave-requests": {
         "model": LeaveRequest,
         "title": "Leave Requests",
@@ -677,81 +635,17 @@ ENTITY_CONFIG = {
         "model": EmployeeChangeRequest,
         "title": "Employee Change Requests",
         "singular": "Employee Change Request",
-        "columns": [("employee", "Employee"), ("field_name", "Primary Field"), ("effective_date", "Effective Date"), ("attachment_name", "Evidence"), ("status", "Status"), ("approver", "Approver")],
+        "columns": [
+            ("employee", "Employee"), ("field_name", "Primary Field"),
+            ("effective_date", "Effective Date"), ("attachment_name", "Evidence"),
+            ("status", "Status"), ("requester", "Requester"),
+            ("approver", "Approver"), ("rejection_reason", "Rejection Reason"),
+        ],
         "search": ["employee__employee_id", "employee__name", "field_name", "requested_value"],
         "form": EmployeeChangeRequestForm,
-        "select_related": ["employee", "approver"],
+        "select_related": ["employee", "requester", "approver"],
         "workflow": {key: value for key, value in APPROVAL_WORKFLOW.items() if key != "reset"},
         "workflow_locked_statuses": {"submitted", "approved", "rejected", "cancelled"},
-    },
-    "employee-documents": {
-        "model": EmployeeDocument,
-        "title": "Employee Documents",
-        "singular": "Employee Document",
-        "columns": [("employee", "Employee"), ("document_type", "Document Type"), ("document_number", "Number"), ("expiry_date", "Expiry"), ("status", "Status"), ("verified", "Verified")],
-        "search": ["employee__employee_id", "employee__name", "document_type__name", "document_number"],
-        "form": EmployeeDocumentForm,
-        "defer": ["attachment_content"],
-        "select_related": ["employee", "document_type", "replaced_by"],
-        "workflow": {
-            "verify": {"label": "Verify Document", "from": ["draft"], "to": "active", "primary": True},
-            "expire": {"label": "Mark Expired", "from": ["active"], "to": "expired"},
-            "replace": {"label": "Replace with Draft", "from": ["active"], "to": "replaced"},
-            "archive": {"label": "Archive Document", "from": ["draft", "active", "expired", "replaced"], "to": "archived"},
-            "unarchive": {"label": "Restore Document", "from": ["archived"], "to": "active"},
-        },
-        "workflow_locked_statuses": {"active", "expired", "replaced", "archived"},
-        "deletable": False,
-    },
-    "employee-disciplinary": {
-        "model": EmployeeDisciplinary,
-        "title": "Employee Disciplinary",
-        "singular": "Disciplinary Case",
-        "columns": [("reference", "Reference"), ("employee", "Employee"), ("incident_date", "Incident"), ("violation", "Violation"), ("status", "Status")],
-        "search": ["reference", "employee__employee_id", "employee__name", "violation"],
-        "form_fields": ["company", "employee", "reference", "incident_date", "violation", "stage", "expiry_date", "action_taken", "status", "notes"],
-        "select_related": ["company", "employee", "stage"],
-    },
-    "employee-checklists": {
-        "model": EmployeeChecklist,
-        "title": "Employee Checklists",
-        "singular": "Employee Checklist",
-        "columns": [("name", "Checklist"), ("lifecycle", "Lifecycle"), ("responsible_role", "Responsible Role"), ("sequence", "Sequence"), ("active", "Active")],
-        "search": ["name", "description", "responsible_role"],
-        "form_fields": ["company", "name", "lifecycle", "description", "responsible_role", "sequence", "requires_evidence", "active"],
-        "select_related": ["company"],
-    },
-    "employee-onboarding": {
-        "model": EmployeeOnboarding,
-        "title": "Employee Onboarding",
-        "singular": "Onboarding Process",
-        "columns": [("employee", "Employee"), ("start_date", "Start Date"), ("owner", "Owner"), ("progress", "Progress %"), ("status", "Status")],
-        "search": ["employee__employee_id", "employee__name", "owner__username"],
-        "form_fields": ["employee", "start_date", "owner", "notes"],
-        "select_related": ["employee", "owner"],
-        "workflow": {
-            "submit": {"label": "Start Onboarding", "from": ["draft", "submitted"], "to": "submitted", "primary": True},
-            "complete": {"label": "Complete Onboarding", "from": ["submitted"], "to": "approved"},
-            "cancel": {"label": "Cancel", "from": ["draft", "submitted"], "to": "cancelled"},
-        },
-        "workflow_locked_statuses": {"submitted", "approved", "rejected", "cancelled"},
-        "deletable": False,
-    },
-    "employee-offboarding": {
-        "model": EmployeeOffboarding,
-        "title": "Employee Offboarding",
-        "singular": "Offboarding Process",
-        "columns": [("employee", "Employee"), ("last_working_date", "Last Working Date"), ("owner", "Owner"), ("progress", "Progress %"), ("status", "Status")],
-        "search": ["employee__employee_id", "employee__name", "owner__username", "reason"],
-        "form_fields": ["employee", "last_working_date", "owner", "reason", "notes"],
-        "select_related": ["employee", "owner"],
-        "workflow": {
-            "submit": {"label": "Start Offboarding", "from": ["draft", "submitted"], "to": "submitted", "primary": True},
-            "complete": {"label": "Complete Offboarding", "from": ["submitted"], "to": "approved"},
-            "cancel": {"label": "Cancel", "from": ["draft", "submitted"], "to": "cancelled"},
-        },
-        "workflow_locked_statuses": {"submitted", "approved", "rejected", "cancelled"},
-        "deletable": False,
     },
     "raw-attendance": {
         "model": RawAttendance,
@@ -759,12 +653,32 @@ ENTITY_CONFIG = {
         "deletable": False,
         "title": "Raw Attendance",
         "singular": "Raw Attendance Event",
-        "columns": [("captured_at", "Captured At"), ("employee", "Employee"), ("event_type", "Event"), ("source", "Source"), ("processed", "Processed")],
-        "search": ["employee__employee_id", "employee__name", "source", "device_identifier"],
-        "select_related": ["employee"],
-        "workflow_field": "processed",
-        "workflow_locked_statuses": {True},
-        "workflow": {"process": {"label": "Process Day", "from": [False], "to": True, "primary": True}},
+        "columns": [
+            ("captured_at", "Captured At"), ("employee", "Employee"),
+            ("event_type", "Event"), ("source", "Source"),
+            ("approval_status", "Approval"), ("processed", "Processed"),
+        ],
+        "search": ["employee__employee_id", "employee__name", "source", "device_identifier", "source_event_key"],
+        "select_related": ["employee", "work_location", "approval_by"],
+        "workflow_field": "approval_status",
+        "workflow_locked_statuses": {
+            RawAttendance.ApprovalStatus.APPROVED,
+            RawAttendance.ApprovalStatus.REJECTED,
+        },
+        "workflow": {
+            "approve-punch": {
+                "label": "Approve Punch", "from": [RawAttendance.ApprovalStatus.PENDING],
+                "to": RawAttendance.ApprovalStatus.APPROVED, "primary": True,
+            },
+            "reject-punch": {
+                "label": "Reject Punch", "from": [RawAttendance.ApprovalStatus.PENDING],
+                "to": RawAttendance.ApprovalStatus.REJECTED,
+            },
+            "process": {
+                "label": "Process Day", "from": [RawAttendance.ApprovalStatus.APPROVED],
+                "to": RawAttendance.ApprovalStatus.APPROVED, "primary": True,
+            },
+        },
     },
     "shifts": {
         "model": Shift,
@@ -903,15 +817,6 @@ ENTITY_CONFIG = {
         "form_fields": ["company", "name", "holiday_date", "recurring", "paid"],
         "select_related": ["company"],
     },
-    "employee-grades": {
-        "model": EmployeeGrade,
-        "title": "Employee Grades",
-        "singular": "Employee Grade",
-        "columns": [("code", "Code"), ("name", "Grade"), ("company", "Company"), ("rank", "Rank"), ("active", "Active")],
-        "search": ["code", "name"],
-        "form_fields": ["company", "code", "name", "rank", "active"],
-        "select_related": ["company"],
-    },
     "skills": {
         "model": Skill,
         "title": "Skills",
@@ -919,15 +824,6 @@ ENTITY_CONFIG = {
         "columns": [("name", "Skill"), ("category", "Category"), ("company", "Company"), ("active", "Active")],
         "search": ["name", "category", "description"],
         "form_fields": ["company", "name", "category", "description", "active"],
-        "select_related": ["company"],
-    },
-    "document-types": {
-        "model": DocumentType,
-        "title": "Document Types",
-        "singular": "Document Type",
-        "columns": [("code", "Code"), ("name", "Document Type"), ("mandatory", "Mandatory"), ("has_expiry", "Has Expiry"), ("active", "Active")],
-        "search": ["code", "name"],
-        "form_fields": ["company", "code", "name", "mandatory", "has_expiry", "allow_multiple_versions", "active"],
         "select_related": ["company"],
     },
     "hr-settings": {
@@ -1449,60 +1345,15 @@ ENTITY_CONFIG.update(
             "select_related": ["employee", "exchange_with", "approver"],
             "workflow": APPROVAL_WORKFLOW,
         },
-        "contract-types": {
-            "model": ContractType,
-            "title": "Contract Types",
-            "singular": "Contract Type",
-            "columns": [("code", "Code"), ("name", "Type"), ("default_duration_months", "Duration Months"), ("renewable", "Renewable"), ("active", "Active")],
-            "search": ["code", "name"],
-            "form_fields": ["company", "code", "name", "default_duration_months", "renewable", "active"],
-            "select_related": ["company"],
-        },
-        "contract-allowances": {
-            "model": ContractAllowance,
-            "title": "Contract Allowances",
-            "singular": "Contract Allowance",
-            "columns": [("contract", "Contract"), ("component", "Component"), ("amount", "Amount"), ("effective_date", "Effective"), ("active", "Active")],
-            "search": ["contract__number", "contract__employee__name", "component__name"],
-            "form": ContractAllowanceForm,
-            "select_related": ["contract", "contract__employee", "component"],
-            "deletable": False,
-        },
-        "contract-letter-templates": {
-            "model": ContractLetterTemplate,
-            "title": "Contract Letter Templates",
-            "singular": "Contract Letter Template",
-            "columns": [("code", "Code"), ("name", "Template"), ("company", "Company"), ("letter_type", "Letter Type"), ("active", "Active")],
-            "search": ["code", "name", "letter_type", "content"],
-            "form_fields": ["company", "code", "name", "letter_type", "content", "active"],
-            "select_related": ["company"],
-        },
-        "contract-letters": {
-            "model": ContractLetter,
-            "title": "Contract Letters",
-            "singular": "Contract Letter",
-            "columns": [("letter_number", "Letter Number"), ("contract", "Contract"), ("letter_type", "Type"), ("issued_date", "Issued Date")],
-            "search": ["letter_number", "contract__number", "contract__employee__name", "letter_type"],
-            "form_fields": ["contract", "template", "letter_number", "letter_type", "issued_date", "content", "generated_by", "attachment_url", "notes"],
-            "select_related": ["contract", "contract__employee", "template", "generated_by"],
-            "creatable": False,
-            "editable": False,
-            "deletable": False,
-        },
-        "disciplinary-stages": {
-            "model": DisciplinaryStage,
-            "title": "Disciplinary Stages",
-            "singular": "Disciplinary Stage",
-            "columns": [("code", "Code"), ("name", "Stage"), ("sequence", "Sequence"), ("validity_days", "Validity Days"), ("active", "Active")],
-            "search": ["code", "name"],
-            "form_fields": ["company", "code", "name", "sequence", "validity_days", "active"],
-            "select_related": ["company"],
-        },
         "attendance-change-requests": {
             "model": AttendanceChangeRequest,
             "title": "Attendance Change Requests",
             "singular": "Attendance Change Request",
-            "columns": [("employee", "Employee"), ("attendance_date", "Date"), ("requested_check_in", "Check In"), ("requested_check_out", "Check Out"), ("status", "Status")],
+            "columns": [
+                ("employee", "Employee"), ("attendance_date", "Start Date"),
+                ("date_end", "End Date"), ("requested_check_in", "Check In"),
+                ("requested_check_out", "Check Out"), ("status", "Status"),
+            ],
             "search": ["employee__employee_id", "employee__name", "reason"],
             "form": AttendanceChangeRequestForm,
             "select_related": ["employee", "approver"],
@@ -2576,7 +2427,9 @@ def _parse_bulk_delete_ids(raw_ids):
 def _delete_queryset(user, entity, config, *, for_update=False):
     queryset = _scope_queryset(user, entity, config["model"].objects.all())
     related_fields = list(config.get("select_related", ()))
-    if config.get("parent_request_filter") and "request" not in related_fields:
+    if (
+        config.get("parent_request_filter") or config.get("locks_with_parent_status")
+    ) and "request" not in related_fields:
         related_fields.append("request")
     if related_fields:
         queryset = queryset.select_related(*related_fields)
@@ -2598,6 +2451,13 @@ def _load_delete_targets(user, entity, config, selected_ids, *, for_update=False
 
 
 def _delete_block_reason(entity, config, instance):
+    blocker = config.get("delete_blocker")
+    if blocker is not None:
+        if not callable(blocker):
+            raise ImproperlyConfigured(f"Entity '{entity}' delete_blocker must be callable.")
+        reason = blocker(instance)
+        if reason:
+            return str(reason)
     if entity == "employees":
         return "Employee records are retained for HR, payroll, and approval audit history; archive the employee instead."
     if entity == "cash-advances" and instance.status != "draft":
@@ -2615,10 +2475,12 @@ def _delete_block_reason(entity, config, instance):
     if entity == "attendance" and instance.from_raw_attendance:
         return "Raw-derived attendance must be changed through an attendance correction request."
     if (
-        config.get("parent_request_filter")
+        (config.get("parent_request_filter") or config.get("locks_with_parent_status"))
         and hasattr(instance, "request")
         and instance.request.status != "draft"
     ):
+        if entity == "attendance-change-request-lines":
+            return "Attendance correction lines can only be deleted while the request is a draft."
         return "Employee change details can only be deleted while the request is a draft."
     return ""
 
@@ -3793,6 +3655,20 @@ def entity_list(request, entity):
     queryset, config, smart_action_scope, scope_query = _apply_smart_action_scope(
         request, entity, queryset, config
     )
+    collection_handler = config.get("collection_handler")
+    if collection_handler is not None and smart_action_scope is None:
+        if not callable(collection_handler):
+            raise ImproperlyConfigured(f"Entity '{entity}' collection_handler must be callable.")
+        response = collection_handler(
+            request=request,
+            entity=entity,
+            config=config,
+            queryset=queryset,
+            can_add=config.get("creatable", True) and _can(request.user, "add", model, entity),
+            can_change=config.get("editable", True) and _can(request.user, "change", model, entity),
+        )
+        if response is not None:
+            return response
     parent_request_id = request.GET.get("request", "").strip()
     if config.get("parent_request_filter") and parent_request_id.isdecimal():
         queryset = queryset.filter(request_id=int(parent_request_id))
@@ -3973,16 +3849,24 @@ def entity_create(request, entity):
         return redirect("entity_list", entity=entity)
     if entity == "training-conducts":
         return training_conduct_form(request, config, can_change=True)
-    if entity == "contracts":
-        return contract_create(
+    create_handler = config.get("create_handler")
+    if create_handler is not None:
+        if not callable(create_handler):
+            raise ImproperlyConfigured(f"Entity '{entity}' create_handler must be callable.")
+        return create_handler(
             request,
             config,
-            scope_form=lambda form: _scope_form(form, request.user, "contracts"),
+            scope_form=lambda form: _scope_form(form, request.user, entity),
         )
     if entity in DOCUMENT_CONFIG:
         context, response = _document_context(request, entity, config)
         return response or render(request, "core/document_form.html", context)
     initial = None
+    create_initial = config.get("create_initial")
+    if create_initial is not None:
+        if not callable(create_initial):
+            raise ImproperlyConfigured(f"Entity '{entity}' create_initial must be callable.")
+        initial = create_initial(request) or None
     if config.get("parent_request_filter") and request.method == "GET" and config.get("creatable", True):
         request_id = request.GET.get("request")
         if request_id and request_id.isdecimal():
@@ -3997,21 +3881,24 @@ def entity_create(request, entity):
     form = _form_class(config)(request.POST or None, request.FILES or None, initial=initial)
     _scope_form(form, request.user, entity)
     if form.is_valid():
-        if entity == "contract-allowances" and form.cleaned_data["contract"].status == EmploymentContract.Status.ACTIVE:
-            try:
-                add_contract_allowance_version(
-                    contract=form.cleaned_data["contract"],
-                    component=form.cleaned_data["component"],
-                    amount=form.cleaned_data["amount"],
-                    effective_date=form.cleaned_data["effective_date"],
-                    end_date=form.cleaned_data.get("end_date"),
-                    actor=request.user,
-                    reason=form.cleaned_data["change_reason"],
+        create_form_handler = config.get("create_form_handler")
+        if create_form_handler is not None:
+            if not callable(create_form_handler):
+                raise ImproperlyConfigured(
+                    f"Entity '{entity}' create_form_handler must be callable."
                 )
+            try:
+                create_form_handler(form=form, actor=request.user)
             except ValidationError as exc:
                 form.add_error(None, exc)
             else:
-                messages.success(request, "Contract allowance version created and compensation refreshed.")
+                messages.success(
+                    request,
+                    config.get(
+                        "create_success_message",
+                        f"{config['singular']} created successfully.",
+                    ),
+                )
                 return redirect("entity_list", entity=entity)
         if form.errors:
             return render(
@@ -4104,15 +3991,18 @@ def entity_edit(request, entity, pk):
         messages.error(request, "This record is immutable or you do not have permission to edit it.")
         return redirect("entity_list", entity=entity)
     scoped_queryset = _scope_queryset(request.user, entity, model.objects.all())
-    if entity == "contracts":
-        return contract_workspace(
+    edit_handler = config.get("edit_handler")
+    if edit_handler is not None:
+        if not callable(edit_handler):
+            raise ImproperlyConfigured(f"Entity '{entity}' edit_handler must be callable.")
+        return edit_handler(
             request,
             config,
             scoped_queryset,
             pk,
             can_change=True,
-            can_workflow=lambda action, instance: _can_workflow(request.user, "contracts", action, instance),
-            scope_form=lambda form: _scope_form(form, request.user, "contracts"),
+            can_workflow=lambda action, instance: _can_workflow(request.user, entity, action, instance),
+            scope_form=lambda form: _scope_form(form, request.user, entity),
         )
     if entity == "raw-attendance" and request.method == "POST":
         return _edit_raw_attendance(request, config, scoped_queryset, pk)
@@ -4120,8 +4010,6 @@ def entity_edit(request, entity, pk):
         return _edit_attendance_change_request(request, config, scoped_queryset, pk)
     if entity == "employee-change-requests" and request.method == "POST":
         return _edit_employee_change_request(request, config, scoped_queryset, pk)
-    if entity == "employee-documents" and request.method == "POST":
-        return _edit_employee_document(request, config, scoped_queryset, pk)
     if entity == "employee-change-requests":
         scoped_queryset = scoped_queryset.prefetch_related(
             "change_lines",
@@ -4154,13 +4042,16 @@ def entity_edit(request, entity, pk):
         return render(request, "core/document_form.html", context)
     current_status = getattr(instance, config.get("workflow_field", "status"), None)
     locked_statuses = set(config.get("workflow_locked_statuses", {"approved", "cancelled"}))
+    edit_locked = config.get("edit_locked")
+    if edit_locked is not None and not callable(edit_locked):
+        raise ImproperlyConfigured(f"Entity '{entity}' edit_locked must be callable.")
+    custom_edit_locked = bool(edit_locked(instance)) if edit_locked is not None else False
     workflow_locked = (entity == "attendance" and instance.from_raw_attendance) or (
+        entity == "raw-attendance" and instance.processed
+    ) or (
         entity == "payslips" and instance.payroll_run_id is not None
-    ) or (
-        entity == "contract-allowances"
-        and instance.contract.status == EmploymentContract.Status.ACTIVE
-    ) or (
-        config.get("parent_request_filter")
+    ) or custom_edit_locked or (
+        (config.get("parent_request_filter") or config.get("locks_with_parent_status"))
         and instance.request.status != "draft"
     ) or (
         bool(config.get("workflow")) and current_status in locked_statuses
@@ -4183,24 +4074,32 @@ def entity_edit(request, entity, pk):
         for key, definition in config.get("workflow", {}).items()
         if current_status in definition["from"]
         and (
+            definition.get("available") is None
+            or (
+                callable(definition["available"])
+                and definition["available"](instance)
+            )
+        )
+        and not (entity == "raw-attendance" and key == "process" and instance.processed)
+        and (
             can_user_act(record_pending_approval, request.user)
             if key in {"approve", "reject"} and record_pending_approval is not None
             else _can_workflow(request.user, entity, key, instance)
         )
     ]
-    lifecycle_tasks_preview = None
-    lifecycle_tasks_has_more = False
-    if entity in {"employee-onboarding", "employee-offboarding"}:
-        preview_rows = list(instance.checklist_tasks.order_by("sequence", "pk").only(
-            "id", "name", "sequence", "requires_evidence", "evidence_document_number", "status"
-        )[:51])
-        lifecycle_tasks_preview = preview_rows[:50]
-        lifecycle_tasks_has_more = len(preview_rows) > 50
     approval_context = _approval_transaction_context(
         instance,
         request.user,
         pending=record_pending_approval,
     )
+    detail_context_provider = config.get("detail_context")
+    detail_context = {}
+    if detail_context_provider is not None:
+        if not callable(detail_context_provider):
+            raise ImproperlyConfigured(f"Entity '{entity}' detail_context must be callable.")
+        detail_context = detail_context_provider(request, instance)
+        if not isinstance(detail_context, dict):
+            raise ImproperlyConfigured(f"Entity '{entity}' detail_context must return a dictionary.")
     return render(
         request,
         "core/entity_form.html",
@@ -4214,45 +4113,14 @@ def entity_edit(request, entity, pk):
             "workflow_actions": workflow_actions,
             "workflow_locked": workflow_locked,
             "smart_actions": _record_smart_actions(request, entity, instance),
-            "lifecycle_tasks_preview": lifecycle_tasks_preview,
-            "lifecycle_tasks_has_more": lifecycle_tasks_has_more,
             "record_navigation": build_record_navigation(
                 scoped_queryset, instance, entity, request.GET.urlencode()
             ),
             "developer_meta": developer_metadata(model, entity=entity, instance=instance),
             **approval_context,
+            **detail_context,
         },
     )
-
-
-@transaction.atomic
-def _edit_employee_document(request, config, scoped_queryset, pk):
-    original = get_object_or_404(scoped_queryset.only("id", "employee_id"), pk=pk)
-    Employee.objects.select_for_update().get(pk=original.employee_id)
-    document = get_object_or_404(scoped_queryset.select_for_update(of=("self",)), pk=pk)
-    if document.status != EmployeeDocument.Status.DRAFT:
-        messages.error(request, "Only a draft employee document can be edited.")
-        return redirect("entity_edit", entity="employee-documents", pk=pk)
-    form = EmployeeDocumentForm(request.POST, request.FILES, instance=document)
-    _scope_form(form, request.user, "employee-documents")
-    if form.is_valid():
-        form.save()
-        messages.success(request, "Employee Document updated successfully.")
-        return redirect("entity_list", entity="employee-documents")
-    return render(request, "core/entity_form.html", {
-        "form": form,
-        "config": config,
-        "entity": "employee-documents",
-        "mode": "Edit",
-        "object": document,
-        "current_status": document.status,
-        "workflow_actions": [
-            {"key": key, **definition} for key, definition in config["workflow"].items()
-            if document.status in definition["from"] and _can_workflow(request.user, "employee-documents", key, document)
-        ],
-        "workflow_locked": False,
-        "developer_meta": developer_metadata(EmployeeDocument, entity="employee-documents", instance=document),
-    })
 
 
 @transaction.atomic
@@ -4261,8 +4129,12 @@ def _edit_raw_attendance(request, config, scoped_queryset, pk):
     original = get_object_or_404(scoped_queryset, pk=pk)
     Employee.objects.select_for_update().get(pk=original.employee_id)
     instance = get_object_or_404(scoped_queryset.select_for_update(), pk=pk)
-    if instance.employee_id != original.employee_id or instance.processed:
-        messages.error(request, "This raw punch changed or was already processed. Reload the record.")
+    if (
+        instance.employee_id != original.employee_id
+        or instance.processed
+        or instance.approval_status != RawAttendance.ApprovalStatus.PENDING
+    ):
+        messages.error(request, "Only an unchanged pending raw punch can be edited.")
         return redirect("entity_edit", entity="raw-attendance", pk=pk)
     form = RawAttendanceForm(request.POST, request.FILES, instance=instance)
     _scope_form(form, request.user, "raw-attendance")
@@ -4279,8 +4151,14 @@ def _edit_raw_attendance(request, config, scoped_queryset, pk):
             "entity": "raw-attendance",
             "mode": "Edit",
             "object": instance,
-            "current_status": instance.processed,
-            "workflow_actions": [{"key": "process", **config["workflow"]["process"]}],
+            "current_status": instance.approval_status,
+            "workflow_actions": [
+                {"key": key, **definition}
+                for key, definition in config["workflow"].items()
+                if instance.approval_status in definition["from"]
+                and not (key == "process" and instance.processed)
+                and _can_workflow(request.user, "raw-attendance", key, instance)
+            ],
             "workflow_locked": False,
             "developer_meta": developer_metadata(RawAttendance, entity="raw-attendance", instance=instance),
         },
@@ -4313,36 +4191,6 @@ def _edit_attendance_change_request(request, config, scoped_queryset, pk):
             "workflow_actions": [{"key": "submit", **APPROVAL_WORKFLOW["submit"]}],
             "workflow_locked": False,
             "developer_meta": developer_metadata(AttendanceChangeRequest, entity="attendance-change-requests", instance=instance),
-        },
-    )
-
-
-@transaction.atomic
-def _edit_employment_contract(request, config, scoped_queryset, pk):
-    """Reject a draft edit if another actor activated the contract first."""
-    instance = get_object_or_404(scoped_queryset.select_for_update(), pk=pk)
-    if instance.status != EmploymentContract.Status.DRAFT:
-        messages.error(request, "This record is locked by its workflow status.")
-        return redirect("entity_edit", entity="contracts", pk=pk)
-    form = EmploymentContractForm(request.POST, request.FILES, instance=instance)
-    _scope_form(form, request.user, "contracts")
-    if form.is_valid():
-        form.save()
-        messages.success(request, "Employment Contract updated successfully.")
-        return redirect("entity_list", entity="contracts")
-    return render(
-        request,
-        "core/entity_form.html",
-        {
-            "form": form,
-            "config": config,
-            "entity": "contracts",
-            "mode": "Edit",
-            "object": instance,
-            "current_status": instance.status,
-            "workflow_actions": [{"key": "submit", **EMPLOYMENT_CONTRACT_WORKFLOW["submit"]}],
-            "workflow_locked": False,
-            "developer_meta": developer_metadata(EmploymentContract, entity="contracts", instance=instance),
         },
     )
 
@@ -4532,10 +4380,15 @@ def employee_change_request_attachment(request, pk):
 @require_GET
 @login_required
 def contract_attachment_download(request, pk, attachment_pk):
-    if not _can(request.user, "view", EmploymentContract, "contracts"):
+    config = _config("contracts")
+    model = config["model"]
+    handler = config.get("attachment_download_handler")
+    if not callable(handler):
+        raise Http404("Attachment download is unavailable.")
+    if not _can(request.user, "view", model, "contracts"):
         raise Http404("Attachment not found.")
-    queryset = _scope_queryset(request.user, "contracts", EmploymentContract.objects.all())
-    return serve_contract_attachment(request, queryset, pk, attachment_pk)
+    queryset = _scope_queryset(request.user, "contracts", model.objects.all())
+    return handler(request, queryset, pk, attachment_pk)
 
 
 @require_GET
@@ -4702,12 +4555,16 @@ def document_action(request, entity, pk, action):
         local_workflow_entities = {
             "attendance-change-requests",
             "leave-requests",
-            "employee-onboarding",
-            "employee-offboarding",
-            "contracts",
             "career-transition-requests",
         }
+        workflow_handler = definition.get("handler")
+        if workflow_handler is not None and not callable(workflow_handler):
+            raise ImproperlyConfigured(
+                f"Workflow handler '{entity}.{action}' must be callable."
+            )
         approval_engine_decision = (
+            workflow_handler is None
+            and
             entity not in local_workflow_entities
             and uses_approval_engine(instance)
             and action in {"approve", "reject"}
@@ -4720,6 +4577,15 @@ def document_action(request, entity, pk, action):
         if current_status not in definition["from"]:
             messages.error(request, "That workflow action is not available for the current status.")
             return redirect("entity_edit", entity=entity, pk=pk)
+        availability = definition.get("available")
+        if availability is not None:
+            if not callable(availability):
+                raise ImproperlyConfigured(
+                    f"Workflow availability '{entity}.{action}' must be callable."
+                )
+            if not availability(instance):
+                messages.error(request, "That workflow action is not available for this record.")
+                return redirect("entity_edit", entity=entity, pk=pk)
         if entity == "product-budget-movements" and action == "approve":
             try:
                 approve_budget_movement(pk, request.user)
@@ -4736,16 +4602,24 @@ def document_action(request, entity, pk, action):
         workflow_audit_details = {}
         with transaction.atomic():
             if entity == "raw-attendance":
-                locked = get_object_or_404(scoped_queryset.select_related("employee"), pk=pk)
-                if locked.processed != current_status:
+                locked = get_object_or_404(
+                    scoped_queryset.select_for_update().select_related("employee"), pk=pk
+                )
+                if locked.approval_status != current_status:
                     updated = 0
                 else:
                     try:
-                        process_raw_attendance(locked, expected_company_id=locked.employee.company_id)
+                        locked = transition_raw_attendance(
+                            locked,
+                            action,
+                            request.user,
+                            reason=request.POST.get("reason", ""),
+                        )
                     except ValidationError as exc:
                         messages.error(request, "; ".join(exc.messages))
                         return redirect("entity_edit", entity=entity, pk=pk)
                     instance = locked
+                    actual_status = locked.approval_status
                     updated = 1
             elif entity == "attendance-change-requests":
                 locked = get_object_or_404(scoped_queryset.select_for_update(), pk=pk)
@@ -4812,50 +4686,6 @@ def document_action(request, entity, pk, action):
                     return redirect("entity_edit", entity=entity, pk=pk)
                 actual_status = instance.status
                 updated = 1
-            elif entity in {"employee-onboarding", "employee-offboarding"}:
-                try:
-                    instance = transition_lifecycle_process(instance, action, request.user)
-                except ValidationError as exc:
-                    messages.error(request, "; ".join(exc.messages))
-                    return redirect("entity_edit", entity=entity, pk=pk)
-                actual_status = instance.status
-                updated = 1
-            elif entity == "employee-lifecycle-tasks" and action == "complete":
-                try:
-                    instance = complete_lifecycle_task(
-                        instance, request.user, evidence_document_id=request.POST.get("evidence_document_id")
-                    )
-                except ValidationError as exc:
-                    messages.error(request, "; ".join(exc.messages))
-                    return redirect("entity_edit", entity=entity, pk=pk)
-                actual_status = instance.status
-                updated = 1
-            elif entity == "employee-documents":
-                try:
-                    instance = transition_employee_document(
-                        instance, action, request.user,
-                        replacement_document_id=request.POST.get("replacement_document_id"),
-                        note=request.POST.get("reason", ""),
-                    )
-                except ValidationError as exc:
-                    messages.error(request, "; ".join(exc.messages))
-                    return redirect("entity_edit", entity=entity, pk=pk)
-                actual_status = instance.status
-                updated = 1
-            elif entity == "contracts":
-                locked = get_object_or_404(scoped_queryset.select_for_update(), pk=pk)
-                if locked.status != current_status:
-                    updated = 0
-                else:
-                    try:
-                        transition_employment_contract(
-                            locked, "activate" if action == "approve" else action, request.user
-                        )
-                    except ValidationError as exc:
-                        messages.error(request, "; ".join(exc.messages))
-                        return redirect("entity_edit", entity=entity, pk=pk)
-                    instance = locked
-                    updated = 1
             elif entity == "career-transition-requests":
                 locked = get_object_or_404(
                     scoped_queryset.select_for_update(of=("self",)).select_related(
@@ -4879,7 +4709,7 @@ def document_action(request, entity, pk, action):
                     instance = locked
                     actual_status = locked.status
                     updated = 1
-            elif uses_approval_engine(instance):
+            elif workflow_handler is None and uses_approval_engine(instance):
                 locked = get_object_or_404(scoped_queryset.select_for_update(), pk=pk)
                 if locked.status != current_status:
                     updated = 0
@@ -4955,18 +4785,6 @@ def document_action(request, entity, pk, action):
                     instance = locked
                     actual_status = locked.status
                     updated = 1
-            elif entity == "contracts":
-                locked = get_object_or_404(scoped_queryset.select_for_update(), pk=pk)
-                if locked.status != current_status:
-                    updated = 0
-                else:
-                    try:
-                        transition_employment_contract(locked, action, request.user)
-                    except ValidationError as exc:
-                        messages.error(request, "; ".join(exc.messages))
-                        return redirect("entity_edit", entity=entity, pk=pk)
-                    instance = locked
-                    updated = 1
             elif entity == "career-transition-requests":
                 locked = get_object_or_404(
                     scoped_queryset.select_for_update(of=("self",)).select_related(
@@ -4990,18 +4808,17 @@ def document_action(request, entity, pk, action):
                     instance = locked
                     actual_status = locked.status
                     updated = 1
-            elif definition.get("handler") is not None:
-                handler = definition["handler"]
-                if not callable(handler):
-                    raise ImproperlyConfigured(
-                        f"Workflow handler '{entity}.{action}' must be callable."
-                    )
+            elif workflow_handler is not None:
                 locked = get_object_or_404(scoped_queryset.select_for_update(), pk=pk)
                 if getattr(locked, workflow_field) != current_status:
                     updated = 0
                 else:
                     try:
-                        instance = handler(locked, request.user)
+                        request_kwargs = {
+                            argument: request.POST.get(field_name)
+                            for argument, field_name in definition.get("request_fields", {}).items()
+                        }
+                        instance = workflow_handler(locked, request.user, **request_kwargs)
                     except ValidationError as exc:
                         messages.error(request, "; ".join(exc.messages))
                         return redirect("entity_edit", entity=entity, pk=pk)
@@ -5055,8 +4872,14 @@ def document_action(request, entity, pk, action):
                         entity=entity,
                         record_id=instance.pk,
                         action=action,
-                        previous_status="unprocessed" if entity == "raw-attendance" else current_status or "",
-                        new_status="processed" if entity == "raw-attendance" else actual_status,
+                        previous_status=(
+                            "unprocessed" if entity == "raw-attendance" and action == "process"
+                            else current_status or ""
+                        ),
+                        new_status=(
+                            "processed" if entity == "raw-attendance" and action == "process"
+                            else actual_status
+                        ),
                         actor=request.user,
                         details=getattr(instance, "_workflow_audit_details", {}),
                     )
@@ -5068,7 +4891,7 @@ def document_action(request, entity, pk, action):
                 )
         if updated != 1:
             messages.error(request, "The record changed while this action was running. Please review it again.")
-        elif entity == "raw-attendance":
+        elif entity == "raw-attendance" and action == "process":
             messages.success(request, "Raw punches processed into one daily attendance record.")
         elif approval_advanced:
             messages.success(request, "Approval recorded and advanced to the next level.")

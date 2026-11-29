@@ -2495,8 +2495,9 @@ def prepare_smart_action(key, source):
 def existing_smart_action_keys(keyed_querysets, *, batch_size=SMART_ACTION_EXISTS_BATCH_SIZE):
     """Resolve non-empty action querysets in bounded database round trips.
 
-    Every union branch selects at most one constant key, so each batch returns
-    no more rows than the fixed number of action definitions in that batch.
+    Every union branch selects one distinct constant key. This keeps output
+    bounded without LIMIT clauses inside compound statements, which SQLite
+    rejects and PostgreSQL does not need.
     """
     keyed_querysets = tuple(keyed_querysets)
     existing = set()
@@ -2507,7 +2508,8 @@ def existing_smart_action_keys(keyed_querysets, *, batch_size=SMART_ACTION_EXIST
             .annotate(
                 _smart_action_key=Value(key, output_field=CharField(max_length=255))
             )
-            .values_list("_smart_action_key", flat=True)[:1]
+            .values_list("_smart_action_key", flat=True)
+            .distinct()
             for key, queryset in batch
         ]
         if not marker_queries:

@@ -108,6 +108,7 @@ SELF_SERVICE_ENTITIES = {
     "employee-relations",
     "schedule-exchanges",
     "attendance-change-requests",
+    "attendance-change-request-lines",
     "live-tracking-sessions",
     "leave-opening-balances",
     "leave-movements",
@@ -143,6 +144,7 @@ SELF_MUTABLE_ENTITIES = {
     "expenses",
     "schedule-exchanges",
     "attendance-change-requests",
+    "attendance-change-request-lines",
     "leave-encashments",
     "employee-loan-requests",
     "training-requests",
@@ -228,6 +230,7 @@ HR_SCOPED_ENTITIES = {
     "contract-letters",
     "disciplinary-stages",
     "attendance-change-requests",
+    "attendance-change-request-lines",
     "live-tracking-sessions",
     "attendance-recomputes",
     "leave-structures",
@@ -257,8 +260,14 @@ HR_SCOPED_ENTITIES = {
     "hr-announcements",
     "contract-allowance-history",
     "employee-document-bulk-uploads",
+    "employee-document-bulk-upload-lines",
     "employee-document-history",
     "attendance-recompute-transactions",
+    "attendance-calculations",
+    "attendance-status-definitions",
+    "attendance-formula-rules",
+    "attendance-status-lines",
+    "attendance-integrity-cases",
     "leave-bulk-operations",
     "payroll-disbursements",
     "payroll-disbursement-lines",
@@ -378,24 +387,10 @@ def scope_hr_queryset(user, entity, queryset):
 
     if model is Employee:
         return queryset.filter(pk__in=employee_ids)
-    if "employee" in fields:
-        queryset = queryset.filter(employee_id__in=employee_ids)
-        if entity == "payslips":
-            groups = _group_names(user)
-            elevated = groups & (FULL_HR_GROUPS | {HR_SUPERVISOR, PAYROLL_ADMIN})
-            if not elevated:
-                queryset = queryset.filter(status__in={"confirmed", "paid"})
-        return queryset
-    if "contract" in fields:
-        return queryset.filter(contract__employee_id__in=employee_ids)
-    if "loan" in fields:
-        return queryset.filter(loan__employee_id__in=employee_ids)
-    if model._meta.model_name == "employeelifecycletask":
-        return queryset.filter(
-            Q(onboarding__employee_id__in=employee_ids)
-            | Q(offboarding__employee_id__in=employee_ids)
-        )
     model_lookup = {
+        "attendancecalculation": ("attendance__employee_id", employee_ids),
+        "attendancestatusline": ("attendance__employee_id", employee_ids),
+        "attendancechangerequestline": ("request__employee_id", employee_ids),
         "employeechangerequestline": ("request__employee_id", employee_ids),
         "employeechangerequesthistory": ("request__employee_id", employee_ids),
         "employeechangerelationhistory": ("request__employee_id", employee_ids),
@@ -418,6 +413,25 @@ def scope_hr_queryset(user, entity, queryset):
     if model_lookup:
         lookup, values = model_lookup
         return queryset.filter(**{f"{lookup}__in": values})
+    if model._meta.model_name == "attendanceformularule":
+        return queryset.filter(company_id__in=company_ids)
+    if "employee" in fields:
+        queryset = queryset.filter(employee_id__in=employee_ids)
+        if entity == "payslips":
+            groups = _group_names(user)
+            elevated = groups & (FULL_HR_GROUPS | {HR_SUPERVISOR, PAYROLL_ADMIN})
+            if not elevated:
+                queryset = queryset.filter(status__in={"confirmed", "paid"})
+        return queryset
+    if "contract" in fields:
+        return queryset.filter(contract__employee_id__in=employee_ids)
+    if "loan" in fields:
+        return queryset.filter(loan__employee_id__in=employee_ids)
+    if model._meta.model_name == "employeelifecycletask":
+        return queryset.filter(
+            Q(onboarding__employee_id__in=employee_ids)
+            | Q(offboarding__employee_id__in=employee_ids)
+        )
     if "company" in fields:
         return queryset.filter(company_id__in=company_ids)
     if "course" in fields:

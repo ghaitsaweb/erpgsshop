@@ -67,12 +67,15 @@ class EmployeeLifecycleChecklistTests(TestCase):
         self.assertNotContains(response, "Lifecycle task 51")
         self.assertContains(response, "Showing the first 50 lines")
 
-    def _document(self, *, employee=None, verified=True, expiry_date=None,
+    def _document(self, *, employee=None, document_type=None, verified=True, expiry_date=None,
                   attachment_url="https://example.test/evidence.pdf", document_number="EVID-001"):
         employee = employee or self.employee
-        kind = DocumentType.objects.get_or_create(
-            company=employee.company, code="EVIDENCE", defaults={"name": "Evidence"}
-        )[0]
+        sequence = DocumentType.objects.count() + 1
+        kind = document_type or DocumentType.objects.create(
+            company=employee.company,
+            code=f"EVIDENCE-{sequence}",
+            name=f"Evidence {sequence}",
+        )
         return EmployeeDocument.objects.create(
             employee=employee, document_type=kind, verified=verified,
             status=EmployeeDocument.Status.ACTIVE, expiry_date=expiry_date,
@@ -236,16 +239,19 @@ class EmployeeLifecycleChecklistTests(TestCase):
         self.assertEqual(response.status_code, 302)
         document.refresh_from_db()
         self.assertEqual(document.attachment_url, "https://example.test/evidence.pdf")
-        draft = EmployeeDocument.objects.create(
-            employee=self.employee, document_type=document.document_type,
+        another_type = DocumentType.objects.create(
+            company=self.company, code="ANOTHER", name="Another Evidence"
+        )
+        another = EmployeeDocument.objects.create(
+            employee=self.employee, document_type=another_type,
             attachment_url="https://example.test/draft.pdf",
         )
         self.assertEqual(self.client.post(
-            f"/app/employee-documents/{draft.pk}/action/verify/"
-        ).status_code, 302)
-        draft.refresh_from_db()
-        self.assertEqual((draft.status, draft.verified), (EmployeeDocument.Status.DRAFT, False))
-        self.assertFalse(draft.history.exists())
+            f"/app/employee-documents/{another.pk}/action/verify/"
+        ).status_code, 404)
+        another.refresh_from_db()
+        self.assertEqual((another.status, another.verified), (EmployeeDocument.Status.ACTIVE, True))
+        self.assertFalse(another.history.exists())
         self.assertTrue(document.verified)
         self.assertEqual(document.status, EmployeeDocument.Status.ACTIVE)
         self.assertEqual(self.client.post(
@@ -268,31 +274,21 @@ class EmployeeLifecycleChecklistTests(TestCase):
         self.assertEqual(len(small), len(large))
         self.assertEqual(second.checklist_tasks.count(), 12)
 
-    def test_document_verification_expiry_and_history(self):
+    def test_document_is_active_on_create_and_expiry_is_audited(self):
         kind = DocumentType.objects.create(company=self.company, code="ID", name="Identity")
         document = EmployeeDocument.objects.create(
             employee=self.employee, document_type=kind,
             expiry_date=self.today + timedelta(days=1),
         )
-        with self.assertRaises(ValidationError):
-            transition_employee_document(document, "verify", self.manager)
-        self.assertFalse(EmployeeDocumentHistory.objects.exists())
-        document.attachment_url = "https://example.test/id.pdf"
-        document.save(update_fields=["attachment_url", "updated_at"])
-        response = self.client.post(f"/app/employee-documents/{document.pk}/action/verify/")
-        self.assertEqual(response.status_code, 302)
-        document.refresh_from_db()
         self.assertEqual((document.status, document.verified), (EmployeeDocument.Status.ACTIVE, True))
-        self.assertEqual(list(document.history.values_list("action", "previous_status", "new_status")), [
-            ("verify", "draft", "active"),
-        ])
-        with self.assertRaises(ValidationError):
-            transition_employee_document(document, "expire", self.manager)
+        self.assertFalse(EmployeeDocumentHistory.objects.exists())
+        response = self.client.post(f"/app/employee-documents/{document.pk}/action/verify/")
+        self.assertEqual(response.status_code, 404)
         EmployeeDocument.objects.filter(pk=document.pk).update(expiry_date=self.today - timedelta(days=1))
-        transition_employee_document(document, "expire", self.manager)
+        self.assertEqual(expire_employee_documents(today=self.today), 1)
         document.refresh_from_db()
         self.assertEqual(document.status, EmployeeDocument.Status.EXPIRED)
-        self.assertEqual(document.history.count(), 2)
+        self.assertEqual(document.history.get().action, "auto_expire")
 
     def test_uploaded_document_is_downloadable_and_usable_as_checklist_evidence(self):
         kind = DocumentType.objects.create(company=self.company, code="ID", name="Identity")
@@ -310,7 +306,6 @@ class EmployeeLifecycleChecklistTests(TestCase):
         self.assertEqual(download.status_code, 200)
         self.assertEqual(download.content, content)
         self.assertIn("attachment", download["Content-Disposition"])
-        transition_employee_document(document, "verify", self.manager)
         self._template(1, requires_evidence=True)
         transition_lifecycle_process(self.onboarding, "submit", self.manager)
         task = self.onboarding.checklist_tasks.get()
@@ -371,68 +366,52 @@ class EmployeeLifecycleChecklistTests(TestCase):
         document.issued_date = self.today - timedelta(days=1)
         document.full_clean()
 
-    def test_replacement_requires_matching_draft_and_creates_version_history(self):
-        old = self._document()
-        wrong_employee = self._document(employee=self.foreign_employee)
-        with self.assertRaises(ValidationError):
-            transition_employee_document(old, "replace", self.manager, replacement_document_id=wrong_employee.pk)
-        unverified = self._document(verified=False)
-        with self.assertRaises(ValidationError):
-            transition_employee_document(old, "replace", self.manager, replacement_document_id=unverified.pk)
-        replacement = self._document(document_number="EVID-002", verified=False)
-        replacement.status = EmployeeDocument.Status.DRAFT
-        replacement.save(update_fields=["status", "updated_at"])
-        transition_employee_document(old, "replace", self.manager, replacement_document_id=replacement.pk)
+    def test_attached_duplicate_auto_replaces_latest_document(self):
+        kind = DocumentType.objects.create(company=self.company, code="SINGLE", name="Single Version")
+        old = self._document(document_type=kind)
+        replacement = self._document(
+            document_type=kind,
+            document_number="EVID-002",
+            attachment_url="https://example.test/replacement.pdf",
+        )
         old.refresh_from_db()
         replacement.refresh_from_db()
         self.assertEqual((old.status, old.replaced_by_id), (EmployeeDocument.Status.REPLACED, replacement.pk))
         self.assertEqual((replacement.status, replacement.verified), (EmployeeDocument.Status.ACTIVE, True))
         self.assertEqual((replacement.version, replacement.parent_document_id), (old.version + 1, old.pk))
         self.assertEqual(old.history.get().action, "replace")
-        self.assertEqual(replacement.history.get().action, "replacement_verified")
-        with self.assertRaises(ValidationError):
-            transition_employee_document(old, "replace", self.manager, replacement_document_id=replacement.pk)
+        self.assertFalse(replacement.history.exists())
 
-    def test_single_version_type_rejects_second_verification(self):
-        old = self._document()
-        draft = self._document(verified=False)
-        draft.status = EmployeeDocument.Status.DRAFT
-        draft.save(update_fields=["status", "updated_at"])
-        with self.assertRaises(ValidationError):
-            transition_employee_document(draft, "verify", self.manager)
-        draft.document_type.allow_multiple_versions = True
-        draft.document_type.save(update_fields=["allow_multiple_versions", "updated_at"])
-        transition_employee_document(draft, "verify", self.manager)
-        draft.refresh_from_db()
-        self.assertEqual((old.status, draft.status), (EmployeeDocument.Status.ACTIVE, EmployeeDocument.Status.ACTIVE))
-        with self.assertRaises(ValidationError):
-            transition_employee_document(old, "replace", self.manager, replacement_document_id=draft.pk)
+    def test_multiple_version_type_keeps_independent_active_documents(self):
+        kind = DocumentType.objects.create(
+            company=self.company, code="MULTI", name="Multiple Version", allow_multiple_versions=True
+        )
+        old = self._document(document_type=kind)
+        another = self._document(document_type=kind, document_number="EVID-002")
+        old.refresh_from_db()
+        another.refresh_from_db()
+        self.assertEqual((old.status, another.status), (EmployeeDocument.Status.ACTIVE, EmployeeDocument.Status.ACTIVE))
+        self.assertTrue(old.is_latest_version)
+        self.assertTrue(another.is_latest_version)
 
-    def test_archived_document_cannot_restore_over_another_active_version(self):
-        old = self._document()
+    def test_archived_document_restores_to_active(self):
+        kind = DocumentType.objects.create(company=self.company, code="RESTORE", name="Restore")
+        old = self._document(document_type=kind)
         transition_employee_document(old, "archive", self.manager)
         old.refresh_from_db()
         self.assertEqual(old.status, EmployeeDocument.Status.ARCHIVED)
-        current = self._document(verified=False, document_number="EVID-NEW")
-        current.status = EmployeeDocument.Status.DRAFT
-        current.save(update_fields=["status", "updated_at"])
-        transition_employee_document(current, "verify", self.manager)
-        with self.assertRaises(ValidationError):
-            transition_employee_document(old, "unarchive", self.manager)
-        old.refresh_from_db()
-        self.assertEqual(old.status, EmployeeDocument.Status.ARCHIVED)
-        transition_employee_document(current, "archive", self.manager)
         transition_employee_document(old, "unarchive", self.manager)
         old.refresh_from_db()
         self.assertEqual(old.status, EmployeeDocument.Status.ACTIVE)
         self.assertEqual(list(old.history.order_by("pk").values_list("action", flat=True)), ["archive", "unarchive"])
 
-    def test_restoring_archived_expired_document_keeps_it_expired(self):
+    def test_restoring_archived_due_document_returns_active_with_expired_validity(self):
         expired = self._document(expiry_date=self.today)
         transition_employee_document(expired, "archive", self.manager)
         transition_employee_document(expired, "unarchive", self.manager)
         expired.refresh_from_db()
-        self.assertEqual(expired.status, EmployeeDocument.Status.EXPIRED)
+        self.assertEqual(expired.status, EmployeeDocument.Status.ACTIVE)
+        self.assertEqual(expired.document_status, EmployeeDocument.DocumentStatus.EXPIRING)
 
     def test_document_status_cannot_be_forged_through_edit_form(self):
         kind = DocumentType.objects.create(company=self.company, code="ID", name="Identity")
@@ -447,10 +426,10 @@ class EmployeeLifecycleChecklistTests(TestCase):
         })
         self.assertEqual(response.status_code, 302)
         document.refresh_from_db()
-        self.assertEqual((document.status, document.verified), (EmployeeDocument.Status.DRAFT, False))
+        self.assertEqual((document.status, document.verified), (EmployeeDocument.Status.ACTIVE, True))
         self.assertFalse(document.history.exists())
 
-    def test_document_verification_rejects_wrong_company_type(self):
+    def test_document_validation_rejects_wrong_company_and_inactive_type_action(self):
         foreign_type = DocumentType.objects.create(
             company=self.other_company, code="ID", name="Foreign Identity"
         )
@@ -459,7 +438,7 @@ class EmployeeLifecycleChecklistTests(TestCase):
             attachment_url="https://example.test/foreign.pdf",
         )
         with self.assertRaises(ValidationError):
-            transition_employee_document(document, "verify", self.manager)
+            document.full_clean()
         inactive_type = DocumentType.objects.create(
             company=self.company, code="OLD", name="Inactive Identity", active=False
         )
@@ -468,7 +447,7 @@ class EmployeeLifecycleChecklistTests(TestCase):
             attachment_url="https://example.test/old.pdf",
         )
         with self.assertRaises(ValidationError):
-            transition_employee_document(inactive_document, "verify", self.manager)
+            transition_employee_document(inactive_document, "archive", self.manager)
         self.assertFalse(EmployeeDocumentHistory.objects.exists())
 
     def test_due_documents_expire_in_bounded_batches_once(self):

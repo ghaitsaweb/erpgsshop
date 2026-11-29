@@ -191,14 +191,6 @@ CELERY_BEAT_SCHEDULE = {
         "task": "purchase.refresh_vendor_legal_document_expiry",
         "schedule": 86400.0,
     },
-    "hr-expire-leave-buckets": {
-        "task": "hr.expire_leave_buckets",
-        "schedule": 86400.0,
-    },
-    "hr-expire-employee-documents": {
-        "task": "hr.expire_employee_documents",
-        "schedule": 86400.0,
-    },
 }
 
 SECURE_CONTENT_TYPE_NOSNIFF = True

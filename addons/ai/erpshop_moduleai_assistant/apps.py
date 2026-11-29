@@ -1,4 +1,5 @@
 from django.apps import AppConfig
+from django.conf import settings
 
 
 class ERPShopModuleAIAssistantConfig(AppConfig):
@@ -8,6 +9,16 @@ class ERPShopModuleAIAssistantConfig(AppConfig):
     verbose_name = "ERPShop Module AI — GashyAI"
 
     def ready(self):
+        if getattr(settings, "FAST_TEST_SCHEMA", False):
+            from django.contrib.postgres.indexes import GinIndex
+
+            from .models import AIKnowledgeChunk
+
+            AIKnowledgeChunk._meta.indexes = [
+                index for index in AIKnowledgeChunk._meta.indexes
+                if not isinstance(index, GinIndex)
+            ]
+
         from modules.apphub.global_ui import register_global_ui_extension
 
         from .launcher import launcher_is_visible

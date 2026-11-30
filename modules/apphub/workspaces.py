@@ -1574,21 +1574,6 @@ APP_MENU_GROUPS = {
             ],
         },
         {
-            "label": "Onboarding & Offboarding",
-            "icon": "B",
-            "items": [
-                {"label": "Onboarding Dashboard", "feature": "onboarding-dashboard"},
-                {"label": "Offboarding Dashboard", "feature": "offboarding-dashboard"},
-                {"label": "Employee Onboarding", "entity": "employee-onboarding"},
-                {"label": "Employee Offboarding", "entity": "employee-offboarding"},
-                {"label": "Configuration", "children": [
-                    {"label": "Employee Checklists", "entity": "employee-checklists"},
-                    {"label": "Employee Onboarding Checklists", "entity": "onboarding-checklists"},
-                    {"label": "Employee Offboarding Checklists", "entity": "offboarding-checklists"},
-                ]},
-            ],
-        },
-        {
             "label": "Leave",
             "icon": "L",
             "items": [
@@ -2180,7 +2165,8 @@ def hr_feature_definition(feature_slug):
                     "title": item["label"],
                     "group": group["label"],
                     "required_groups": item.get("required_groups", ()),
-                    "description": descriptions.get(
+                    "allowed_methods": item.get("allowed_methods", ("GET", "POST")),
+                    "description": item.get("description") or descriptions.get(
                         feature_slug,
                         f"Manage {item['label'].lower()} within the Human Resources workspace.",
                     ),

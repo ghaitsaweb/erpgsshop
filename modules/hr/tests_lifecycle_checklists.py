@@ -133,8 +133,13 @@ class EmployeeLifecycleChecklistTests(TestCase):
                 "Employee Offboarding",
             ],
         )
+        self.assertEqual(group["items"][4]["label"], "Reporting")
         self.assertEqual(
             [item["label"] for item in group["items"][4]["children"]],
+            ["Onboarding & Offboarding Analysis"],
+        )
+        self.assertEqual(
+            [item["label"] for item in group["items"][5]["children"]],
             [
                 "Employee Checklists",
                 "Employee Onboarding Checklists",

@@ -1,0 +1,55 @@
+<section class="panel">
+  <div class="panel-head">
+    <div>
+      <p class="eyebrow">Drill-down</p>
+      <h2>Lifecycle records</h2>
+    </div>
+    <small>{{ analytics.page.paginator.count }} scoped rows</small>
+  </div>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th>Reference</th><th>Flow</th><th>Employee</th><th>Department</th><th>Job Title</th><th>Company</th><th>Start</th><th>End</th><th>Status</th><th class="align-right">Tasks</th><th class="align-right">Completed</th><th class="align-right">Overdue</th><th class="align-right">Progress</th><th class="align-right">Duration</th></tr>
+      </thead>
+      <tbody>
+        {% for row in analytics.page.object_list %}
+          <tr>
+            <td>
+              {% if row.flow == "onboarding" %}
+                <a href="{% url 'entity_edit' 'employee-onboarding' row.source_id %}">{{ row.reference }}</a>
+              {% else %}
+                <a href="{% url 'entity_edit' 'employee-offboarding' row.source_id %}">{{ row.reference }}</a>
+              {% endif %}
+            </td>
+            <td>{{ row.flow_label }}</td>
+            <td><a href="{% url 'entity_edit' 'employees' row.employee_pk %}">{{ row.employee_name }}</a><small class="muted"> · {{ row.employee_code }}</small></td>
+            <td>{{ row.department_name }}</td>
+            <td>{{ row.job_title|default:"—" }}</td>
+            <td>{{ row.company_name }}</td>
+            <td>{{ row.start_date_value|date:"Y-m-d" }}</td>
+            <td>{{ row.end_date_value|date:"Y-m-d"|default:"—" }}</td>
+            <td><span class="status status-{{ row.status_value }}">{{ row.status_label }}</span></td>
+            <td class="align-right">{{ row.task_total }}</td>
+            <td class="align-right">{{ row.task_completed }}</td>
+            <td class="align-right">{{ row.task_overdue }}</td>
+            <td class="align-right">{{ row.progress_value }}%</td>
+            <td class="align-right">{{ row.duration_days }}</td>
+          </tr>
+        {% empty %}
+          <tr><td colspan="14" class="empty">No onboarding or offboarding data matches these filters.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% if analytics.page.paginator.num_pages > 1 %}
+    <nav class="pagination" aria-label="Onboarding and Offboarding Analysis pages">
+      <span>
+        {% if analytics.page.has_previous %}<a href="?{% if analytics.query_string %}{{ analytics.query_string }}&amp;{% endif %}page={{ analytics.page.previous_page_number }}">Previous</a>{% endif %}
+      </span>
+      <span>Page {{ analytics.page.number }} of {{ analytics.page.paginator.num_pages }}</span>
+      <span>
+        {% if analytics.page.has_next %}<a href="?{% if analytics.query_string %}{{ analytics.query_string }}&amp;{% endif %}page={{ analytics.page.next_page_number }}">Next</a>{% endif %}
+      </span>
+    </nav>
+  {% endif %}
+</section>

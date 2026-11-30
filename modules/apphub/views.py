@@ -8,12 +8,14 @@ from django.core.exceptions import ValidationError
 from django.core.management import CommandError, call_command
 from django.db import DatabaseError, transaction
 from django.db.models import Count, Q
-from django.http import Http404, HttpResponse, JsonResponse
+from django.http import Http404, HttpResponse, HttpResponseNotAllowed, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
 from django.utils import timezone
 from django.utils.http import url_has_allowed_host_and_scheme
 from django.views.decorators.http import require_POST
+
+from core.pivots import maybe_export_pivot
 
 from .discovery import AddonManifestError
 from .access import can_access_app, meets_menu_group_requirement
@@ -351,6 +353,8 @@ def hr_feature(request, feature):
     definition = hr_feature_definition(feature)
     if definition is None:
         raise Http404("Human Resources feature not found.")
+    if request.method not in definition["allowed_methods"]:
+        return HttpResponseNotAllowed(definition["allowed_methods"])
     if not meets_menu_group_requirement(request.user, definition):
         return _app_access_denied(request)
 
@@ -413,6 +417,9 @@ def hr_feature(request, feature):
         )
 
     analytics = build_hr_analytics(feature, request.user, request.GET)
+    export_response = maybe_export_pivot(request, analytics)
+    if export_response is not None:
+        return export_response
     template = analytics.get("template_name", "apphub/hr_analytics.html") if analytics is not None else "apphub/hr_feature.html"
     return render(request, template, {"app": app, "feature": definition, "analytics": analytics})
 

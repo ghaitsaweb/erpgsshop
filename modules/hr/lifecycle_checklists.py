@@ -102,7 +102,7 @@ def _update_progress(process, relation_field, actor, *, auto_complete=True):
     totals = _task_totals(process, relation_field)
     if not totals["total"]:
         raise ValidationError("The checklist has no tasks.")
-    process.progress = totals["completed"] * 100 // totals["total"]
+    process.progress = totals["completed"] * 100 / totals["total"]
     update_fields = ["progress", "updated_at"]
     completed = (
         auto_complete
@@ -154,7 +154,7 @@ def transition_lifecycle_process(record, action, actor, *, confirm_early=None):
         if active_duplicate:
             raise ValidationError("The employee already has an active lifecycle process.")
         process.status = LifecycleStatus.SUBMITTED
-        process.progress = existing["completed"] * 100 // existing["total"]
+        process.progress = existing["completed"] * 100 / existing["total"]
         process.save(update_fields=["status", "progress", "updated_at"])
         _record_activity(process, actor, "Submitted employee lifecycle process")
     elif action == "run":

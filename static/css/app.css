@@ -543,6 +543,17 @@ td small { display: block; margin-top: 3px; color: #8b96a8; }
 .accounting-filter-grid { display: grid; grid-template-columns: repeat(6, minmax(125px, 1fr)) auto; align-items: end; gap: 12px; }
 .accounting-filter-grid label { display: grid; gap: 6px; color: #667085; font-size: 10px; font-weight: 800; }
 .accounting-filter-grid select, .accounting-filter-grid input { min-width: 0; height: 40px; box-sizing: border-box; padding: 0 10px; border: 1px solid var(--line); border-radius: 9px; color: var(--ink); background: #fff; font: inherit; }
+.pivot-selector { grid-column: span 2; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; min-width: 0; margin: 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: 9px; }
+.pivot-selector legend { padding: 0 5px; color: #667085; font-size: 10px; font-weight: 800; }
+.accounting-filter-grid .pivot-selector label { display: inline-flex; grid-template-columns: none; align-items: center; gap: 6px; color: var(--ink); font-size: 11px; font-weight: 700; white-space: nowrap; }
+.accounting-filter-grid .pivot-selector input[type="checkbox"] { width: 15px; height: 15px; padding: 0; }
+.pivot-display-options { grid-column: span 1; }
+.pivot-chart { display: grid; gap: 10px; }
+.pivot-chart-row { display: grid; grid-template-columns: minmax(120px, 180px) minmax(180px, 1fr) 80px; align-items: center; gap: 12px; color: #475467; font-size: 12px; }
+.pivot-chart-row > div { overflow: hidden; height: 12px; border-radius: 999px; background: #eef2f7; }
+.pivot-chart-row i { display: block; height: 100%; border-radius: inherit; background: linear-gradient(90deg, #2f6db3, #6f5ed3); }
+.pivot-chart-row strong { text-align: right; }
+.pivot-table th, .pivot-table td { white-space: nowrap; }
 .accounting-filter-actions { display: flex; gap: 8px; }
 .accounting-filter-error { margin: 13px 0 0; padding: 9px 11px; border: 1px solid #f4c7c3; border-radius: 8px; color: #922f29; background: #fff2f0; font-size: 11px; }
 .accounting-statement-layout { grid-template-columns: minmax(0, 2.4fr) minmax(260px, .6fr); }

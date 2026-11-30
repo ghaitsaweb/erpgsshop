@@ -111,7 +111,8 @@ class EmployeeAnalysisParityTests(TestCase):
         EmploymentContract.objects.create(
             employee=cls.male,
             number="CTR-OLD",
-            contract_type=cls.contract_type,
+            contract_type=EmploymentContract.ContractType.PERMANENT,
+            contract_type_record=cls.contract_type,
             start_date=date(2024, 1, 1),
             end_date=date(2024, 12, 31),
             base_salary=Decimal("100.00"),
@@ -120,7 +121,8 @@ class EmployeeAnalysisParityTests(TestCase):
         EmploymentContract.objects.create(
             employee=cls.male,
             number="CTR-ACTIVE",
-            contract_type=cls.contract_type,
+            contract_type=EmploymentContract.ContractType.PERMANENT,
+            contract_type_record=cls.contract_type,
             start_date=date(2025, 1, 1),
             base_salary=Decimal("200.00"),
             status=EmploymentContract.Status.ACTIVE,
@@ -128,7 +130,8 @@ class EmployeeAnalysisParityTests(TestCase):
         EmploymentContract.objects.create(
             employee=cls.hidden_branch_employee,
             number="CTR-HIDDEN-BRANCH",
-            contract_type=cls.contract_type,
+            contract_type=EmploymentContract.ContractType.PERMANENT,
+            contract_type_record=cls.contract_type,
             start_date=date(2025, 1, 1),
             base_salary=Decimal("999.00"),
             status=EmploymentContract.Status.ACTIVE,
@@ -136,7 +139,8 @@ class EmployeeAnalysisParityTests(TestCase):
         EmploymentContract.objects.create(
             employee=cls.hidden_company_employee,
             number="CTR-HIDDEN-COMPANY",
-            contract_type=cls.other_contract_type,
+            contract_type=EmploymentContract.ContractType.PERMANENT,
+            contract_type_record=cls.other_contract_type,
             start_date=date(2025, 1, 1),
             base_salary=Decimal("888.00"),
             status=EmploymentContract.Status.ACTIVE,

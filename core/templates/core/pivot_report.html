@@ -1,0 +1,234 @@
+{% extends "base.html" %}
+{% block title %}{{ analytics.pivot.title }} · ERP GSSHOP{% endblock %}
+{% block page_title %}{{ analytics.pivot.title }}{% endblock %}
+{% block content %}
+  <section class="module-hero">
+    <div class="module-hero-main">
+      <span class="module-mark">{{ analytics.pivot.icon|default:"P" }}</span>
+      <div>
+        <p class="eyebrow light">{{ app.name }} · {{ feature.group }} · Reporting</p>
+        <h2>{{ analytics.pivot.title }}</h2>
+        <p>{{ analytics.pivot.description }}</p>
+      </div>
+    </div>
+  </section>
+
+  <section class="panel accounting-report-filters">
+    {% if analytics.filter_error %}<p class="form-error">{{ analytics.filter_error }}</p>{% endif %}
+    <form method="get" class="accounting-filter-grid">
+      {% if analytics.pivot.filter_template %}
+        {% include analytics.pivot.filter_template %}
+      {% endif %}
+      <label>
+        <span>Period columns</span>
+        <select name="period">
+          {% for column in analytics.pivot.columns %}
+            <option value="{{ column.key }}" {% if column.selected %}selected{% endif %}>{{ column.label }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <label>
+        <span>Calculation</span>
+        <select name="calculation">
+          <option value="sum" {% if analytics.pivot.selection.calculation == "sum" %}selected{% endif %}>Sum</option>
+          <option value="count" {% if analytics.pivot.selection.calculation == "count" %}selected{% endif %}>Count</option>
+          <option value="avg" {% if analytics.pivot.selection.calculation == "avg" %}selected{% endif %}>Average</option>
+          <option value="min" {% if analytics.pivot.selection.calculation == "min" %}selected{% endif %}>Minimum</option>
+          <option value="max" {% if analytics.pivot.selection.calculation == "max" %}selected{% endif %}>Maximum</option>
+          <option value="distinct" {% if analytics.pivot.selection.calculation == "distinct" %}selected{% endif %}>Distinct</option>
+        </select>
+      </label>
+      <label>
+        <span>Sort by value</span>
+        <select name="sort">
+          <option value="desc" {% if analytics.pivot.selection.sort == "desc" %}selected{% endif %}>Descending</option>
+          <option value="asc" {% if analytics.pivot.selection.sort == "asc" %}selected{% endif %}>Ascending</option>
+        </select>
+      </label>
+      <label>
+        <span>Show</span>
+        <select name="show">
+          <option value="25" {% if analytics.pivot.selection.show == 25 %}selected{% endif %}>25</option>
+          <option value="50" {% if analytics.pivot.selection.show == 50 %}selected{% endif %}>50</option>
+          <option value="100" {% if analytics.pivot.selection.show == 100 %}selected{% endif %}>100</option>
+        </select>
+      </label>
+      <fieldset class="pivot-selector">
+        <legend>Group by rows</legend>
+        {% for dimension in analytics.pivot.dimensions %}
+          <label>
+            <input type="checkbox" name="row" value="{{ dimension.key }}" {% if dimension.selected %}checked{% endif %}>
+            <span>{{ dimension.label }}</span>
+          </label>
+        {% endfor %}
+      </fieldset>
+      <fieldset class="pivot-selector">
+        <legend>Measures</legend>
+        {% for measure in analytics.pivot.measures %}
+          <label>
+            <input type="checkbox" name="measure" value="{{ measure.key }}" {% if measure.selected %}checked{% endif %}>
+            <span>{{ measure.label }}</span>
+          </label>
+        {% endfor %}
+      </fieldset>
+      <fieldset class="pivot-selector pivot-display-options">
+        <legend>Display</legend>
+        <label>
+          <input type="checkbox" name="swap" value="1" {% if analytics.pivot.selection.swap %}checked{% endif %}>
+          <span>Swap Axis</span>
+        </label>
+        <label>
+          <input type="checkbox" name="heatmap" value="1" {% if analytics.pivot.selection.heatmap %}checked{% endif %}>
+          <span>Heatmap</span>
+        </label>
+        <label>
+          <input type="checkbox" name="trend" value="1" {% if analytics.pivot.selection.trend %}checked{% endif %}>
+          <span>Trend</span>
+        </label>
+      </fieldset>
+      <div class="accounting-filter-actions">
+        <button class="btn btn-primary" type="submit">Apply</button>
+        <button class="btn btn-secondary" type="submit" name="export" value="xlsx">Export XLSX</button>
+        <a class="btn btn-secondary" href="{{ request.path }}">Reset</a>
+      </div>
+    </form>
+  </section>
+
+  <section class="metric-grid">
+    {% for metric in analytics.metrics %}
+      <article class="metric-card {{ metric.tone }}">
+        <span class="metric-dot"></span>
+        <p>{{ metric.label }}</p>
+        <strong>{{ metric.value }}</strong>
+        <small>{{ metric.detail }}</small>
+      </article>
+    {% endfor %}
+  </section>
+
+  {% if analytics.pivot.chart_rows %}
+    <section class="panel pivot-chart-panel">
+      <div class="panel-head">
+        <div>
+          <p class="eyebrow">Chart</p>
+          <h2>{{ analytics.pivot.title }} Chart</h2>
+        </div>
+        <small>{{ analytics.pivot.selection.calculation|title }}</small>
+      </div>
+      <div class="pivot-chart" role="img" aria-label="{{ analytics.pivot.title }} chart">
+        {% for item in analytics.pivot.chart_rows %}
+          <div class="pivot-chart-row">
+            <span>{{ item.label }}</span>
+            <div><i style="width: {{ item.width }}%"></i></div>
+            <strong>{{ item.value|floatformat:2 }}</strong>
+          </div>
+        {% endfor %}
+      </div>
+    </section>
+  {% endif %}
+
+  <section class="panel">
+    <div class="panel-head">
+      <div>
+        <p class="eyebrow">Pivot analysis</p>
+        <h2>
+          {% for dimension in analytics.pivot.selected_dimensions %}
+            {% if not forloop.first %} → {% endif %}{{ dimension.label }}
+          {% endfor %}
+          × {{ analytics.period_label }}
+        </h2>
+      </div>
+      <small>{{ analytics.record_count }} scoped lifecycle rows</small>
+    </div>
+    {% if analytics.pivot.truncated %}
+      <p class="form-error">The pivot reached its interactive aggregate limit. Narrow the filters to see every matching group.</p>
+    {% endif %}
+    <div class="table-wrap">
+      {% if analytics.pivot.selection.swap %}
+      <table class="pivot-table pivot-table-swapped">
+        <thead>
+          <tr>
+            <th rowspan="2">{{ analytics.period_label }}</th>
+            {% for row in analytics.pivot.matrix_rows %}
+              <th colspan="{{ analytics.pivot.selected_measures|length }}" class="align-right">{{ row.label }}</th>
+            {% endfor %}
+          </tr>
+          <tr>
+            {% for row in analytics.pivot.matrix_rows %}
+              {% for measure in analytics.pivot.selected_measures %}
+                <th class="align-right">{{ measure.label }}</th>
+              {% endfor %}
+            {% endfor %}
+          </tr>
+        </thead>
+        <tbody>
+          {% for period in analytics.pivot.swapped_rows %}
+            <tr>
+              <td><strong>{{ period.label }}</strong></td>
+              {% for group in period.groups %}
+                {% for value in group.values %}
+                  <td class="align-right" {% if analytics.pivot.selection.heatmap %}style="background: rgba(47, 109, 179, {{ value.heat_alpha }})"{% endif %}>
+                    {{ value.display }}{% if analytics.pivot.selection.trend %} {% if value.trend == "up" %}↑{% elif value.trend == "down" %}↓{% else %}→{% endif %}{% endif %}
+                  </td>
+                {% endfor %}
+              {% endfor %}
+            </tr>
+          {% empty %}
+            <tr><td colspan="99" class="empty">No data matches these pivot filters.</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+      {% else %}
+      <table class="pivot-table">
+        <thead>
+          <tr>
+            <th rowspan="2">Group</th>
+            {% for period in analytics.pivot.periods %}
+              <th colspan="{{ analytics.pivot.selected_measures|length }}" class="align-right">{{ period.label }}</th>
+            {% endfor %}
+            <th colspan="{{ analytics.pivot.selected_measures|length }}" class="align-right">Total</th>
+          </tr>
+          <tr>
+            {% for period in analytics.pivot.periods %}
+              {% for measure in analytics.pivot.selected_measures %}
+                <th class="align-right">{{ measure.label }}</th>
+              {% endfor %}
+            {% endfor %}
+            {% for measure in analytics.pivot.selected_measures %}
+              <th class="align-right">{{ measure.label }}</th>
+            {% endfor %}
+          </tr>
+        </thead>
+        <tbody>
+          {% for row in analytics.pivot.matrix_rows %}
+            <tr>
+              <td style="padding-left: {{ row.depth }}rem">
+                <small class="muted">{{ row.dimension_label }}</small><br>
+                <strong>{{ row.label }}</strong>
+              </td>
+              {% for cell in row.cells %}
+                {% for value in cell.values %}
+                  <td class="align-right" {% if analytics.pivot.selection.heatmap %}style="background: rgba(47, 109, 179, {{ value.heat_alpha }})"{% endif %}>
+                    {{ value.display }}{% if analytics.pivot.selection.trend %} {% if value.trend == "up" %}↑{% elif value.trend == "down" %}↓{% else %}→{% endif %}{% endif %}
+                  </td>
+                {% endfor %}
+              {% endfor %}
+              {% for total in row.totals %}
+                <td class="align-right"><strong>{{ total.display }}</strong></td>
+              {% endfor %}
+            </tr>
+          {% empty %}
+            <tr><td colspan="99" class="empty">No data matches these pivot filters.</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+      {% endif %}
+    </div>
+    {% if analytics.pivot.has_more_rows %}
+      <p class="muted">Showing {{ analytics.pivot.selection.show }} of {{ analytics.pivot.matrix_row_count }} pivot rows. Increase Show or narrow the filters.</p>
+    {% endif %}
+  </section>
+
+  {% if analytics.pivot.detail_template %}
+    {% include analytics.pivot.detail_template %}
+  {% endif %}
+{% endblock %}

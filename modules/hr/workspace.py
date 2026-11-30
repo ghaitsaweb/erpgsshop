@@ -11,6 +11,32 @@ ATTENDANCE_MANAGEMENT_GROUPS = [
     "HR Supervisor",
 ]
 ATTENDANCE_CONFIGURATION_GROUPS = ["HR Super User", "HR Administrator", "HR Manager"]
+LIFECYCLE_REPORTING_GROUPS = ["HR Super User", "HR Administrator", "HR Manager"]
+
+
+LIFECYCLE_MENU_ITEMS = [
+    {"label": "Onboarding Dashboard", "feature": "onboarding-dashboard"},
+    {"label": "Offboarding Dashboard", "feature": "offboarding-dashboard"},
+    {"label": "Employee Onboarding", "entity": "employee-onboarding"},
+    {"label": "Employee Offboarding", "entity": "employee-offboarding"},
+    {"label": "Reporting", "children": [
+        {
+            "label": "Onboarding & Offboarding Analysis",
+            "feature": "onboarding-offboarding-analysis",
+            "required_groups": LIFECYCLE_REPORTING_GROUPS,
+            "allowed_methods": ["GET"],
+            "description": (
+                "Analyze onboarding and offboarding volume, completion, "
+                "progress, and duration."
+            ),
+        },
+    ]},
+    {"label": "Configuration", "children": [
+        {"label": "Employee Checklists", "entity": "employee-checklists"},
+        {"label": "Employee Onboarding Checklists", "entity": "onboarding-checklists"},
+        {"label": "Employee Offboarding Checklists", "entity": "offboarding-checklists"},
+    ]},
+]
 
 
 ATTENDANCE_MENU_ITEMS = [
@@ -78,6 +104,17 @@ ATTENDANCE_MENU_ITEMS = [
         {"label": "Shift Master", "entity": "shifts", "required_groups": ATTENDANCE_CONFIGURATION_GROUPS},
     ]},
 ]
+
+
+def register_hr_lifecycle_workspace():
+    register_workspace_group(
+        "hr",
+        group_label="Onboarding & Offboarding",
+        group_icon="B",
+        items=LIFECYCLE_MENU_ITEMS,
+        replace=True,
+        after="Employees",
+    )
 
 
 def register_hr_attendance_workspace():

@@ -1651,7 +1651,10 @@ class EmployeeOnboarding(TimeStampedModel):
         default=0,
         validators=[MinValueValidator(0), MaxValueValidator(100)],
     )
-    progress = models.PositiveSmallIntegerField(default=0, validators=[MinValueValidator(0), MaxValueValidator(100)])
+    progress = models.FloatField(
+        default=0.0,
+        validators=[MinValueValidator(0), MaxValueValidator(100)],
+    )
     status = models.CharField(max_length=16, choices=LifecycleStatus.choices, default=LifecycleStatus.DRAFT)
     notes = models.TextField(blank=True)
 
@@ -1761,7 +1764,10 @@ class EmployeeOffboarding(TimeStampedModel):
         validators=[MinValueValidator(0), MaxValueValidator(100)],
     )
     reason = models.TextField(blank=True)
-    progress = models.PositiveSmallIntegerField(default=0, validators=[MinValueValidator(0), MaxValueValidator(100)])
+    progress = models.FloatField(
+        default=0.0,
+        validators=[MinValueValidator(0), MaxValueValidator(100)],
+    )
     status = models.CharField(max_length=16, choices=LifecycleStatus.choices, default=LifecycleStatus.DRAFT)
     notes = models.TextField(blank=True)
 

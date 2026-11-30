@@ -1,7 +1,8 @@
 """Bounded, row-scoped analytics for the Human Resources workspace."""
 
-from datetime import timedelta
+from datetime import date, timedelta
 from decimal import Decimal
+from urllib.parse import urlencode
 
 from django.core.paginator import Paginator
 from django.db.models import (
@@ -10,8 +11,13 @@ from django.db.models import (
     CharField,
     Count,
     DecimalField,
+    DurationField,
+    ExpressionWrapper,
     F,
+    FloatField,
     IntegerField,
+    Max,
+    Min,
     OuterRef,
     Q,
     Subquery,
@@ -19,11 +25,18 @@ from django.db.models import (
     Value,
     When,
 )
-from django.db.models.functions import Coalesce
+from django.db.models.functions import (
+    Cast,
+    Coalesce,
+    TruncMonth,
+    TruncQuarter,
+    TruncYear,
+)
 from django.urls import reverse
 from django.utils import timezone
 
 from core.models import Attendance, Employee
+from core.pivots import build_pivot_context, resolve_pivot_selection
 from modules.finance.models import ExpenseClaim, Loan
 from modules.organization.context import get_current_context, scope_queryset as scope_organization_queryset
 from modules.organization.dashboard import (
@@ -50,6 +63,7 @@ from .models import (
     TravelRequest,
     LifecycleStatus,
 )
+from .pivots import LIFECYCLE_ANALYSIS_PIVOT
 
 
 ANALYTIC_FEATURES = {
@@ -60,6 +74,7 @@ ANALYTIC_FEATURES = {
     "organization-chart",
     "onboarding-dashboard",
     "offboarding-dashboard",
+    "onboarding-offboarding-analysis",
     "leave-dashboard",
     "leave-reporting",
     "overtime-analysis",
@@ -290,6 +305,554 @@ def _employee_analysis(user, params=None):
     }
 
 
+def _parse_analysis_date(value):
+    value = str(value or "").strip()[:10]
+    if not value:
+        return "", None
+    try:
+        return value, date.fromisoformat(value)
+    except ValueError:
+        return value, None
+
+
+def _filter_lifecycle_analysis(queryset, params, flow):
+    query = str(params.get("q", "")).strip()[:120]
+    department_filter = str(params.get("department", "")).strip()
+    status_filter = str(params.get("status", "")).strip()
+    start_from_value, start_from = _parse_analysis_date(params.get("start_from"))
+    start_to_value, start_to = _parse_analysis_date(params.get("start_to"))
+
+    if query:
+        reference_prefix = query.split("/", 1)[0].upper()
+        expected_prefix = "ONB" if flow == "onboarding" else "OFF"
+        reference_id = query.rsplit("/", 1)[-1]
+        reference_match = (
+            Q(pk=int(reference_id))
+            if reference_prefix == expected_prefix and reference_id.isdecimal()
+            else Q(pk__in=[])
+        )
+        queryset = queryset.filter(
+            Q(employee__employee_id__icontains=query)
+            | Q(employee__name__icontains=query)
+            | Q(employee__department_record__name__icontains=query)
+            | Q(employee__department__icontains=query)
+            | Q(employee__company__name__icontains=query)
+            | Q(employee__company__code__icontains=query)
+            | reference_match
+        )
+    if department_filter.isdecimal():
+        queryset = queryset.filter(employee__department_record_id=int(department_filter))
+    status_map = {
+        "completed": (LifecycleStatus.COMPLETED,),
+        "in_progress": (LifecycleStatus.SUBMITTED, LifecycleStatus.CONFIRM),
+        "overdue": (LifecycleStatus.OVERDUE,),
+        "cancelled": (LifecycleStatus.CANCELLED,),
+    }
+    if status_filter in status_map:
+        queryset = queryset.filter(status__in=status_map[status_filter])
+    if start_from:
+        queryset = queryset.filter(start_date__gte=start_from)
+    if start_to:
+        queryset = queryset.filter(start_date__lte=start_to)
+    return queryset, {
+        "query": query,
+        "department_filter": department_filter,
+        "status_filter": status_filter if status_filter in status_map else "",
+        "start_from": start_from_value,
+        "start_to": start_to_value,
+        "filter_error": (
+            "Enter valid start dates in YYYY-MM-DD format."
+            if (start_from_value and start_from is None) or (start_to_value and start_to is None)
+            else ""
+        ),
+    }
+
+
+def _lifecycle_duration_expression(end_field):
+    return ExpressionWrapper(
+        F(end_field) - F("start_date"),
+        output_field=DurationField(),
+    )
+
+
+def _lifecycle_progress_expression(flow):
+    progress = Cast("progress", output_field=FloatField())
+    if flow == "onboarding":
+        return progress
+    return ExpressionWrapper(
+        progress
+        * Cast("checklist_weight", output_field=FloatField())
+        / Value(100.0),
+        output_field=FloatField(),
+    )
+
+
+def _lifecycle_period_expression(period):
+    return {
+        "quarter": TruncQuarter("start_date"),
+        "year": TruncYear("start_date"),
+    }.get(period, TruncMonth("start_date"))
+
+
+def _lifecycle_task_count(parent_field, filters=None):
+    queryset = EmployeeLifecycleTask.objects.filter(
+        **{f"{parent_field}_id": OuterRef("pk")}
+    )
+    if filters is not None:
+        queryset = queryset.filter(filters)
+    queryset = (
+        queryset.order_by()
+        .values(parent_field)
+        .annotate(total=Count("pk"))
+        .values("total")[:1]
+    )
+    return Coalesce(
+        Subquery(queryset, output_field=IntegerField()),
+        Value(0),
+        output_field=IntegerField(),
+    )
+
+
+def _duration_days(value):
+    if not value:
+        return 0
+    return value.days + round(value.seconds / 86400, 2)
+
+
+def _lifecycle_flow_totals(queryset, flow, end_field):
+    completed_filter = Q(status=LifecycleStatus.COMPLETED) & Q(
+        **{f"{end_field}__isnull": False}
+    )
+    return queryset.aggregate(
+        records=Count("pk"),
+        completed=Count("pk", filter=Q(status=LifecycleStatus.COMPLETED)),
+        in_progress=Count(
+            "pk",
+            filter=Q(status__in=[LifecycleStatus.SUBMITTED, LifecycleStatus.CONFIRM]),
+        ),
+        overdue=Count("pk", filter=Q(status=LifecycleStatus.OVERDUE)),
+        cancelled=Count("pk", filter=Q(status=LifecycleStatus.CANCELLED)),
+        progress=Coalesce(
+            Sum(_lifecycle_progress_expression(flow)),
+            Value(0.0),
+            output_field=FloatField(),
+        ),
+        duration=Coalesce(
+            Sum(_lifecycle_duration_expression(end_field), filter=completed_filter),
+            Value(timedelta(0)),
+            output_field=DurationField(),
+        ),
+    )
+
+
+LIFECYCLE_PIVOT_FACT_LIMIT = 2500
+
+
+def _lifecycle_department_expression(prefix="employee__"):
+    return Case(
+        When(
+            **{f"{prefix}department_record__isnull": False},
+            then=F(f"{prefix}department_record__name"),
+        ),
+        When(~Q(**{f"{prefix}department": ""}), then=F(f"{prefix}department")),
+        default=Value("Unassigned"),
+        output_field=CharField(),
+    )
+
+
+def _lifecycle_pivot_facts(queryset, flow, end_field, period, row_dimensions):
+    completed_filter = Q(status=LifecycleStatus.COMPLETED) & Q(
+        **{f"{end_field}__isnull": False}
+    )
+    completed_indicator = Case(
+        When(status=LifecycleStatus.COMPLETED, then=Value(1.0)),
+        default=Value(0.0),
+        output_field=FloatField(),
+    )
+    in_progress_indicator = Case(
+        When(
+            status__in=[LifecycleStatus.SUBMITTED, LifecycleStatus.CONFIRM],
+            then=Value(1.0),
+        ),
+        default=Value(0.0),
+        output_field=FloatField(),
+    )
+    overdue_indicator = Case(
+        When(status=LifecycleStatus.OVERDUE, then=Value(1.0)),
+        default=Value(0.0),
+        output_field=FloatField(),
+    )
+    cancelled_indicator = Case(
+        When(status=LifecycleStatus.CANCELLED, then=Value(1.0)),
+        default=Value(0.0),
+        output_field=FloatField(),
+    )
+    progress_expression = _lifecycle_progress_expression(flow)
+    completed_duration = Case(
+        When(completed_filter, then=_lifecycle_duration_expression(end_field)),
+        default=Value(timedelta(0)),
+        output_field=DurationField(),
+    )
+    annotations = {
+        "analysis_period": _lifecycle_period_expression(period),
+    }
+    value_fields = ["analysis_period"]
+    if "department" in row_dimensions:
+        annotations["analysis_department"] = _lifecycle_department_expression()
+        value_fields.extend(
+            [
+                "employee__company_id",
+                "employee__department_record_id",
+                "analysis_department",
+            ]
+        )
+    if "employee" in row_dimensions:
+        value_fields.extend(
+            ["employee_id", "employee__employee_id", "employee__name"]
+        )
+    if "company" in row_dimensions:
+        value_fields.extend(["employee__company_id", "employee__company__name"])
+    if "status" in row_dimensions:
+        value_fields.append("status")
+    if "start_month" in row_dimensions:
+        annotations["analysis_start_month"] = TruncMonth("start_date")
+        value_fields.append("analysis_start_month")
+
+    grouped = (
+        queryset.annotate(**annotations)
+        .values(*dict.fromkeys(value_fields))
+        .annotate(
+            records=Count("pk"),
+            completed_sum=Coalesce(
+                Sum(completed_indicator), Value(0.0), output_field=FloatField()
+            ),
+            completed_min=Min(completed_indicator),
+            completed_max=Max(completed_indicator),
+            completed_distinct=Count(completed_indicator, distinct=True),
+            in_progress_sum=Coalesce(
+                Sum(in_progress_indicator), Value(0.0), output_field=FloatField()
+            ),
+            in_progress_min=Min(in_progress_indicator),
+            in_progress_max=Max(in_progress_indicator),
+            in_progress_distinct=Count(in_progress_indicator, distinct=True),
+            overdue_sum=Coalesce(
+                Sum(overdue_indicator), Value(0.0), output_field=FloatField()
+            ),
+            overdue_min=Min(overdue_indicator),
+            overdue_max=Max(overdue_indicator),
+            overdue_distinct=Count(overdue_indicator, distinct=True),
+            cancelled_sum=Coalesce(
+                Sum(cancelled_indicator), Value(0.0), output_field=FloatField()
+            ),
+            cancelled_min=Min(cancelled_indicator),
+            cancelled_max=Max(cancelled_indicator),
+            cancelled_distinct=Count(cancelled_indicator, distinct=True),
+            progress_sum=Coalesce(
+                Sum(progress_expression),
+                Value(0.0),
+                output_field=FloatField(),
+            ),
+            progress_min=Min(progress_expression),
+            progress_max=Max(progress_expression),
+            progress_distinct=Count(progress_expression, distinct=True),
+            duration_sum=Coalesce(
+                Sum(completed_duration),
+                Value(timedelta(0)),
+                output_field=DurationField(),
+            ),
+            duration_min=Min(completed_duration),
+            duration_max=Max(completed_duration),
+            duration_distinct=Count(completed_duration, distinct=True),
+        )
+        .order_by(*value_fields)
+    )
+    rows = list(grouped[: LIFECYCLE_PIVOT_FACT_LIMIT + 1])
+    truncated = len(rows) > LIFECYCLE_PIVOT_FACT_LIMIT
+    status_labels = dict(LifecycleStatus.choices)
+    facts = []
+    for row in rows[:LIFECYCLE_PIVOT_FACT_LIMIT]:
+        dimensions = {}
+        if "flow" in row_dimensions:
+            dimensions["flow"] = {"key": flow, "label": flow.title()}
+        if "department" in row_dimensions:
+            department_id = row["employee__department_record_id"]
+            company_id = row["employee__company_id"]
+            department_label = row["analysis_department"]
+            dimensions["department"] = {
+                "key": f"{company_id}:{department_id or department_label}",
+                "label": department_label,
+            }
+        if "employee" in row_dimensions:
+            dimensions["employee"] = {
+                "key": row["employee_id"],
+                "label": (
+                    f"{row['employee__name']} · {row['employee__employee_id']}"
+                ),
+            }
+        if "company" in row_dimensions:
+            dimensions["company"] = {
+                "key": row["employee__company_id"],
+                "label": row["employee__company__name"],
+            }
+        if "status" in row_dimensions:
+            dimensions["status"] = {
+                "key": row["status"],
+                "label": status_labels.get(row["status"], row["status"].title()),
+            }
+        if "start_month" in row_dimensions:
+            start_month = row["analysis_start_month"]
+            dimensions["start_month"] = {
+                "key": start_month.isoformat(),
+                "label": start_month.strftime("%b %Y"),
+            }
+        facts.append(
+            {
+                "dimensions": dimensions,
+                "period": row["analysis_period"],
+                "measures": {
+                    measure: {
+                        "sum": (
+                            _duration_days(row[f"{measure}_sum"])
+                            if measure == "duration"
+                            else row[f"{measure}_sum"]
+                        ),
+                        "count": row["records"],
+                        "min": (
+                            _duration_days(row[f"{measure}_min"])
+                            if measure == "duration"
+                            else row[f"{measure}_min"]
+                        ),
+                        "max": (
+                            _duration_days(row[f"{measure}_max"])
+                            if measure == "duration"
+                            else row[f"{measure}_max"]
+                        ),
+                        "distinct": row[f"{measure}_distinct"],
+                    }
+                    for measure in (
+                        "completed",
+                        "in_progress",
+                        "overdue",
+                        "cancelled",
+                        "progress",
+                        "duration",
+                    )
+                },
+            }
+        )
+    return facts, truncated
+
+
+def _lifecycle_department_options(user):
+    employees = _scoped(user, "employees", Employee).annotate(
+        analysis_department=_lifecycle_department_expression(prefix="")
+    )
+    return list(
+        employees.values(
+            "company_id",
+            "company__name",
+            "department_record_id",
+            "analysis_department",
+        )
+        .distinct()
+        .order_by("company__name", "analysis_department", "department_record_id")[:200]
+    )
+
+
+def _lifecycle_analysis_values(queryset, flow, end_field, parent_field):
+    today = timezone.localdate()
+    return (
+        queryset.order_by()
+        .annotate(
+            analysis_department=Case(
+                When(
+                    employee__department_record__isnull=False,
+                    then=F("employee__department_record__name"),
+                ),
+                When(~Q(employee__department=""), then=F("employee__department")),
+                default=Value("Unassigned"),
+                output_field=CharField(),
+            ),
+            analysis_job_title=Case(
+                When(
+                    employee__job_position__isnull=False,
+                    then=F("employee__job_position__name"),
+                ),
+                default=F("employee__position"),
+                output_field=CharField(),
+            ),
+            analysis_progress=_lifecycle_progress_expression(flow),
+            analysis_task_total=_lifecycle_task_count(parent_field),
+            analysis_task_completed=_lifecycle_task_count(
+                parent_field,
+                Q(status=EmployeeLifecycleTask.Status.COMPLETED),
+            ),
+            analysis_task_overdue=_lifecycle_task_count(
+                parent_field,
+                Q(deadline__lt=today) & ~Q(status=EmployeeLifecycleTask.Status.COMPLETED),
+            ),
+        )
+        .values(
+            flow=Value(flow, output_field=CharField()),
+            source_id=F("pk"),
+            employee_pk=F("employee_id"),
+            employee_code=F("employee__employee_id"),
+            employee_name=F("employee__name"),
+            company_name=F("employee__company__name"),
+            company_code=F("employee__company__code"),
+            job_title=F("analysis_job_title"),
+            department_record_id=F("employee__department_record_id"),
+            department_name=F("analysis_department"),
+            status_value=F("status"),
+            start_date_value=F("start_date"),
+            end_date_value=F(end_field),
+            progress_value=F("analysis_progress"),
+            task_total=F("analysis_task_total"),
+            task_completed=F("analysis_task_completed"),
+            task_overdue=F("analysis_task_overdue"),
+        )
+    )
+
+
+def _onboarding_offboarding_analysis(user, params=None):
+    """Build the HMX Flow → Department → Employee lifecycle pivot."""
+    params = params or {}
+    flow_filter = str(params.get("flow", "")).strip()
+    if flow_filter not in {"onboarding", "offboarding"}:
+        flow_filter = ""
+    period_filter = str(params.get("period", "month")).strip()
+    if period_filter not in {"month", "quarter", "year"}:
+        period_filter = "month"
+    pivot_selection = resolve_pivot_selection(LIFECYCLE_ANALYSIS_PIVOT, params)
+    period_filter = pivot_selection["column"]
+
+    onboarding, filters = _filter_lifecycle_analysis(
+        _scoped(user, "employee-onboarding", EmployeeOnboarding), params, "onboarding"
+    )
+    offboarding, offboarding_filters = _filter_lifecycle_analysis(
+        _scoped(user, "employee-offboarding", EmployeeOffboarding), params, "offboarding"
+    )
+    if flow_filter == "onboarding":
+        offboarding = offboarding.none()
+    elif flow_filter == "offboarding":
+        onboarding = onboarding.none()
+
+    onboarding_totals = _lifecycle_flow_totals(onboarding, "onboarding", "end_date")
+    offboarding_totals = _lifecycle_flow_totals(
+        offboarding, "offboarding", "last_working_date"
+    )
+    flow_rows = []
+    for flow, totals in (
+        ("onboarding", onboarding_totals),
+        ("offboarding", offboarding_totals),
+    ):
+        flow_rows.append(
+            {
+                **totals,
+                "flow": flow,
+                "flow_label": flow.title(),
+                "duration_days": _duration_days(totals["duration"]),
+            }
+        )
+
+    onboarding_facts, onboarding_truncated = _lifecycle_pivot_facts(
+        onboarding,
+        "onboarding",
+        "end_date",
+        period_filter,
+        pivot_selection["rows"],
+    )
+    offboarding_facts, offboarding_truncated = _lifecycle_pivot_facts(
+        offboarding,
+        "offboarding",
+        "last_working_date",
+        period_filter,
+        pivot_selection["rows"],
+    )
+    pivot = build_pivot_context(
+        LIFECYCLE_ANALYSIS_PIVOT,
+        [*onboarding_facts, *offboarding_facts],
+        pivot_selection,
+        truncated=onboarding_truncated or offboarding_truncated,
+    )
+    department_options = [
+        {
+            "id": row["department_record_id"],
+            "name": row["analysis_department"],
+            "company": row["company__name"],
+        }
+        for row in _lifecycle_department_options(user)
+        if row["department_record_id"]
+    ]
+
+    combined_rows = _lifecycle_analysis_values(
+        onboarding, "onboarding", "end_date", "onboarding"
+    ).union(
+        _lifecycle_analysis_values(
+            offboarding, "offboarding", "last_working_date", "offboarding"
+        ),
+        all=True,
+    ).order_by("-start_date_value", "flow", "source_id")
+    paginator = Paginator(combined_rows, 50)
+    page = paginator.get_page(params.get("page"))
+    page.object_list = list(page.object_list)
+    status_labels = dict(LifecycleStatus.choices)
+    for row in page.object_list:
+        row["flow_label"] = row["flow"].title()
+        row["status_label"] = status_labels.get(row["status_value"], row["status_value"].title())
+        row["reference"] = (
+            f"{'ONB' if row['flow'] == 'onboarding' else 'OFF'}/"
+            f"{row['company_code']}/{row['start_date_value'].year}/{row['source_id']:05d}"
+        )
+        row["duration_days"] = (
+            max((row["end_date_value"] - row["start_date_value"]).days, 0)
+            if row["status_value"] == LifecycleStatus.COMPLETED and row["end_date_value"]
+            else 0
+        )
+
+    totals = {
+        key: onboarding_totals[key] + offboarding_totals[key]
+        for key in ("records", "completed", "in_progress", "overdue", "cancelled", "progress")
+    }
+    total_duration = onboarding_totals["duration"] + offboarding_totals["duration"]
+    filters["filter_error"] = filters["filter_error"] or offboarding_filters["filter_error"]
+    if hasattr(params, "copy") and hasattr(params, "urlencode"):
+        pagination_params = params.copy()
+        pagination_params.pop("page", None)
+        query_string = pagination_params.urlencode()
+    else:
+        query_string = urlencode(
+            [
+                (key, item)
+                for key, value in params.items()
+                if key != "page"
+                for item in (value if isinstance(value, (list, tuple)) else [value])
+            ]
+        )
+    return {
+        "template_name": "core/pivot_report.html",
+        "view_type": "onboarding_offboarding_analysis",
+        "metrics": [
+            _metric("Completed", totals["completed"], "HMX completed measure", "green"),
+            _metric("In Progress", totals["in_progress"], "Submitted and On Going", "violet"),
+            _metric("Overdue", totals["overdue"], "Overdue lifecycle processes", "amber"),
+            _metric("Cancelled", totals["cancelled"], "Cancelled lifecycle processes", "blue"),
+            _metric("Progress", totals["progress"], "Sum of row progress percentages", "violet"),
+            _metric("Duration (days)", _duration_days(total_duration), "Completed duration measure", "green"),
+        ],
+        "flow_rows": flow_rows,
+        "department_options": department_options,
+        "pivot": pivot,
+        "page": page,
+        "record_count": totals["records"],
+        "flow_filter": flow_filter,
+        "period_filter": period_filter,
+        "period_label": period_filter.title(),
+        "query_string": query_string,
+        **filters,
+    }
+
+
 def _hr_dashboard(user, params=None):
     start, end, error = parse_dashboard_period(params)
     employees = _scoped(user, "employees", Employee)
@@ -403,6 +966,9 @@ def build_hr_analytics(feature_slug, user, params=None):
 
     if feature_slug == "employee-analysis":
         return _employee_analysis(user, params)
+
+    if feature_slug == "onboarding-offboarding-analysis":
+        return _onboarding_offboarding_analysis(user, params)
 
     if feature_slug in {"onboarding-dashboard", "offboarding-dashboard"}:
         return _lifecycle_dashboard(feature_slug, user, params)

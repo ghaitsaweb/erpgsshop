@@ -85,6 +85,10 @@ class EmployeeDisciplinaryParityTests(TestCase):
         self.assertTemplateUsed(response, "hr/disciplinary_workspace.html")
         self.assertContains(response, "Open a new disciplinary case")
         self.assertContains(response, "Validity pulse")
+        self.assertContains(response, "data-record-commandbar")
+        self.assertContains(response, 'form="disciplinary-main-form"')
+        self.assertNotContains(response, 'class="form-actions"')
+        self.assertEqual(response.content.decode().count("Create draft case"), 1)
 
         response = self.client.post(
             "/app/employee-disciplinary/new/",
@@ -111,6 +115,23 @@ class EmployeeDisciplinaryParityTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, "Rendered letter preview")
         self.assertContains(response, "Safe template variables")
+
+    def test_record_lifecycle_commands_are_only_in_the_top_action_bar(self):
+        draft = self._case()
+        draft_response = self.client.get(f"/app/employee-disciplinary/{draft.pk}/edit/")
+
+        self.assertContains(draft_response, "data-record-commandbar")
+        self.assertContains(draft_response, 'form="disciplinary-main-form"')
+        self.assertEqual(draft_response.content.decode().count("Save draft changes"), 1)
+        self.assertEqual(draft_response.content.decode().count("Confirm &amp; start validity"), 1)
+
+        confirmed = confirm_disciplinary_case(draft, self.actor)
+        confirmed_response = self.client.get(
+            f"/app/employee-disciplinary/{confirmed.pk}/edit/"
+        )
+        self.assertContains(confirmed_response, "data-record-commandbar")
+        self.assertEqual(confirmed_response.content.decode().count("Cancel case"), 1)
+        self.assertNotContains(confirmed_response, "disciplinary-cancel-drawer")
 
     def test_confirm_allocates_reference_and_uses_calendar_month_validity(self):
         leap_day = date(2024, 1, 31)
@@ -243,6 +264,57 @@ class EmployeeDisciplinaryParityTests(TestCase):
         confirmed = confirm_disciplinary_case(self._case(), self.actor)
         with self.assertRaisesMessage(ValidationError, "Only a Draft"):
             confirmed.delete()
+
+    def test_disciplinary_list_matches_hmx_visible_columns(self):
+        response = self.client.get("/app/employee-disciplinary/")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            [column["name"] for column in response.context["columns"]],
+            [
+                "reference",
+                "employee",
+                "department",
+                "stage",
+                "incident_date",
+                "expiry_date",
+                "company",
+                "status",
+            ],
+        )
+
+    def test_disciplinary_list_query_count_does_not_grow_with_rows(self):
+        counts = []
+        for start, end in ((0, 2), (2, 12)):
+            employees = Employee.objects.bulk_create(
+                [
+                    Employee(
+                        company=self.company,
+                        employee_id=f"DSP-LIST-{index}",
+                        name=f"Disciplinary List Employee {index}",
+                    )
+                    for index in range(start, end)
+                ]
+            )
+            EmployeeDisciplinary.objects.bulk_create(
+                [
+                    EmployeeDisciplinary(
+                        company=self.company,
+                        employee=employee,
+                        stage=self.stage_one,
+                        incident_date=self.today,
+                        violation=f"List query fixture {employee.employee_id}",
+                    )
+                    for employee in employees
+                ]
+            )
+            self.client.get("/app/employee-disciplinary/")
+            with CaptureQueriesContext(connection) as queries:
+                response = self.client.get("/app/employee-disciplinary/")
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(len(response.context["rows"]), end)
+            counts.append(len(queries))
+        self.assertEqual(counts[0], counts[1])
 
     def test_hr_schedules_are_registered_only_by_the_installed_hr_app(self):
         self.assertEqual(

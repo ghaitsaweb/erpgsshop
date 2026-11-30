@@ -1,0 +1,147 @@
+{% extends "base.html" %}
+{% load gsshop_developer %}
+{% block title %}Employee Attendance · ERP GSSHOP{% endblock %}
+{% block page_title %}Employee Attendance{% endblock %}
+{% block content %}
+  <section class="attendance-workspace" data-dev-object data-dev-entity="{{ developer_meta.entity }}" data-dev-model="{{ developer_meta.model }}" data-dev-table="{{ developer_meta.table }}" data-dev-object-id="{{ developer_meta.object_id }}" data-dev-object-name="{{ developer_meta.object_name }}">
+    <header class="form-commandbar attendance-commandbar" data-record-commandbar>
+      <span>Employee Attendance</span>
+      <div class="form-command-actions">
+        {% include "core/_record_navigator.html" %}
+        <a class="btn btn-secondary" href="{% url 'entity_list' entity %}">Back to Attendance</a>
+        <span class="document-state status-{{ object.status }}">{% if attendance_primary_status %}{{ attendance_primary_status.status_definition.name }}{% else %}{{ object.get_status_display }}{% endif %}</span>
+        <span class="document-state">Read only</span>
+      </div>
+    </header>
+
+    <div class="attendance-profile panel">
+      <div>
+        <p class="eyebrow">{{ object.employee.employee_id }} · {{ object.employee.company }}</p>
+        <h2>{{ object.employee.name }}</h2>
+        <p>{{ object.employee.job_position|default:object.employee.position|default:"No job title" }} · {{ object.employee.department_record|default:object.employee.department|default:"No department" }}</p>
+      </div>
+      <div class="attendance-profile__date">
+        <small>Working Date</small>
+        <strong>{{ object.attendance_date|date:"d M Y" }}</strong>
+        <span>{{ attendance_schedule|default:"No work schedule" }}</span>
+      </div>
+    </div>
+
+    <div class="attendance-detail-grid">
+      <section class="panel attendance-detail-card">
+        <h3>Employee</h3>
+        <dl>
+          <div><dt>Employee</dt><dd>{{ object.employee }}</dd></div>
+          <div><dt>Company</dt><dd>{{ object.employee.company }}</dd></div>
+          <div><dt>Working Date</dt><dd>{{ object.attendance_date|date:"Y-m-d" }}</dd></div>
+          <div><dt>Work Pattern</dt><dd>{{ attendance_schedule|default:"—" }}</dd></div>
+        </dl>
+      </section>
+
+      <section class="panel attendance-detail-card">
+        <h3>Schedule &amp; Status</h3>
+        <dl>
+          <div><dt>Primary Status</dt><dd>{% if attendance_primary_status %}{{ attendance_primary_status.status_definition }}{% else %}{{ object.get_status_display }}{% endif %}</dd></div>
+          <div><dt>Shift</dt><dd>{{ attendance_shift|default:"—" }}</dd></div>
+          <div><dt>Work From</dt><dd>{{ attendance_calculation.scheduled_start_at|date:"Y-m-d H:i"|default:"—" }}</dd></div>
+          <div><dt>Work To</dt><dd>{{ attendance_calculation.scheduled_end_at|date:"Y-m-d H:i"|default:"—" }}</dd></div>
+          <div><dt>Minimum Hours</dt><dd>{{ attendance_minimum_minutes }} minutes</dd></div>
+          <div><dt>Worked Hours</dt><dd>{{ attendance_calculation.worked_minutes|default:0 }} minutes</dd></div>
+          <div><dt>Late</dt><dd>{{ attendance_calculation.late_minutes|default:0 }} minutes</dd></div>
+          <div><dt>Early Leave</dt><dd>{{ attendance_calculation.early_leave_minutes|default:0 }} minutes</dd></div>
+          <div><dt>Overtime</dt><dd>{{ attendance_calculation.overtime_minutes|default:0 }} minutes</dd></div>
+        </dl>
+      </section>
+
+      <section class="panel attendance-detail-card">
+        <h3>Check In</h3>
+        <dl>
+          <div><dt>Time</dt><dd>{{ object.check_in_at|date:"Y-m-d H:i:s"|default:"—" }}</dd></div>
+          <div><dt>Difference</dt><dd>{{ attendance_calculation.late_minutes|default:0 }} minutes</dd></div>
+          <div><dt>Work Location</dt><dd>{{ attendance_calculation.check_in_work_location|default:attendance_check_in_event.work_location|default:"—" }}</dd></div>
+          <div><dt>Coordinates</dt><dd>{% if attendance_check_in_event.latitude != None %}{{ attendance_check_in_event.latitude }}, {{ attendance_check_in_event.longitude }}{% else %}—{% endif %}</dd></div>
+          <div><dt>Face Similarity</dt><dd>{{ attendance_check_in_event.face_similarity|default:"—" }}</dd></div>
+          <div><dt>Notes</dt><dd>{{ attendance_check_in_event.note|default:object.note|default:"—" }}</dd></div>
+        </dl>
+      </section>
+
+      <section class="panel attendance-detail-card">
+        <h3>Check Out</h3>
+        <dl>
+          <div><dt>Time</dt><dd>{{ object.check_out_at|date:"Y-m-d H:i:s"|default:"—" }}</dd></div>
+          <div><dt>Difference</dt><dd>{{ attendance_calculation.early_leave_minutes|default:0 }} minutes</dd></div>
+          <div><dt>Work Location</dt><dd>{{ attendance_calculation.check_out_work_location|default:attendance_check_out_event.work_location|default:"—" }}</dd></div>
+          <div><dt>Coordinates</dt><dd>{% if attendance_check_out_event.latitude != None %}{{ attendance_check_out_event.latitude }}, {{ attendance_check_out_event.longitude }}{% else %}—{% endif %}</dd></div>
+          <div><dt>Face Similarity</dt><dd>{{ attendance_check_out_event.face_similarity|default:"—" }}</dd></div>
+          <div><dt>Notes</dt><dd>{{ attendance_check_out_event.note|default:object.note|default:"—" }}</dd></div>
+        </dl>
+      </section>
+
+      <section class="panel attendance-detail-card attendance-detail-card--wide">
+        <h3>Break</h3>
+        <dl>
+          <div><dt>Break Check In</dt><dd>{{ attendance_calculation.break_out_at|date:"Y-m-d H:i:s"|default:"—" }}</dd></div>
+          <div><dt>Break Check Out</dt><dd>{{ attendance_calculation.break_in_at|date:"Y-m-d H:i:s"|default:"—" }}</dd></div>
+          <div><dt>Allowed Break Duration</dt><dd>{% if attendance_allowed_break_minutes %}{{ attendance_allowed_break_minutes }} minutes{% else %}—{% endif %}</dd></div>
+          <div><dt>Actual Break Duration</dt><dd>{% if attendance_calculation.break_out_at and attendance_calculation.break_in_at %}{{ attendance_actual_break_minutes }} minutes{% else %}—{% endif %}</dd></div>
+          <div><dt>Break Late</dt><dd>{% if attendance_calculation.break_out_at and attendance_calculation.break_in_at %}{{ attendance_break_late_minutes }} minutes{% else %}—{% endif %}</dd></div>
+          <div><dt>Review Required</dt><dd>{{ attendance_break_review_required|yesno:"Yes,No" }}</dd></div>
+        </dl>
+      </section>
+
+      <section class="panel attendance-detail-card">
+        <h3>Biometric</h3>
+        <dl>
+          <div><dt>Employee</dt><dd>{{ object.employee.name }}</dd></div>
+          <div><dt>Enrollment Status</dt><dd>{{ attendance_face_profile.get_status_display|default:"Not enrolled" }}</dd></div>
+          <div><dt>Provider</dt><dd>{{ attendance_face_profile.provider|default:"—" }}</dd></div>
+          <div><dt>Last Verified</dt><dd>{{ attendance_face_profile.last_verified_at|date:"Y-m-d H:i"|default:"—" }}</dd></div>
+        </dl>
+      </section>
+
+      <section class="panel attendance-detail-card">
+        <h3>Recompute Log</h3>
+        {% if attendance_recompute_transaction %}
+          <dl>
+            <div><dt>Batch</dt><dd>{{ attendance_recompute_transaction.recompute }}</dd></div>
+            <div><dt>Status</dt><dd>{{ attendance_recompute_transaction.get_status_display }}</dd></div>
+            <div><dt>Updated</dt><dd>{{ attendance_recompute_transaction.updated_at|date:"Y-m-d H:i" }}</dd></div>
+            <div><dt>Error</dt><dd>{{ attendance_recompute_transaction.error_message|default:"—" }}</dd></div>
+          </dl>
+        {% else %}<p class="empty">This attendance was not produced by a recorded recomputation.</p>{% endif %}
+      </section>
+    </div>
+
+    <section class="panel document-lines" aria-label="Formula Status Details">
+      <h3>Formula Status Details</h3>
+      <div class="line-table-wrap">
+        <table class="line-table">
+          <thead><tr><th>Sequence</th><th>Primary</th><th>Status</th><th>Code</th><th>Category</th><th>Formula Rule</th></tr></thead>
+          <tbody>
+            {% for line in attendance_status_lines %}
+              <tr><td>{{ line.sequence }}</td><td>{{ line.is_primary|yesno:"Yes,No" }}</td><td>{{ line.status_definition.name }}</td><td>{{ line.status_definition.code }}</td><td>{{ line.status_definition.get_category_display }}</td><td>{{ line.formula_rule|default:"Default engine" }}</td></tr>
+            {% empty %}<tr><td colspan="6">No formula status details were recorded.</td></tr>{% endfor %}
+          </tbody>
+        </table>
+      </div>
+      {% if attendance_status_has_more %}<p>Showing the first 100 status details.</p>{% endif %}
+    </section>
+
+    <section class="panel document-lines" aria-label="Raw Attendance Evidence">
+      <h3>Raw Attendance Evidence</h3>
+      <div class="line-table-wrap">
+        <table class="line-table">
+          <thead><tr><th>Captured At</th><th>Event</th><th>Source</th><th>Work Location</th><th>Face Similarity</th><th>Approval</th><th>Processed</th></tr></thead>
+          <tbody>
+            {% for event in attendance_raw_events %}
+              <tr><td>{{ event.captured_at|date:"Y-m-d H:i:s" }}</td><td>{{ event.get_event_type_display }}</td><td>{{ event.source }}</td><td>{{ event.work_location|default:"—" }}</td><td>{{ event.face_similarity|default:"—" }}</td><td>{{ event.get_approval_status_display }}</td><td>{{ event.processed|yesno:"Yes,No" }}</td></tr>
+            {% empty %}<tr><td colspan="7">No raw attendance evidence was found for this working day.</td></tr>{% endfor %}
+          </tbody>
+        </table>
+      </div>
+      {% if attendance_raw_has_more %}<p>Showing the first 50 raw events for this working day.</p>{% endif %}
+    </section>
+
+    {% if smart_actions %}<aside class="panel attendance-smart-actions">{% include "core/_smart_button_drawer.html" %}</aside>{% endif %}
+  </section>
+{% endblock %}

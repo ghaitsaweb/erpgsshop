@@ -24,6 +24,8 @@
   let suppressClick = false;
   let refreshFrame = null;
   let pollTimer = null;
+  let renderedSessionId = null;
+  let renderedMessages = new Map();
 
   const viewportRect = () => {
     const viewport = window.visualViewport;
@@ -159,8 +161,29 @@
     });
   };
 
-  const renderMessages = (messages, pending) => {
+  const scrollMessageToStart = (messageNode) => {
+    const bodyRect = messagesNode.getBoundingClientRect();
+    const messageRect = messageNode.getBoundingClientRect();
+    messagesNode.scrollTop = Math.max(0, messagesNode.scrollTop + messageRect.top - bodyRect.top - 8);
+  };
+
+  const renderMessages = (messages, pending, sessionId) => {
+    const sameSession = renderedSessionId === sessionId;
+    const previousScrollTop = messagesNode.scrollTop;
+    const hasNewMessage = sameSession && messages.some((message) => !renderedMessages.has(message.id));
+    let completedAssistantId = null;
+    if (sameSession) {
+      for (let index = messages.length - 1; index >= 0; index -= 1) {
+        const message = messages[index];
+        if (message.role !== 'assistant' || message.state === 'pending') continue;
+        const previous = renderedMessages.get(message.id);
+        if (!previous || previous.state === 'pending') completedAssistantId = message.id;
+        break;
+      }
+    }
+
     messagesNode.replaceChildren();
+    const messageNodes = new Map();
     if (!messages.length) {
       const welcome = createElement('div', 'gashyai-welcome');
       const mark = createElement('span', 'gashyai-welcome-mark');
@@ -176,6 +199,7 @@
       header.append(createElement('span', '', message.role === 'assistant' ? 'GashyAI' : message.role === 'user' ? 'Anda' : 'System'), createElement('time', '', message.time));
       article.append(header, createElement('p', '', message.content || (message.state === 'pending' ? 'Menyiapkan respons…' : '')));
       messagesNode.appendChild(article);
+      messageNodes.set(message.id, article);
     });
     if (pending) {
       const thinking = createElement('div', 'gashyai-thinking');
@@ -183,7 +207,17 @@
       thinking.append(createElement('i'), createElement('i'), createElement('i'));
       messagesNode.appendChild(thinking);
     }
-    messagesNode.scrollTop = messagesNode.scrollHeight;
+    if (!sameSession) {
+      messagesNode.scrollTop = messagesNode.scrollHeight;
+    } else if (completedAssistantId && messageNodes.has(completedAssistantId)) {
+      scrollMessageToStart(messageNodes.get(completedAssistantId));
+    } else if (hasNewMessage) {
+      messagesNode.scrollTop = messagesNode.scrollHeight;
+    } else {
+      messagesNode.scrollTop = previousScrollTop;
+    }
+    renderedSessionId = sessionId;
+    renderedMessages = new Map(messages.map((message) => [message.id, {state: message.state}]));
   };
 
   const schedulePoll = (pending) => {
@@ -206,7 +240,7 @@
       activeSendUrl = payload.send_url || '';
       workspaceLink.href = payload.workspace_url || root.dataset.workspaceUrl;
       renderSessions(payload.sessions || []);
-      renderMessages(payload.messages || [], payload.pending);
+      renderMessages(payload.messages || [], payload.pending, activeSessionId);
       textarea.disabled = !activeSessionId;
       sendButton.disabled = !activeSessionId;
       setFeedback(payload.configuration_ready ? '' : 'Provider belum aktif. Anda tetap dapat menyiapkan percakapan; admin perlu melengkapi konfigurasi.');

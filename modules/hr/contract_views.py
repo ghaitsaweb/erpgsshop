@@ -1,5 +1,6 @@
 """Purpose-built, scoped workspace for an employment-contract record."""
 
+import calendar
 from urllib.parse import urlencode
 
 from django.contrib import messages
@@ -7,7 +8,7 @@ from django.contrib.auth import get_user_model
 from django.contrib.contenttypes.models import ContentType
 from django.core.exceptions import ValidationError
 from django.db import transaction
-from django.db.models import Q
+from django.db.models import Count, Q
 from django.http import Http404, HttpResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
@@ -55,6 +56,53 @@ CONTRACT_TABS = (
 )
 TAB_NAMES = {key for key, _label in CONTRACT_TABS}
 CONTRACT_WORKSPACE_LIST_LIMIT = 100
+
+
+def _three_month_window_end(today):
+    month_index = today.month - 1 + 3
+    year = today.year + month_index // 12
+    month = month_index % 12 + 1
+    day = min(today.day, calendar.monthrange(year, month)[1])
+    return today.replace(year=year, month=month, day=day)
+
+
+def contract_list_metrics(queryset):
+    """Return the four HMX Contract dashboard tiles in one aggregate query."""
+    today = timezone.localdate()
+    window_end = _three_month_window_end(today)
+    totals = queryset.aggregate(
+        active=Count("pk", filter=Q(status="active")),
+        expiring=Count(
+            "pk",
+            filter=(
+                Q(end_date__gte=today, end_date__lte=window_end)
+                & ~Q(status="expired")
+            ),
+        ),
+        submitted=Count("pk", filter=Q(status="submitted")),
+        expired=Count("pk", filter=Q(status="expired")),
+    )
+    return [
+        {"label": "Active Contracts", "value": totals["active"], "query": "contract_status=active", "tone": "blue"},
+        {"label": "Expiring Soon", "value": totals["expiring"], "query": "contract_expiry=next_3_months", "tone": "amber"},
+        {"label": "Submitted", "value": totals["submitted"], "query": "contract_status=submitted", "tone": "violet"},
+        {"label": "Expired", "value": totals["expired"], "query": "contract_status=expired", "tone": ""},
+    ]
+
+
+def filter_contract_list(request, queryset):
+    """Apply only the allow-listed filters emitted by Contract metric tiles."""
+    status = request.GET.get("contract_status", "").strip()
+    valid_statuses = {choice for choice, _label in queryset.model.Status.choices}
+    if status in valid_statuses:
+        queryset = queryset.filter(status=status)
+    if request.GET.get("contract_expiry") == "next_3_months":
+        today = timezone.localdate()
+        queryset = queryset.filter(
+            end_date__gte=today,
+            end_date__lte=_three_month_window_end(today),
+        ).exclude(status="expired")
+    return queryset
 
 
 def _workspace_url(contract, tab):

@@ -9,7 +9,7 @@ from django.test import TestCase
 from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 
-from core.models import Company, Contact, Product, SaleOrder, SaleOrderLine
+from core.models import Attendance, Company, Contact, Employee, Product, SaleOrder, SaleOrderLine
 from modules.organization.models import UserOrganizationAccess
 
 from .auth import ISSUER, encode_token
@@ -148,6 +148,50 @@ class HashyBridgeTests(TestCase):
         self.assertEqual(large_response.status_code, 200)
         self.assertEqual(len(small), len(large))
 
+    def test_relation_labels_are_batched_for_attendance_agent_reads(self):
+        def add_attendance(start, count):
+            employees = Employee.objects.bulk_create(
+                [
+                    Employee(
+                        company=self.company,
+                        branch=self.branch,
+                        employee_id=f"ATT-{index:03d}",
+                        name=f"Attendance Employee {index:03d}",
+                    )
+                    for index in range(start, start + count)
+                ]
+            )
+            Attendance.objects.bulk_create(
+                [
+                    Attendance(employee=employee, attendance_date="2026-11-29", check_in="08:00", status="present")
+                    for employee in employees
+                ]
+            )
+
+        add_attendance(0, 2)
+        payload = {
+            "entity": "attendance",
+            "fields": ["employee", "attendance_date", "check_in_at", "status"],
+            "filters": [{"field": "attendance_date", "op": "eq", "value": "2026-11-29"}],
+            "page_size": 50,
+            "include_relation_labels": True,
+        }
+        with patch.dict(os.environ, BRIDGE_ENV):
+            self._post("search_read", payload)
+            with CaptureQueriesContext(connection) as small:
+                small_response = self._post("search_read", payload)
+            add_attendance(2, 10)
+            with CaptureQueriesContext(connection) as large:
+                large_response = self._post("search_read", payload)
+
+        self.assertEqual(small_response.status_code, 200)
+        self.assertEqual(large_response.status_code, 200)
+        self.assertEqual(len(small), len(large))
+        employee = large_response.json()["data"]["records"][0]["employee"]
+        self.assertEqual(employee["display_name"], "Attendance Employee 000")
+        self.assertEqual(employee["reference"], "ATT-000")
+        self.assertIsInstance(employee["id"], int)
+
     def test_read_group_schema_and_batch_are_bounded(self):
         Product.objects.bulk_create(
             [
@@ -161,6 +205,7 @@ class HashyBridgeTests(TestCase):
                 {"entity": "products", "group_by": "product_type", "measures": ["sale_price"]},
             )
             schema = self._post("schema", {"entity": "products"})
+            catalog = self._post("schema", {"catalog_only": True, "query": "attendance", "page_size": 10})
             batch = self._post(
                 "batch",
                 {
@@ -178,6 +223,8 @@ class HashyBridgeTests(TestCase):
         self.assertEqual(grouped.json()["data"]["groups"][0]["record_count"], 4)
         self.assertEqual(schema.status_code, 200)
         self.assertEqual(schema.json()["data"]["entities"][0]["entity"], "products")
+        self.assertEqual(catalog.status_code, 200)
+        self.assertIn("attendance", {row["entity"] for row in catalog.json()["data"]["entities"]})
         self.assertEqual(len(batch.json()["data"]["results"]), 2)
         self.assertEqual(oversized.status_code, 400)
 

@@ -1,11 +1,54 @@
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Group, Permission
 from django.contrib.contenttypes.models import ContentType
-from django.test import TestCase
+from django.test import SimpleTestCase, TestCase
 
 from core.models import Product
 
 from .models import ERPApp
+from .workspaces import (
+    APP_MENU_GROUPS,
+    APP_WORKSPACES,
+    ENTITY_APP_MAP,
+    ENTITY_MENU_LABELS,
+    app_menu_groups,
+    register_workspace_group,
+)
+
+
+class WorkspaceGroupRegistrationTests(SimpleTestCase):
+    def test_nested_module_group_registration_is_isolated_and_idempotent(self):
+        app_slug = "workspace-registration-test"
+        entity = "workspace-registration-entity"
+        source_items = [
+            {
+                "label": "Manage",
+                "children": [{"label": "Records", "entity": entity}],
+            }
+        ]
+        try:
+            for _attempt in range(2):
+                register_workspace_group(
+                    app_slug,
+                    group_label="Module Records",
+                    group_icon="M",
+                    items=source_items,
+                    replace=True,
+                )
+
+            groups = app_menu_groups(app_slug)
+            self.assertEqual([group["label"] for group in groups], ["Module Records"])
+            self.assertEqual(groups[0]["items"][0]["children"][0]["entity"], entity)
+            self.assertEqual(APP_WORKSPACES[app_slug]["entities"], [entity])
+            self.assertEqual(ENTITY_APP_MAP[entity], app_slug)
+
+            groups[0]["items"][0]["children"][0]["label"] = "Rendered copy"
+            self.assertEqual(source_items[0]["children"][0]["label"], "Records")
+        finally:
+            APP_MENU_GROUPS.pop(app_slug, None)
+            APP_WORKSPACES.pop(app_slug, None)
+            ENTITY_APP_MAP.pop(entity, None)
+            ENTITY_MENU_LABELS.pop(entity, None)
 
 
 class ApplicationGroupAccessTests(TestCase):

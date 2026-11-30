@@ -9,6 +9,7 @@ from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 
 from core.models import Company, Employee
+from modules.apphub.workspaces import APP_MENU_GROUPS
 
 from .contracts import transition_employment_contract
 from .models import (
@@ -20,6 +21,7 @@ from .models import (
     ContractLetter,
     ContractLetterTemplate,
     ContractOvertimeComponent,
+    ContractType,
     EmploymentContract,
     HRWorkflowAudit,
     PayrollPeriod,
@@ -105,12 +107,20 @@ class EmploymentContractWorkflowTests(TestCase):
         self.assertContains(response, "Employment agreement")
         self.assertContains(response, "Compensation")
         self.assertContains(response, "Save draft terms")
+        self.assertContains(response, "data-record-commandbar")
+        self.assertContains(response, 'form="contract-main-form"')
+        self.assertNotContains(response, 'class="form-actions"')
+        self.assertEqual(response.content.decode().count("Save draft terms"), 1)
 
         existing = self._contract("SAME-EDITOR")
         response = self.client.get(f"/app/contracts/{existing.pk}/edit/?tab=overview")
         self.assertEqual(response.status_code, 200)
         self.assertTemplateUsed(response, "hr/contract_workspace.html")
         self.assertContains(response, "Employment agreement")
+        self.assertContains(response, "data-record-commandbar")
+        self.assertContains(response, 'form="contract-main-form"')
+        self.assertNotContains(response, "workflow-action-form")
+        self.assertEqual(response.content.decode().count("Save draft terms"), 1)
 
         response = self.client.post(
             "/app/contracts/new/",
@@ -455,6 +465,92 @@ class EmploymentContractWorkflowTests(TestCase):
         )
         with self.assertRaisesMessage(ValidationError, "salary component must belong"):
             allowance.full_clean()
+
+    def test_used_contract_masters_cannot_be_deleted(self):
+        contract_type = ContractType.objects.create(
+            company=self.company,
+            code="PERMANENT",
+            name="Permanent",
+        )
+        letter = ContractLetterTemplate.objects.create(
+            company=self.company,
+            code="PERMANENT-LETTER",
+            name="Permanent Contract",
+            content="Contract for {{ employee_name }}",
+        )
+        self._contract(
+            "USED-MASTERS",
+            contract_type_record=contract_type,
+            letter_template=letter,
+        )
+
+        with self.assertRaisesMessage(ValidationError, "already used in a transaction"):
+            contract_type.delete()
+        with self.assertRaisesMessage(ValidationError, "already used in a transaction"):
+            letter.delete()
+
+    def test_contract_list_matches_hmx_visible_columns(self):
+        response = self.client.get("/app/contracts/")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            [column["name"] for column in response.context["columns"]],
+            ["reference", "employee", "job_position", "branch", "status", "company"],
+        )
+
+    def test_employees_menu_starts_with_hmx_contract_and_disciplinary_order(self):
+        employee_group = next(group for group in APP_MENU_GROUPS["hr"] if group["label"] == "Employees")
+
+        self.assertEqual(
+            [item["label"] for item in employee_group["items"][:5]],
+            ["Employee", "Employee Change Request", "Documents", "Contracts", "Employee Disciplinary"],
+        )
+
+    def test_contract_list_has_hmx_metrics_and_filtered_drilldown(self):
+        active = self._contract(
+            "METRIC-ACTIVE",
+            status=EmploymentContract.Status.ACTIVE,
+            end_date=self.today + timedelta(days=30),
+        )
+        submitted_employee = Employee.objects.create(
+            company=self.company,
+            employee_id="HRC-METRIC-SUBMITTED",
+            name="Metric Submitted Employee",
+        )
+        submitted = EmploymentContract.objects.create(
+            employee=submitted_employee,
+            number="METRIC-SUBMITTED",
+            contract_type=EmploymentContract.ContractType.PERMANENT,
+            start_date=self.today,
+            base_salary=Decimal("5000000.00"),
+            status=EmploymentContract.Status.SUBMITTED,
+        )
+        expired_employee = Employee.objects.create(
+            company=self.company,
+            employee_id="HRC-METRIC-EXPIRED",
+            name="Metric Expired Employee",
+        )
+        expired = EmploymentContract.objects.create(
+            employee=expired_employee,
+            number="METRIC-EXPIRED",
+            contract_type=EmploymentContract.ContractType.PERMANENT,
+            start_date=self.today - timedelta(days=365),
+            end_date=self.today - timedelta(days=1),
+            base_salary=Decimal("5000000.00"),
+            status=EmploymentContract.Status.EXPIRED,
+        )
+
+        listing = self.client.get("/app/contracts/")
+        metrics = {item["label"]: item["value"] for item in listing.context["list_metrics"]}
+        self.assertEqual(
+            metrics,
+            {"Active Contracts": 1, "Expiring Soon": 1, "Submitted": 1, "Expired": 1},
+        )
+
+        active_only = self.client.get("/app/contracts/?contract_status=active")
+        self.assertContains(active_only, active.reference)
+        self.assertNotContains(active_only, submitted.reference)
+        self.assertNotContains(active_only, expired.reference)
 
     def test_activation_query_count_does_not_grow_with_allowance_count(self):
         def activate_with_count(size, suffix):

@@ -1,0 +1,77 @@
+{% extends "base.html" %}
+{% load static %}
+{% block title %}{{ event_label }} · ERP GSSHOP{% endblock %}
+{% block page_title %}{{ event_label }}{% endblock %}
+{% block content %}
+  {% get_static_prefix as static_prefix %}
+  <div
+    class="attendance-biometric"
+    data-attendance-biometric
+    data-mode="{{ mode }}"
+    data-model-base="{{ static_prefix }}face-models"
+  >
+    <div class="toolbar attendance-biometric__toolbar" data-record-commandbar>
+      <a class="btn btn-secondary" href="{{ return_url }}">Back</a>
+      <button class="btn btn-primary" type="button" data-biometric-submit disabled>
+        {% if mode == "enroll" %}Capture &amp; Register Face{% else %}Verify &amp; Record {{ event_label }}{% endif %}
+      </button>
+    </div>
+
+    <form id="attendance-biometric-form" method="post" class="attendance-biometric__form">
+      {% csrf_token %}
+      <input type="hidden" name="event_type" value="{{ event_type }}">
+      <input type="hidden" name="face_image" data-face-image>
+      <input type="hidden" name="face_descriptor" data-face-descriptor>
+      <input type="hidden" name="latitude" data-gps-latitude>
+      <input type="hidden" name="longitude" data-gps-longitude>
+      <input type="hidden" name="gps_accuracy" data-gps-accuracy>
+      <input type="hidden" name="device_identifier" data-device-identifier>
+
+      <section class="attendance-biometric__grid">
+        <article class="panel attendance-biometric__camera-panel">
+          <header>
+            <div>
+              <p class="eyebrow">Employee</p>
+              <h2>{{ employee.name }}</h2>
+              <p>{{ employee.employee_id }} · {{ employee.company }}</p>
+            </div>
+            <span class="status-chip" data-face-status>Loading face engine…</span>
+          </header>
+          <div class="attendance-biometric__camera" data-camera-frame>
+            <video autoplay playsinline muted data-face-video></video>
+            <canvas data-face-canvas hidden></canvas>
+            <div class="attendance-biometric__guide" aria-hidden="true"></div>
+          </div>
+          <p class="help-text">Keep one face inside the frame, look straight at the camera, and use sufficient light.</p>
+        </article>
+
+        <aside class="panel attendance-biometric__evidence">
+          <h3>Verification requirements</h3>
+          <dl>
+            <div><dt>Face policy</dt><dd>{% if face_required %}Required · HMX match distance ≤ {{ face_match_distance_threshold }} · integrity review below {{ face_integrity_threshold_percent|floatformat:0 }}%{% else %}Capture evidence{% endif %}</dd></div>
+            <div><dt>Face enrollment</dt><dd>{{ face_profile.get_status_display|default:"Not enrolled" }}</dd></div>
+            <div><dt>Work location</dt><dd>{{ work_location|default:"Not assigned" }}</dd></div>
+            {% if work_location %}<div><dt>GPS radius</dt><dd>{% if work_location.radius_meters %}{{ work_location.radius_meters }} meters{% else %}GPS recorded · unlimited radius{% endif %}</dd></div>{% endif %}
+            {% if mode == "punch" %}<div><dt>GPS</dt><dd data-gps-status>Requesting location permission…</dd></div>{% endif %}
+          </dl>
+          {% if mode == "enroll" %}
+            <label class="attendance-biometric__consent">
+              <input type="checkbox" name="consent" value="yes" data-biometric-consent>
+              <span>I consent to storing this face reference for attendance verification.</span>
+            </label>
+          {% else %}
+            <label class="form-field">
+              <span>Reason when outside radius</span>
+              <textarea name="attendance_reason" rows="3" maxlength="200" placeholder="Required only when HR permits attendance outside the configured radius"></textarea>
+            </label>
+          {% endif %}
+          <div class="info-strip" data-biometric-error hidden></div>
+        </aside>
+      </section>
+    </form>
+  </div>
+{% endblock %}
+{% block extra_js %}
+  <script src="{% static 'vendor/face-api.min.js' %}"></script>
+  <script src="{% static 'js/attendance-biometric.js' %}"></script>
+{% endblock %}

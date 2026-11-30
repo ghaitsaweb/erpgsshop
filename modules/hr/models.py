@@ -24,6 +24,15 @@ class ApprovalStatus(models.TextChoices):
     CANCELLED = "cancelled", "Cancelled"
 
 
+class LifecycleStatus(models.TextChoices):
+    DRAFT = "draft", "Draft"
+    SUBMITTED = "submitted", "Submitted"
+    CONFIRM = "confirm", "On Going"
+    OVERDUE = "overdue", "Overdue"
+    COMPLETED = "completed", "Completed"
+    CANCELLED = "cancel", "Cancelled"
+
+
 class Department(TimeStampedModel):
     company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="departments")
     code = models.CharField(max_length=30)
@@ -480,6 +489,12 @@ class WorkLocation(TimeStampedModel):
     code = models.CharField(max_length=30)
     name = models.CharField(max_length=120)
     address = models.TextField(blank=True)
+    latitude = models.DecimalField(max_digits=10, decimal_places=7, blank=True, null=True)
+    longitude = models.DecimalField(max_digits=10, decimal_places=7, blank=True, null=True)
+    radius_meters = models.PositiveIntegerField(
+        default=0,
+        help_text="Attendance geofence radius in meters; zero records GPS without restricting distance.",
+    )
     timezone = models.CharField(max_length=60, default="Asia/Jakarta")
     active = models.BooleanField(default=True)
 
@@ -489,6 +504,20 @@ class WorkLocation(TimeStampedModel):
 
     def __str__(self):
         return f"{self.code} - {self.name}"
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if (self.latitude is None) != (self.longitude is None):
+            errors["latitude"] = "Latitude and longitude must be supplied together."
+        if self.latitude is not None and not -90 <= self.latitude <= 90:
+            errors["latitude"] = "Latitude must be between -90 and 90."
+        if self.longitude is not None and not -180 <= self.longitude <= 180:
+            errors["longitude"] = "Longitude must be between -180 and 180."
+        if self.radius_meters and (self.latitude is None or self.longitude is None):
+            errors["radius_meters"] = "Coordinates are required when a geofence radius is configured."
+        if errors:
+            raise ValidationError(errors)
 
 
 class JobPosition(TimeStampedModel):
@@ -1363,6 +1392,13 @@ class EmployeeDisciplinary(TimeStampedModel):
         if errors:
             raise ValidationError(errors)
 
+    @property
+    def department(self):
+        """Expose the HMX list-view department without duplicating employee data."""
+        if not self.employee_id:
+            return None
+        return self.employee.department_record or self.employee.department
+
     def delete(self, *args, **kwargs):
         if self.status != self.Status.DRAFT:
             raise ValidationError("Only a Draft disciplinary case can be deleted.")
@@ -1440,11 +1476,27 @@ class EmployeeChecklist(TimeStampedModel):
         ONBOARDING = "onboarding", "Onboarding"
         OFFBOARDING = "offboarding", "Offboarding"
 
+    class ActivityType(models.TextChoices):
+        TO_DO = "to_do", "To Do"
+        UPLOAD_DOCUMENT = "upload_document", "Upload Document"
+
     company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="employee_checklists")
     name = models.CharField(max_length=120)
     lifecycle = models.CharField(max_length=16, choices=Lifecycle.choices)
     description = models.TextField(blank=True)
     responsible_role = models.CharField(max_length=100, blank=True)
+    activity_type = models.CharField(
+        max_length=20,
+        choices=ActivityType.choices,
+        default=ActivityType.TO_DO,
+    )
+    responsible_user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="responsible_employee_checklists",
+    )
     sequence = models.PositiveIntegerField(default=10)
     requires_evidence = models.BooleanField(default=False)
     active = models.BooleanField(default=True)
@@ -1458,17 +1510,227 @@ class EmployeeChecklist(TimeStampedModel):
     def __str__(self):
         return f"{self.get_lifecycle_display()} - {self.name}"
 
+    def delete(self, *args, **kwargs):
+        if self.execution_tasks.exists():
+            raise ValidationError(
+                "This employee checklist is already used in a transaction and cannot be deleted."
+            )
+        return super().delete(*args, **kwargs)
+
+
+class EmployeeChecklistTemplate(TimeStampedModel):
+    """Reusable HMX-style checklist grouping for either lifecycle."""
+
+    company = models.ForeignKey(
+        Company,
+        on_delete=models.PROTECT,
+        related_name="employee_checklist_templates",
+    )
+    name = models.CharField(max_length=160)
+    lifecycle = models.CharField(max_length=16, choices=EmployeeChecklist.Lifecycle.choices)
+    departments = models.ManyToManyField(
+        "Department",
+        related_name="employee_checklist_templates",
+    )
+    checklist_lines = models.ManyToManyField(
+        EmployeeChecklist,
+        related_name="checklist_templates",
+    )
+
+    class Meta:
+        ordering = ["lifecycle", "name", "pk"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["company", "lifecycle", "name"],
+                name="unique_lifecycle_checklist_template",
+            ),
+        ]
+        indexes = [
+            models.Index(
+                fields=["company", "lifecycle", "name"],
+                name="hr_lifecycle_template_idx",
+            ),
+        ]
+
+    def __str__(self):
+        return self.name
+
+    @property
+    def departments_display(self):
+        return ", ".join(department.name for department in self.departments.all()) or "—"
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.pk:
+            invalid_departments = self.departments.exclude(company_id=self.company_id)
+            if invalid_departments.exists():
+                errors["departments"] = "Every department must belong to the template company."
+            invalid_lines = self.checklist_lines.exclude(
+                company_id=self.company_id,
+                lifecycle=self.lifecycle,
+            )
+            if invalid_lines.exists():
+                errors["checklist_lines"] = (
+                    "Every checklist line must belong to the template company and lifecycle."
+                )
+        if errors:
+            raise ValidationError(errors)
+
+    def delete(self, *args, **kwargs):
+        if self.onboarding_processes.exists() or self.offboarding_processes.exists():
+            raise ValidationError(
+                "This checklist template is already used in a transaction and cannot be deleted."
+            )
+        return super().delete(*args, **kwargs)
+
+
+def _sync_draft_lifecycle_tasks(process, *, lifecycle, relation_field):
+    """Regenerate bounded draft snapshots when employee/template changes."""
+    task_filter = {relation_field: process}
+    EmployeeLifecycleTask.objects.filter(**task_filter).delete()
+    if not process.checklist_template_id:
+        return
+    lines = (
+        process.checklist_template.checklist_lines.filter(
+            company_id=process.employee.company_id,
+            lifecycle=lifecycle,
+            active=True,
+        )
+        .select_related("responsible_user")
+        .order_by("sequence", "pk")
+    )
+    batch = []
+    for sequence, line in enumerate(lines.iterator(chunk_size=200), start=1):
+        batch.append(
+            EmployeeLifecycleTask(
+                **task_filter,
+                template=line,
+                name=line.name,
+                activity_type=line.activity_type,
+                responsible_user=line.responsible_user,
+                sequence=sequence,
+                requires_evidence=(
+                    line.requires_evidence
+                    or line.activity_type == EmployeeChecklist.ActivityType.UPLOAD_DOCUMENT
+                ),
+            )
+        )
+        if len(batch) == 200:
+            EmployeeLifecycleTask.objects.bulk_create(batch, batch_size=200)
+            batch = []
+    if batch:
+        EmployeeLifecycleTask.objects.bulk_create(batch, batch_size=200)
+
 
 class EmployeeOnboarding(TimeStampedModel):
     employee = models.ForeignKey(Employee, on_delete=models.PROTECT, related_name="onboarding_processes")
     start_date = models.DateField(default=timezone.localdate)
+    end_date = models.DateField(blank=True, null=True)
     owner = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="owned_onboarding_processes")
+    checklist_template = models.ForeignKey(
+        EmployeeChecklistTemplate,
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="onboarding_processes",
+    )
+    checklist_weight = models.PositiveSmallIntegerField(
+        default=0,
+        validators=[MinValueValidator(0), MaxValueValidator(100)],
+    )
+    asset_checklist_weight = models.PositiveSmallIntegerField(
+        default=0,
+        validators=[MinValueValidator(0), MaxValueValidator(100)],
+    )
+    elearning_weight = models.PositiveSmallIntegerField(
+        default=0,
+        validators=[MinValueValidator(0), MaxValueValidator(100)],
+    )
+    training_weight = models.PositiveSmallIntegerField(
+        default=0,
+        validators=[MinValueValidator(0), MaxValueValidator(100)],
+    )
     progress = models.PositiveSmallIntegerField(default=0, validators=[MinValueValidator(0), MaxValueValidator(100)])
-    status = models.CharField(max_length=16, choices=ApprovalStatus.choices, default=ApprovalStatus.DRAFT)
+    status = models.CharField(max_length=16, choices=LifecycleStatus.choices, default=LifecycleStatus.DRAFT)
     notes = models.TextField(blank=True)
 
     class Meta:
         ordering = ["-start_date", "employee__name"]
+        indexes = [
+            models.Index(fields=["status", "-start_date"], name="hr_onboarding_status_date_idx"),
+        ]
+
+    @property
+    def code(self):
+        year = self.start_date.year if self.start_date else timezone.localdate().year
+        return f"ONB/{self.employee.company.code}/{year}/{self.pk:05d}" if self.pk else "Draft"
+
+    @property
+    def department(self):
+        return self.employee.department_record or self.employee.department
+
+    @property
+    def responsible_user(self):
+        return self.owner
+
+    @property
+    def template_checklist(self):
+        return self.checklist_template
+
+    @property
+    def overall_progress(self):
+        return self.progress
+
+    @property
+    def total_weightage(self):
+        return (
+            self.checklist_weight
+            + self.asset_checklist_weight
+            + self.elearning_weight
+            + self.training_weight
+        )
+
+    @property
+    def weighted_score(self):
+        return round((self.progress * self.checklist_weight) / 100, 2)
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.end_date and self.start_date and self.end_date < self.start_date:
+            errors["end_date"] = "End date cannot be earlier than start date."
+        if self.total_weightage > 100:
+            errors["checklist_weight"] = "Maximum Total Weightage is 100."
+        if self.checklist_template_id:
+            if self.checklist_template.lifecycle != EmployeeChecklist.Lifecycle.ONBOARDING:
+                errors["checklist_template"] = "Select an onboarding checklist template."
+            elif self.checklist_template.company_id != self.employee.company_id:
+                errors["checklist_template"] = "Checklist template must belong to the employee company."
+            elif not self.employee.department_record_id:
+                errors["checklist_template"] = "The employee must have a department before selecting a checklist."
+            elif not self.checklist_template.departments.filter(pk=self.employee.department_record_id).exists():
+                errors["checklist_template"] = "Checklist template is not available for the employee department."
+        if errors:
+            raise ValidationError(errors)
+
+    def save(self, *args, **kwargs):
+        sync_tasks = not self.pk
+        if self.pk and self.status == LifecycleStatus.DRAFT:
+            previous = type(self).objects.filter(pk=self.pk).values(
+                "employee_id", "checklist_template_id"
+            ).first()
+            sync_tasks = previous is None or (
+                previous["employee_id"] != self.employee_id
+                or previous["checklist_template_id"] != self.checklist_template_id
+            )
+        super().save(*args, **kwargs)
+        if self.status == LifecycleStatus.DRAFT and sync_tasks:
+            _sync_draft_lifecycle_tasks(
+                self,
+                lifecycle=EmployeeChecklist.Lifecycle.ONBOARDING,
+                relation_field="onboarding",
+            )
 
     def __str__(self):
         return f"Onboarding - {self.employee}"
@@ -1476,15 +1738,104 @@ class EmployeeOnboarding(TimeStampedModel):
 
 class EmployeeOffboarding(TimeStampedModel):
     employee = models.ForeignKey(Employee, on_delete=models.PROTECT, related_name="offboarding_processes")
+    start_date = models.DateField(default=timezone.localdate)
     last_working_date = models.DateField()
     owner = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="owned_offboarding_processes")
+    checklist_template = models.ForeignKey(
+        EmployeeChecklistTemplate,
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="offboarding_processes",
+    )
+    checklist_weight = models.PositiveSmallIntegerField(
+        default=0,
+        validators=[MinValueValidator(0), MaxValueValidator(100)],
+    )
+    asset_checklist_weight = models.PositiveSmallIntegerField(
+        default=0,
+        validators=[MinValueValidator(0), MaxValueValidator(100)],
+    )
+    exit_interview_weight = models.PositiveSmallIntegerField(
+        default=0,
+        validators=[MinValueValidator(0), MaxValueValidator(100)],
+    )
     reason = models.TextField(blank=True)
     progress = models.PositiveSmallIntegerField(default=0, validators=[MinValueValidator(0), MaxValueValidator(100)])
-    status = models.CharField(max_length=16, choices=ApprovalStatus.choices, default=ApprovalStatus.DRAFT)
+    status = models.CharField(max_length=16, choices=LifecycleStatus.choices, default=LifecycleStatus.DRAFT)
     notes = models.TextField(blank=True)
 
     class Meta:
         ordering = ["-last_working_date", "employee__name"]
+        indexes = [
+            models.Index(fields=["status", "-last_working_date"], name="hr_offboarding_status_date_idx"),
+        ]
+
+    @property
+    def code(self):
+        year = self.start_date.year if self.start_date else timezone.localdate().year
+        return f"OFF/{self.employee.company.code}/{year}/{self.pk:05d}" if self.pk else "Draft"
+
+    @property
+    def department(self):
+        return self.employee.department_record or self.employee.department
+
+    @property
+    def responsible_user(self):
+        return self.owner
+
+    @property
+    def template_checklist(self):
+        return self.checklist_template
+
+    @property
+    def overall_progress(self):
+        return self.weighted_score
+
+    @property
+    def total_weightage(self):
+        return self.checklist_weight + self.asset_checklist_weight + self.exit_interview_weight
+
+    @property
+    def weighted_score(self):
+        return round((self.progress * self.checklist_weight) / 100, 2)
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.last_working_date and self.start_date and self.last_working_date < self.start_date:
+            errors["last_working_date"] = "End date cannot be earlier than start date."
+        if self.total_weightage > 100:
+            errors["checklist_weight"] = "Maximum Total Weightage is 100."
+        if self.checklist_template_id:
+            if self.checklist_template.lifecycle != EmployeeChecklist.Lifecycle.OFFBOARDING:
+                errors["checklist_template"] = "Select an offboarding checklist template."
+            elif self.checklist_template.company_id != self.employee.company_id:
+                errors["checklist_template"] = "Checklist template must belong to the employee company."
+            elif not self.employee.department_record_id:
+                errors["checklist_template"] = "The employee must have a department before selecting a checklist."
+            elif not self.checklist_template.departments.filter(pk=self.employee.department_record_id).exists():
+                errors["checklist_template"] = "Checklist template is not available for the employee department."
+        if errors:
+            raise ValidationError(errors)
+
+    def save(self, *args, **kwargs):
+        sync_tasks = not self.pk
+        if self.pk and self.status == LifecycleStatus.DRAFT:
+            previous = type(self).objects.filter(pk=self.pk).values(
+                "employee_id", "checklist_template_id"
+            ).first()
+            sync_tasks = previous is None or (
+                previous["employee_id"] != self.employee_id
+                or previous["checklist_template_id"] != self.checklist_template_id
+            )
+        super().save(*args, **kwargs)
+        if self.status == LifecycleStatus.DRAFT and sync_tasks:
+            _sync_draft_lifecycle_tasks(
+                self,
+                lifecycle=EmployeeChecklist.Lifecycle.OFFBOARDING,
+                relation_field="offboarding",
+            )
 
     def __str__(self):
         return f"Offboarding - {self.employee}"
@@ -1492,30 +1843,53 @@ class EmployeeOffboarding(TimeStampedModel):
 
 class EmployeeLifecycleTask(TimeStampedModel):
     class Status(models.TextChoices):
-        PENDING = "pending", "Pending"
+        NOT_COMPLETED = "not_completed", "Not Completed"
+        WAITING_FOR_CONFIRMATION = "waiting_for_confirmation", "Waiting for Confirmation"
         COMPLETED = "completed", "Completed"
 
     onboarding = models.ForeignKey(
-        EmployeeOnboarding, on_delete=models.PROTECT, blank=True, null=True,
+        EmployeeOnboarding, on_delete=models.CASCADE, blank=True, null=True,
         related_name="checklist_tasks",
     )
     offboarding = models.ForeignKey(
-        EmployeeOffboarding, on_delete=models.PROTECT, blank=True, null=True,
+        EmployeeOffboarding, on_delete=models.CASCADE, blank=True, null=True,
         related_name="checklist_tasks",
     )
     template = models.ForeignKey(
         EmployeeChecklist, on_delete=models.PROTECT, related_name="execution_tasks",
     )
     name = models.CharField(max_length=120)
+    activity_type = models.CharField(
+        max_length=20,
+        choices=EmployeeChecklist.ActivityType.choices,
+        default=EmployeeChecklist.ActivityType.TO_DO,
+    )
+    responsible_user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="responsible_employee_lifecycle_tasks",
+    )
     sequence = models.PositiveIntegerField(default=10)
+    deadline = models.DateField(blank=True, null=True)
     requires_evidence = models.BooleanField(default=False)
+    attachment_name = models.CharField(max_length=255, blank=True, editable=False)
+    attachment_content_type = models.CharField(max_length=120, blank=True, editable=False)
+    attachment_content = models.BinaryField(blank=True, null=True, editable=False)
+    employee_confirmation = models.BooleanField(default=False)
+    feedback = models.TextField(blank=True)
     evidence_document = models.ForeignKey(
         EmployeeDocument, on_delete=models.PROTECT, blank=True, null=True,
         related_name="lifecycle_tasks",
     )
     evidence_document_number = models.CharField(max_length=80, blank=True, editable=False)
     evidence_attachment_url = models.URLField(blank=True, editable=False)
-    status = models.CharField(max_length=12, choices=Status.choices, default=Status.PENDING)
+    status = models.CharField(
+        max_length=30,
+        choices=Status.choices,
+        default=Status.NOT_COMPLETED,
+    )
     completed_by = models.ForeignKey(
         settings.AUTH_USER_MODEL, on_delete=models.PROTECT, blank=True, null=True,
         related_name="completed_lifecycle_tasks",
@@ -1561,9 +1935,60 @@ class EmployeeLifecycleTask(TimeStampedModel):
             raise ValidationError("The checklist template is outside the process company or lifecycle.")
         if self.evidence_document_id and self.evidence_document.employee_id != process.employee_id:
             raise ValidationError("The evidence document belongs to another employee.")
+        if self.deadline:
+            process_end = process.end_date if self.onboarding_id else process.last_working_date
+            if not process_end or not (process.start_date <= self.deadline <= process_end):
+                raise ValidationError(
+                    {"deadline": "Deadline must be between the process start and end dates."}
+                )
 
     def __str__(self):
         return self.name
+
+
+class EmployeeLifecycleActivity(TimeStampedModel):
+    onboarding = models.ForeignKey(
+        EmployeeOnboarding,
+        on_delete=models.CASCADE,
+        blank=True,
+        null=True,
+        related_name="activity_logs",
+    )
+    offboarding = models.ForeignKey(
+        EmployeeOffboarding,
+        on_delete=models.CASCADE,
+        blank=True,
+        null=True,
+        related_name="activity_logs",
+    )
+    component = models.CharField(max_length=40, default="checklist")
+    description = models.TextField()
+    actor = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="employee_lifecycle_activities",
+    )
+
+    class Meta:
+        ordering = ["-created_at", "-pk"]
+        constraints = [
+            models.CheckConstraint(
+                condition=(
+                    models.Q(onboarding__isnull=False, offboarding__isnull=True)
+                    | models.Q(onboarding__isnull=True, offboarding__isnull=False)
+                ),
+                name="one_employee_lifecycle_activity_parent",
+            ),
+        ]
+        indexes = [
+            models.Index(fields=["onboarding", "-created_at"], name="hr_onboard_activity_idx"),
+            models.Index(fields=["offboarding", "-created_at"], name="hr_offboard_activity_idx"),
+        ]
+
+    def __str__(self):
+        return self.description
 
 
 class RawAttendance(TimeStampedModel):
@@ -1594,7 +2019,12 @@ class RawAttendance(TimeStampedModel):
     latitude = models.DecimalField(max_digits=10, decimal_places=7, blank=True, null=True)
     longitude = models.DecimalField(max_digits=10, decimal_places=7, blank=True, null=True)
     mock_location = models.BooleanField(default=False)
+    gps_accuracy = models.DecimalField(max_digits=10, decimal_places=2, blank=True, null=True)
+    distance_to_location_meters = models.PositiveIntegerField(blank=True, null=True)
+    inside_geofence = models.BooleanField(blank=True, null=True)
     face_similarity = models.DecimalField(max_digits=5, decimal_places=2, blank=True, null=True)
+    face_image_content_type = models.CharField(max_length=40, blank=True, editable=False)
+    face_image_content = models.BinaryField(blank=True, null=True, editable=False)
     approval_status = models.CharField(
         max_length=16,
         choices=ApprovalStatus.choices,
@@ -2398,6 +2828,29 @@ class HRSetting(TimeStampedModel):
     employee_change_request_attachment = models.BooleanField(
         default=False,
         help_text="Require one supporting attachment before an employee change request can be submitted.",
+    )
+    attendance_change_past_date_limit = models.PositiveIntegerField(
+        default=0,
+        help_text="Maximum age in days for an Attendance Change Request; zero disables the limit.",
+    )
+    attendance_change_attachment = models.BooleanField(
+        default=False,
+        help_text="Require evidence on every corrected Attendance Change Request line.",
+    )
+    use_face_recognition = models.BooleanField(
+        default=False,
+        help_text="Require an enrolled face and live camera verification for self-service attendance.",
+    )
+    face_similarity_threshold = models.DecimalField(
+        max_digits=5,
+        decimal_places=4,
+        default=Decimal("0.8000"),
+        validators=[MinValueValidator(Decimal("0")), MaxValueValidator(Decimal("1"))],
+        help_text="Minimum face similarity from 0.0 to 1.0.",
+    )
+    allow_out_of_radius_attendance = models.BooleanField(
+        default=False,
+        help_text="Allow GPS punches outside the configured radius when the employee enters a reason.",
     )
     payroll_currency = models.CharField(max_length=3, default="IDR")
 
@@ -3208,6 +3661,11 @@ class ContractType(TimeStampedModel):
         if not code.replace("_", "").isalnum():
             raise ValidationError({"code": "Code must contain only alphanumeric characters and underscores."})
 
+    def delete(self, *args, **kwargs):
+        if self.contracts.exists():
+            raise ValidationError("This Contract Type cannot be deleted while it is already used in a transaction.")
+        return super().delete(*args, **kwargs)
+
 
 CONTRACT_LETTER_VARIABLES = {
     "company_name",
@@ -3250,6 +3708,11 @@ class ContractLetterTemplate(TimeStampedModel):
             raise ValidationError(
                 {"content": f"Unsupported contract letter variables: {', '.join(unsupported)}."}
             )
+
+    def delete(self, *args, **kwargs):
+        if self.contracts.exists():
+            raise ValidationError("This Contract Letter cannot be deleted while it is already used in a transaction.")
+        return super().delete(*args, **kwargs)
 
     def __str__(self):
         return f"{self.code} - {self.name}"
@@ -3529,7 +3992,30 @@ class DisciplinaryStage(TimeStampedModel):
 
 
 class AttendanceChangeRequest(TimeStampedModel):
+    reference = models.CharField(
+        max_length=64,
+        blank=True,
+        null=True,
+        unique=True,
+        editable=False,
+    )
     employee = models.ForeignKey(Employee, on_delete=models.PROTECT, related_name="attendance_change_requests")
+    company = models.ForeignKey(
+        Company,
+        on_delete=models.PROTECT,
+        related_name="attendance_change_requests",
+        blank=True,
+        null=True,
+        editable=False,
+    )
+    requester = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        related_name="requested_attendance_changes",
+        blank=True,
+        null=True,
+        editable=False,
+    )
     attendance_date = models.DateField()
     date_end = models.DateField(blank=True, null=True)
     requested_check_in = models.TimeField(blank=True, null=True)
@@ -3551,6 +4037,26 @@ class AttendanceChangeRequest(TimeStampedModel):
         null=True,
         related_name="attendance_change_approvals",
     )
+    submitted_at = models.DateTimeField(blank=True, null=True, editable=False)
+    approved_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        related_name="approved_attendance_changes",
+        blank=True,
+        null=True,
+        editable=False,
+    )
+    approved_at = models.DateTimeField(blank=True, null=True, editable=False)
+    rejected_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        related_name="rejected_attendance_changes",
+        blank=True,
+        null=True,
+        editable=False,
+    )
+    rejected_at = models.DateTimeField(blank=True, null=True, editable=False)
+    rejection_reason = models.TextField(blank=True, editable=False)
 
     class Meta:
         ordering = ["-attendance_date", "employee__name"]
@@ -3564,15 +4070,29 @@ class AttendanceChangeRequest(TimeStampedModel):
 
     def clean(self):
         super().clean()
+        errors = {}
         end_date = self.date_end or self.attendance_date
         if self.attendance_date and end_date and end_date < self.attendance_date:
-            raise ValidationError({"date_end": "End date must be on or after the start date."})
+            errors["date_end"] = "End date must be on or after the start date."
         if self.attendance_date and end_date and (end_date - self.attendance_date).days > 31:
-            raise ValidationError({"date_end": "One correction request can cover at most 32 calendar days."})
+            errors["date_end"] = "One correction request can cover at most 32 calendar days."
+        if self.employee_id and self.company_id and self.employee.company_id != self.company_id:
+            errors["company"] = "Company must match the selected employee."
+        if errors:
+            raise ValidationError(errors)
+
+    def save(self, *args, **kwargs):
+        needs_reference = not self.reference
+        super().save(*args, **kwargs)
+        if needs_reference and self.pk:
+            reference = f"ACR/{self.pk:05d}"
+            type(self).objects.filter(pk=self.pk, reference__isnull=True).update(
+                reference=reference
+            )
+            self.reference = reference
 
     def __str__(self):
-        end_date = self.date_end or self.attendance_date
-        return f"{self.employee} - {self.attendance_date} to {end_date}"
+        return self.reference or f"Attendance Change Request #{self.pk or 'New'}"
 
 
 class AttendanceChangeRequestLine(TimeStampedModel):
@@ -3592,6 +4112,11 @@ class AttendanceChangeRequestLine(TimeStampedModel):
     original_check_out_at = models.DateTimeField(blank=True, null=True, editable=False)
     original_from_raw_attendance = models.BooleanField(default=False, editable=False)
     original_status = models.CharField(max_length=16, blank=True, editable=False)
+    schedule_display = models.CharField(max_length=255, blank=True, editable=False)
+    line_reason = models.TextField(blank=True)
+    attachment_name = models.CharField(max_length=255, blank=True, editable=False)
+    attachment_content_type = models.CharField(max_length=120, blank=True, editable=False)
+    attachment_content = models.BinaryField(blank=True, null=True, editable=False)
 
     class Meta:
         ordering = ["attendance_date", "pk"]
@@ -3610,8 +4135,6 @@ class AttendanceChangeRequestLine(TimeStampedModel):
             end_date = self.request.date_end or self.request.attendance_date
             if not self.request.attendance_date <= self.attendance_date <= end_date:
                 raise ValidationError({"attendance_date": "Correction date is outside the request range."})
-        if self.requested_check_in is None and self.requested_check_out is None:
-            raise ValidationError("Enter a corrected check-in or check-out time.")
 
     def delete(self, *args, **kwargs):
         if self.request.status != ApprovalStatus.DRAFT:
@@ -3645,31 +4168,180 @@ class LiveTrackingSession(TimeStampedModel):
 
 
 class AttendanceRecompute(TimeStampedModel):
-    class Status(models.TextChoices):
+    class State(models.TextChoices):
         DRAFT = "draft", "Draft"
+        QUEUED = "queued", "Queued"
         PROCESSING = "processing", "Processing"
-        READY = "ready", "Ready for Review"
+        READY_FOR_REVIEW = "ready_for_review", "Ready for Review"
+        FAILED = "failed", "Failed"
         APPLIED = "applied", "Applied"
         REJECTED = "rejected", "Rejected"
-        FAILED = "failed", "Failed"
 
+    class TriggerType(models.TextChoices):
+        MANUAL = "manual", "Manual"
+        SCHEDULE_CHANGE = "schedule_change", "Schedule Change"
+        PAYROLL_COMPLIANCE = "payroll_compliance", "Payroll Compliance"
+        OVERTIME = "overtime", "Overtime"
+        LEAVE_REQUEST = "leave_request", "Leave Request"
+
+    class ScopeType(models.TextChoices):
+        EMPLOYEE = "employee", "Employee"
+        DEPARTMENT = "department", "Department"
+        JOB_POSITION = "job_position", "Job Position"
+        WORK_LOCATION = "work_location", "Work Location"
+
+    class RecomputeMode(models.TextChoices):
+        SAFE = "safe", "Safe"
+        RETROACTIVE = "retroactive", "Retroactive"
+        FULL_REBUILD = "full_rebuild", "Full Rebuild"
+
+    reference = models.CharField("Name", max_length=50, blank=True)
+    state = models.CharField(max_length=20, choices=State.choices, default=State.DRAFT)
+    trigger_type = models.CharField(
+        max_length=20,
+        choices=TriggerType.choices,
+        default=TriggerType.MANUAL,
+    )
+    active = models.BooleanField(default=True)
     company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="attendance_recomputes")
-    date_start = models.DateField()
-    date_end = models.DateField()
-    employee_count = models.PositiveIntegerField(default=0)
-    status = models.CharField(max_length=16, choices=Status.choices, default=Status.DRAFT)
-    requested_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="attendance_recomputes")
-    notes = models.TextField(blank=True)
+    branch = models.ForeignKey(
+        "organization.Branch",
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="attendance_recomputes",
+    )
+    date_from = models.DateField()
+    date_to = models.DateField()
+    scope_type = models.CharField(max_length=20, choices=ScopeType.choices, default=ScopeType.EMPLOYEE)
+    employees = models.ManyToManyField(Employee, blank=True, related_name="attendance_recompute_logs")
+    departments = models.ManyToManyField(Department, blank=True, related_name="attendance_recompute_logs")
+    job_positions = models.ManyToManyField("JobPosition", blank=True, related_name="attendance_recompute_logs")
+    work_locations = models.ManyToManyField("WorkLocation", blank=True, related_name="attendance_recompute_logs")
+    recompute_mode = models.CharField(
+        max_length=20,
+        choices=RecomputeMode.choices,
+        default=RecomputeMode.SAFE,
+    )
+    force_rebuild = models.BooleanField(default=False)
+    reason = models.TextField(blank=True)
+
+    total_record = models.PositiveIntegerField(default=0, editable=False)
+    success_count = models.PositiveIntegerField(default=0, editable=False)
+    failed_count = models.PositiveIntegerField(default=0, editable=False)
+    skipped_count = models.PositiveIntegerField(default=0, editable=False)
+    proposed_created_count = models.PositiveIntegerField(default=0, editable=False)
+    proposed_updated_count = models.PositiveIntegerField(default=0, editable=False)
+    unchanged_count = models.PositiveIntegerField(default=0, editable=False)
+    applied_count = models.PositiveIntegerField(default=0, editable=False)
+    archived_count = models.PositiveIntegerField(default=0, editable=False)
+    progress_percentage = models.DecimalField(max_digits=5, decimal_places=2, default=0, editable=False)
+    processing_duration = models.DecimalField(max_digits=12, decimal_places=3, default=0, editable=False)
+
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="attendance_recomputes",
+    )
+    created_by_name = models.CharField(max_length=255, blank=True, editable=False)
+    applied_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="applied_attendance_recomputes",
+        editable=False,
+    )
+    applied_by_name = models.CharField(max_length=255, blank=True, editable=False)
+    requested_at = models.DateTimeField(default=timezone.now, editable=False)
+    started_at = models.DateTimeField(blank=True, null=True, editable=False)
+    finished_at = models.DateTimeField(blank=True, null=True, editable=False)
+    applied_at = models.DateTimeField(blank=True, null=True, editable=False)
+    engine_version = models.CharField(max_length=50, blank=True, editable=False)
+    estimated_employee_count = models.PositiveIntegerField(default=0, editable=False)
+    estimated_workday_count = models.PositiveIntegerField(default=0, editable=False)
+    estimated_raw_count = models.PositiveIntegerField(default=0, editable=False)
+    estimated_duration_label = models.CharField(max_length=50, blank=True, editable=False)
+    has_error = models.BooleanField(default=False, editable=False)
+    warning_message = models.TextField(blank=True, editable=False)
+    error_message = models.TextField(blank=True, editable=False)
 
     class Meta:
-        ordering = ["-created_at"]
+        ordering = ["-requested_at", "-pk"]
+        constraints = [
+            models.UniqueConstraint(fields=["company", "reference"], name="unique_attendance_recompute_reference"),
+        ]
+        indexes = [
+            models.Index(fields=["company", "state", "-requested_at"], name="hr_recompute_state_idx"),
+        ]
 
     def clean(self):
-        if self.date_end < self.date_start:
-            raise ValidationError({"date_end": "End date must be on or after start date."})
+        super().clean()
+        errors = {}
+        if self.date_from and self.date_to and self.date_to < self.date_from:
+            errors["date_to"] = "End date must be on or after start date."
+        if self.branch_id and self.company_id and self.branch.company_id != self.company_id:
+            errors["branch"] = "Branch must belong to the recompute company."
+        if errors:
+            raise ValidationError(errors)
+
+    @property
+    def name(self):
+        return self.reference
+
+    # Compatibility aliases for the pre-parity schema. New code uses the HMX
+    # field names above; these keep existing integrations readable while they
+    # migrate without duplicating persisted state.
+    @property
+    def date_start(self):
+        return self.date_from
+
+    @date_start.setter
+    def date_start(self, value):
+        self.date_from = value
+
+    @property
+    def date_end(self):
+        return self.date_to
+
+    @date_end.setter
+    def date_end(self, value):
+        self.date_to = value
+
+    @property
+    def employee_count(self):
+        return self.estimated_employee_count
+
+    @employee_count.setter
+    def employee_count(self, value):
+        self.estimated_employee_count = value
+
+    @property
+    def status(self):
+        return self.state
+
+    @status.setter
+    def status(self, value):
+        self.state = value
+
+    @property
+    def requested_by(self):
+        return self.created_by
+
+    @requested_by.setter
+    def requested_by(self, value):
+        self.created_by = value
+
+    @property
+    def notes(self):
+        return self.reason
+
+    @notes.setter
+    def notes(self, value):
+        self.reason = value
 
     def __str__(self):
-        return f"{self.company} - {self.date_start} to {self.date_end}"
+        return self.reference or f"{self.company} - {self.date_from} to {self.date_to}"
 
 
 class LeaveStructure(TimeStampedModel):
@@ -4476,17 +5148,65 @@ class AttendanceRecomputeTransaction(TimeStampedModel):
         REJECTED = "rejected", "Rejected"
         FAILED = "failed", "Failed"
 
+    class Outcome(models.TextChoices):
+        CREATED = "created", "Created"
+        UPDATED = "updated", "Updated"
+        UNCHANGED = "unchanged", "Unchanged"
+        SKIPPED = "skipped", "Skipped"
+        FAILED = "failed", "Failed"
+
+    class ProcessingState(models.TextChoices):
+        SUCCESS = "success", "Success"
+        FAILED = "failed", "Failed"
+        SKIPPED = "skipped", "Skipped"
+
     recompute = models.ForeignKey(AttendanceRecompute, on_delete=models.CASCADE, related_name="transactions")
     employee = models.ForeignKey(Employee, on_delete=models.PROTECT, related_name="attendance_recompute_transactions")
     attendance_date = models.DateField()
+    raw_attendance = models.ManyToManyField(RawAttendance, blank=True, related_name="recompute_transactions")
+    raw_count = models.PositiveIntegerField(default=0)
+    previous_attendance = models.ForeignKey(
+        "core.Attendance",
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="previous_recompute_transactions",
+    )
+    previous_status = models.CharField(max_length=20, blank=True)
     previous_values = models.JSONField(default=dict, blank=True)
     proposed_values = models.JSONField(default=dict, blank=True)
+    proposed_check_in = models.DateTimeField(blank=True, null=True)
+    proposed_check_out = models.DateTimeField(blank=True, null=True)
+    proposed_worked_hours = models.DecimalField(max_digits=8, decimal_places=2, default=0)
+    proposed_attendance_status = models.CharField(max_length=20, blank=True)
+    outcome = models.CharField(max_length=16, choices=Outcome.choices, default=Outcome.SKIPPED)
+    processing_state = models.CharField(
+        max_length=16,
+        choices=ProcessingState.choices,
+        default=ProcessingState.SKIPPED,
+    )
+    excluded = models.BooleanField(default=False)
+    payroll_locked = models.BooleanField(default=False)
+    changed_fields = models.JSONField(default=list, blank=True)
+    processing_note = models.TextField(blank=True)
+    duration_ms = models.PositiveIntegerField(default=0)
+    is_applied = models.BooleanField(default=False)
+    applied_attendance = models.ForeignKey(
+        "core.Attendance",
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="applied_recompute_transactions",
+    )
     status = models.CharField(max_length=16, choices=Status.choices, default=Status.PENDING)
     error_message = models.TextField(blank=True)
 
     class Meta:
         ordering = ["attendance_date", "employee__name"]
         constraints = [models.UniqueConstraint(fields=["recompute", "employee", "attendance_date"], name="unique_recompute_employee_date")]
+        indexes = [
+            models.Index(fields=["recompute", "processing_state", "outcome"], name="hr_recompute_line_idx"),
+        ]
 
     def __str__(self):
         return f"{self.employee} - {self.attendance_date}"
@@ -4666,6 +5386,18 @@ class FaceRecognitionProfile(TimeStampedModel):
     consent_at = models.DateTimeField(blank=True, null=True)
     enrolled_at = models.DateTimeField(blank=True, null=True)
     last_verified_at = models.DateTimeField(blank=True, null=True)
+    face_image_content_type = models.CharField(max_length=40, blank=True, editable=False)
+    face_image_content = models.BinaryField(blank=True, null=True, editable=False)
+    face_descriptor = models.JSONField(default=list, blank=True, editable=False)
+    image_digest = models.CharField(max_length=64, blank=True, editable=False)
+    enrolled_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="enrolled_face_profiles",
+        editable=False,
+    )
     status = models.CharField(max_length=16, choices=Status.choices, default=Status.DRAFT)
     active = models.BooleanField(default=True)
 

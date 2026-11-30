@@ -6,10 +6,34 @@
     <header class="contract-workspace-head panel">
       {% if is_new %}
         <div><p class="eyebrow">Employee lifecycle · Contract workspace</p><h2>New employment contract <small>· draft setup</small></h2><p>Save the core terms first. The same editor will then unlock related Contract records.</p></div>
-        <div class="contract-head-state"><span class="document-state status-draft">Not saved</span><a class="btn btn-secondary" href="{% url 'entity_list' 'contracts' %}">Back to contracts</a></div>
+        <div class="contract-head-state form-command-actions" data-record-commandbar>
+          <span class="document-state status-draft">Not saved</span>
+          <a class="btn btn-secondary" href="{% url 'entity_list' 'contracts' %}">Back to contracts</a>
+          <button class="btn btn-primary" type="submit" form="contract-main-form">Save draft terms</button>
+        </div>
       {% else %}
         <div><p class="eyebrow">Employee lifecycle · Contract workspace</p><h2>{{ contract.employee.name }} <small>· {{ contract.employee.employee_id }}</small></h2><p>{{ contract.get_contract_type_display }} · {{ contract.start_date }}{% if contract.end_date %} to {{ contract.end_date }}{% else %} · Open ended{% endif %}</p></div>
-        <div class="contract-head-state">{% include "core/_record_navigator.html" %}<span class="document-state status-{{ contract.status }}">{{ contract.get_status_display }}</span><a class="btn btn-secondary" href="{% url 'entity_list' 'contracts' %}">Back to contracts</a></div>
+        <div class="contract-head-state form-command-actions" data-record-commandbar>
+          {% include "core/_record_navigator.html" %}
+          <span class="document-state status-{{ contract.status }}">{{ contract.get_status_display }}</span>
+          {% for action in workflow_actions %}
+            {% if action.key == 'approve' or action.key == 'reject' or action.reason_label %}
+              <details class="record-command-drawer">
+                <summary class="btn {% if action.primary %}btn-primary{% else %}btn-secondary{% endif %}">{{ action.label }}</summary>
+                <form method="post" action="{% url 'document_action' 'contracts' contract.pk action.key %}">
+                  {% csrf_token %}
+                  <div class="field"><label for="top-workflow-reason-{{ action.key }}">{% if action.reason_label %}{{ action.reason_label }}{% elif action.key == 'reject' %}Rejection reason{% else %}Approval reason{% endif %}{% if action.key == 'reject' or action.reason_label %}<span class="required">*</span>{% endif %}</label><textarea id="top-workflow-reason-{{ action.key }}" class="form-control" name="reason" rows="3" {% if action.key == 'reject' or action.reason_label %}required{% endif %}></textarea></div>
+                  <button class="btn {% if action.primary %}btn-primary{% else %}btn-secondary{% endif %} btn-block" type="submit">Confirm {{ action.label }}</button>
+                </form>
+              </details>
+            {% else %}
+              <form method="post" action="{% url 'document_action' 'contracts' contract.pk action.key %}">{% csrf_token %}<button class="btn {% if action.primary %}btn-primary{% else %}btn-secondary{% endif %}" type="submit">{{ action.label }}</button></form>
+            {% endif %}
+          {% endfor %}
+          {% if approval %}<a class="btn btn-secondary" href="{% url 'approval_detail' approval.pk %}">Open approval</a>{% endif %}
+          <a class="btn btn-secondary" href="{% url 'entity_list' 'contracts' %}">Back to contracts</a>
+          {% if active_tab == 'overview' and can_edit_contract %}<button class="btn btn-primary" type="submit" form="contract-main-form">Save draft terms</button>{% endif %}
+        </div>
       {% endif %}
     </header>
 
@@ -22,13 +46,12 @@
       <div class="contract-main-grid">
         <section class="panel contract-section">
           <header class="panel-head"><div><p class="eyebrow">Core terms</p><h2>Employment agreement</h2></div><span class="status">Draft setup</span></header>
-          <form method="post" class="contract-form">
+          <form method="post" class="contract-form" id="contract-main-form">
             {% csrf_token %}
             {% if contract_form.non_field_errors %}<div class="message error">{{ contract_form.non_field_errors }}</div>{% endif %}
             <div class="form-grid">
               {% for field in contract_form %}<div class="field {% if field.field.widget.input_type == 'checkbox' %}field-checkbox{% endif %}"><label for="{{ field.id_for_label }}">{{ field.label }}{% if field.field.required %}<span class="required">*</span>{% endif %}</label>{{ field }}{% if field.help_text %}<small>{{ field.help_text }}</small>{% endif %}{% for error in field.errors %}<p class="field-error">{{ error }}</p>{% endfor %}</div>{% endfor %}
             </div>
-            <div class="form-actions"><a class="btn btn-secondary" href="{% url 'entity_list' 'contracts' %}">Cancel</a><button class="btn btn-primary" type="submit">Save draft terms</button></div>
           </form>
         </section>
         <aside class="contract-sidebar">
@@ -41,7 +64,7 @@
         <section class="panel contract-section">
           <header class="panel-head"><div><p class="eyebrow">Core terms</p><h2>Employment agreement</h2></div>{% if can_edit_contract %}<span class="status">Draft editable</span>{% else %}<span class="status">Workflow locked</span>{% endif %}</header>
           {% if can_edit_contract %}
-            <form method="post" class="contract-form">
+            <form method="post" class="contract-form" id="contract-main-form">
               {% csrf_token %}<input type="hidden" name="workspace_action" value="save_contract">
               {% if contract_form.non_field_errors %}<div class="message error">{{ contract_form.non_field_errors }}</div>{% endif %}
               <div class="form-grid">
@@ -49,7 +72,6 @@
                   <div class="field {% if field.field.widget.input_type == 'checkbox' %}field-checkbox{% endif %}"><label for="{{ field.id_for_label }}">{{ field.label }}{% if field.field.required %}<span class="required">*</span>{% endif %}</label>{{ field }}{% if field.help_text %}<small>{{ field.help_text }}</small>{% endif %}{% for error in field.errors %}<p class="field-error">{{ error }}</p>{% endfor %}</div>
                 {% endfor %}
               </div>
-              <div class="form-actions"><button class="btn btn-primary" type="submit">Save draft terms</button></div>
             </form>
           {% else %}
             <dl class="contract-facts">
@@ -116,7 +138,7 @@
         {% if can_change %}<aside class="panel contract-section compact"><p class="eyebrow">Stored upload or external link</p><h2>Add attachment</h2><form method="post" enctype="multipart/form-data" class="contract-form">{% csrf_token %}<input type="hidden" name="workspace_action" value="add_attachment">{% if attachment_form.non_field_errors %}<div class="message error">{{ attachment_form.non_field_errors }}</div>{% endif %}{% for field in attachment_form %}<div class="field"><label for="{{ field.id_for_label }}">{{ field.label }}{% if field.field.required %}<span class="required">*</span>{% endif %}</label>{{ field }}{% if field.help_text %}<small>{{ field.help_text }}</small>{% endif %}{% for error in field.errors %}<p class="field-error">{{ error }}</p>{% endfor %}</div>{% endfor %}<button class="btn btn-primary btn-block" type="submit">Add attachment</button></form></aside>{% endif %}
       </div>
     {% elif active_tab == 'approval' %}
-      <div class="contract-main-grid"><section class="panel contract-section">{% if approval %}<header class="panel-head"><div><p class="eyebrow">Frozen transaction</p><h2>{{ approval.rule }}</h2><p>Submitted by {{ approval.submitted_by }} on {{ approval.submitted_at }}.</p></div><span class="document-state status-{{ approval.status }}">{{ approval.get_status_display }}</span></header><div class="table-wrap"><table><thead><tr><th>Level</th><th>State</th><th>Quorum</th><th>Approvers</th><th>Delegates</th></tr></thead><tbody>{% for level in approval_levels %}<tr><td>{{ level.number }} · {{ level.name }}</td><td><span class="status status-{{ level.state }}">{{ level.state|title }}</span></td><td>{{ level.approved_count }} / {{ level.minimum_approvals }}</td><td>{{ level.approvers|join:", "|default:"—" }}</td><td>{{ level.delegates|join:", "|default:"—" }}</td></tr>{% endfor %}</tbody></table></div><h3 class="contract-subheading">Approval history</h3><div class="table-wrap"><table><thead><tr><th>Action</th><th>Level</th><th>Actor</th><th>Reason</th><th>Time</th></tr></thead><tbody>{% for item in approval.actions.all %}<tr><td>{{ item.get_action_display }}</td><td>{% if item.level != None %}{{ item.level|add:1 }}{% else %}—{% endif %}</td><td>{{ item.effective_approver|default:item.performed_by }}</td><td>{{ item.reason|default:"—" }}</td><td>{{ item.performed_at }}</td></tr>{% endfor %}</tbody></table></div>{% else %}<header class="panel-head"><div><p class="eyebrow">Approval</p><h2>Not submitted</h2><p>Submit the draft to create a frozen approval route and approver snapshot.</p></div></header>{% endif %}</section><aside class="panel contract-section compact"><p class="eyebrow">Lifecycle actions</p><h2>Contract workflow</h2>{% for action in workflow_actions %}<form method="post" action="{% url 'document_action' 'contracts' contract.pk action.key %}" class="workflow-action-form">{% csrf_token %}{% if action.key == 'approve' or action.key == 'reject' %}<div class="field"><label for="workflow-reason-{{ action.key }}">{% if action.key == 'reject' %}Rejection{% else %}Approval{% endif %} reason{% if action.key == 'reject' %}<span class="required">*</span>{% endif %}</label><textarea id="workflow-reason-{{ action.key }}" class="form-control" name="reason" rows="3" {% if action.key == 'reject' %}required{% endif %}></textarea></div>{% endif %}<button class="btn {% if action.primary %}btn-primary{% else %}btn-secondary{% endif %} btn-block" type="submit">{{ action.label }}</button></form>{% empty %}<p class="muted">No lifecycle action is available to your account at the current status.</p>{% endfor %}{% if approval %}<a class="btn btn-secondary btn-block" href="{% url 'approval_detail' approval.pk %}">Open approval transaction</a>{% endif %}</aside></div>
+      <div class="contract-main-grid"><section class="panel contract-section">{% if approval %}<header class="panel-head"><div><p class="eyebrow">Frozen transaction</p><h2>{{ approval.rule }}</h2><p>Submitted by {{ approval.submitted_by }} on {{ approval.submitted_at }}.</p></div><span class="document-state status-{{ approval.status }}">{{ approval.get_status_display }}</span></header><div class="table-wrap"><table><thead><tr><th>Level</th><th>State</th><th>Quorum</th><th>Approvers</th><th>Delegates</th></tr></thead><tbody>{% for level in approval_levels %}<tr><td>{{ level.number }} · {{ level.name }}</td><td><span class="status status-{{ level.state }}">{{ level.state|title }}</span></td><td>{{ level.approved_count }} / {{ level.minimum_approvals }}</td><td>{{ level.approvers|join:", "|default:"—" }}</td><td>{{ level.delegates|join:", "|default:"—" }}</td></tr>{% endfor %}</tbody></table></div><h3 class="contract-subheading">Approval history</h3><div class="table-wrap"><table><thead><tr><th>Action</th><th>Level</th><th>Actor</th><th>Reason</th><th>Time</th></tr></thead><tbody>{% for item in approval.actions.all %}<tr><td>{{ item.get_action_display }}</td><td>{% if item.level != None %}{{ item.level|add:1 }}{% else %}—{% endif %}</td><td>{{ item.effective_approver|default:item.performed_by }}</td><td>{{ item.reason|default:"—" }}</td><td>{{ item.performed_at }}</td></tr>{% endfor %}</tbody></table></div>{% else %}<header class="panel-head"><div><p class="eyebrow">Approval</p><h2>Not submitted</h2><p>Submit the draft to create a frozen approval route and approver snapshot.</p></div></header>{% endif %}</section><aside class="panel contract-section compact"><p class="eyebrow">Lifecycle actions</p><h2>Contract workflow</h2><p class="muted">Available workflow commands are kept in the top action bar so the record uses the standard ERP GSShop command placement.</p>{% if not workflow_actions %}<p class="muted">No lifecycle action is available to your account at the current status.</p>{% endif %}</aside></div>
     {% elif active_tab == 'payroll' %}
       <section class="panel contract-section">
         <header class="panel-head"><div><p class="eyebrow">Direct payroll traceability</p><h2>Payroll impact</h2><p>Linked payslips and payroll runs are the auditable record for this Contract. Date-only matches are shown separately and are never treated as a confirmed link.</p></div></header>

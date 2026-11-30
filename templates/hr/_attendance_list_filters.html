@@ -1,0 +1,34 @@
+<form class="panel attendance-filterbar" method="get" aria-label="Employee attendance filters">
+  {% if query %}<input type="hidden" name="q" value="{{ query }}">{% endif %}
+  <input type="hidden" name="layout" value="list">
+  <label>Working Date From
+    <input class="form-control" type="date" name="date_from" value="{{ attendance_filter.date_from }}">
+  </label>
+  <label>Working Date To
+    <input class="form-control" type="date" name="date_to" value="{{ attendance_filter.date_to }}">
+  </label>
+  <label>Company
+    <select class="form-control" name="company">
+      <option value="">All permitted companies</option>
+      {% for company in attendance_filter.companies %}
+        <option value="{{ company.pk }}" {% if attendance_filter.company == company.pk|stringformat:'s' %}selected{% endif %}>{{ company.code }} — {{ company.name }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <label>Primary Status Code
+    <input class="form-control" type="search" name="primary_status" value="{{ attendance_filter.primary_status }}" maxlength="40" placeholder="e.g. PRESENT">
+  </label>
+  <label>Legacy Status
+    <select class="form-control" name="status">
+      <option value="">All statuses</option>
+      {% for value, label in attendance_filter.status_choices %}
+        <option value="{{ value }}" {% if attendance_filter.status == value %}selected{% endif %}>{{ label }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <div class="attendance-filterbar__actions">
+    <button class="btn btn-secondary" type="submit">Apply Filters</button>
+    <a class="btn btn-secondary" href="{% url 'entity_list' entity %}">Reset</a>
+  </div>
+  <small>Interactive results are limited to a 366-day window. Choose another date range to inspect older attendance.</small>
+</form>

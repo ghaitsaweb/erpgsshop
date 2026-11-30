@@ -143,11 +143,53 @@ def _json_value(value):
     return value
 
 
-def _row(instance, fields):
+def _relation_display_value(instance):
+    """Return one query-free label from an already selected related row."""
+    for name in ("display_name", "name", "title", "number", "reference", "code", "employee_id", "username", "email"):
+        try:
+            field = instance._meta.get_field(name)
+        except FieldDoesNotExist:
+            continue
+        if field.is_relation or not field.concrete:
+            continue
+        value = getattr(instance, name, None)
+        if value not in (None, ""):
+            return str(value)[:MAX_TEXT_VALUE]
+    return str(instance.pk)
+
+
+def _relation_reference_value(instance):
+    for name in ("employee_id", "code", "number", "reference", "sku", "username", "email"):
+        try:
+            field = instance._meta.get_field(name)
+        except FieldDoesNotExist:
+            continue
+        if field.is_relation or not field.concrete:
+            continue
+        value = getattr(instance, name, None)
+        if value not in (None, ""):
+            return str(value)[:MAX_TEXT_VALUE]
+    return ""
+
+
+def _row(instance, fields, *, include_relation_labels=False):
     result = {}
     for name, field in fields:
-        value = getattr(instance, field.attname if field.is_relation else name)
-        result[name] = _json_value(value)
+        if include_relation_labels and field.is_relation:
+            relation_id = getattr(instance, field.attname)
+            related = getattr(instance, name, None) if relation_id is not None else None
+            if related is None:
+                result[name] = None
+            else:
+                display_name = _relation_display_value(related)
+                relation = {"id": _json_value(relation_id), "display_name": display_name}
+                reference = _relation_reference_value(related)
+                if reference and reference != display_name:
+                    relation["reference"] = reference
+                result[name] = relation
+        else:
+            value = getattr(instance, field.attname if field.is_relation else name)
+            result[name] = _json_value(value)
     return result
 
 
@@ -155,9 +197,16 @@ def search_read(principal, payload):
     entity = str(payload.get("entity") or "")
     config = _config_for(principal, entity)
     fields = _requested_fields(config, payload.get("fields"))
+    include_relation_labels = payload.get("include_relation_labels", False)
+    if not isinstance(include_relation_labels, bool):
+        raise invalid_request("include_relation_labels must be a boolean.")
     page_size = _coerce_positive_int(payload.get("page_size", 50), "page_size", maximum=MAX_PAGE_SIZE)
     after_id = _coerce_positive_int(payload.get("after_id", 0), "after_id", allow_zero=True)
     queryset = _base_queryset(principal, entity, config, payload.get("filters"))
+    if include_relation_labels:
+        relation_names = [name for name, field in fields if field.is_relation]
+        if relation_names:
+            queryset = queryset.select_related(*relation_names)
     with transaction.atomic():
         _apply_statement_timeout()
         page = list(queryset.filter(pk__gt=after_id).order_by("pk")[: page_size + 1])
@@ -165,7 +214,10 @@ def search_read(principal, payload):
     page = page[:page_size]
     return {
         "entity": entity,
-        "records": [_row(instance, fields) for instance in page],
+        "records": [
+            _row(instance, fields, include_relation_labels=include_relation_labels)
+            for instance in page
+        ],
         "has_more": has_more,
         "next_after_id": page[-1].pk if has_more and page else None,
     }
@@ -236,7 +288,47 @@ def read_group(principal, payload):
 
 def schema(principal, payload):
     requested = payload.get("entity")
+    catalog_only = payload.get("catalog_only", False)
+    if not isinstance(catalog_only, bool):
+        raise invalid_request("catalog_only must be a boolean.")
+    query = str(payload.get("query") or "").strip().casefold()
+    if len(query) > 100:
+        raise invalid_request("query must contain at most 100 characters.")
     entities = [str(requested)] if requested else sorted(ENTITY_CONFIG)
+    if query and not requested:
+        entities = [
+            entity
+            for entity in entities
+            if query in entity.casefold()
+            or query in str(ENTITY_CONFIG[entity].get("title") or "").casefold()
+            or query in ENTITY_CONFIG[entity]["model"]._meta.label_lower.casefold()
+        ]
+    if catalog_only and not requested:
+        page_size = _coerce_positive_int(payload.get("page_size", 50), "page_size", maximum=MAX_PAGE_SIZE)
+        after_entity = str(payload.get("after_entity") or "")
+        visible = []
+        for entity in entities:
+            if after_entity and entity <= after_entity:
+                continue
+            config = ENTITY_CONFIG[entity]
+            if _can(principal.user, "view", config["model"], entity):
+                visible.append(
+                    {
+                        "entity": entity,
+                        "model": config["model"]._meta.label_lower,
+                        "title": str(config.get("title") or entity),
+                    }
+                )
+            if len(visible) > page_size:
+                break
+        has_more = len(visible) > page_size
+        visible = visible[:page_size]
+        return {
+            "entities": visible,
+            "catalog_only": True,
+            "has_more": has_more,
+            "next_after_entity": visible[-1]["entity"] if has_more and visible else None,
+        }
     result = []
     for entity in entities:
         config = ENTITY_CONFIG.get(entity)

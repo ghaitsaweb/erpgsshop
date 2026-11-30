@@ -12,11 +12,13 @@ class HRConfig(AppConfig):
     def ready(self):
         from core.models import Company
 
+        from .approval import register_hr_approval_adapters
         from .attendance_engine import ensure_default_attendance_statuses
         from .schedules import register_hr_beat_schedule
         from .security import ensure_hr_roles
         from .workspace import register_hr_attendance_workspace
 
+        register_hr_approval_adapters()
         register_hr_beat_schedule()
         register_hr_attendance_workspace()
         post_save.connect(

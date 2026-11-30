@@ -13,7 +13,7 @@ from django.core.exceptions import ValidationError
 from django.utils import timezone
 
 from addons.ai.erpshop_hashy_bridge import api as bridge_api
-from addons.ai.erpshop_hashy_bridge.auth import BridgePrincipal, ensure_organization_access
+from addons.ai.erpshop_hashy_bridge.agent_runtime import read_erp_snapshot
 from addons.ai.erpshop_hashy_bridge.errors import BridgeError
 from addons.ai.erpshop_moduleai_assistant.models import AssistantConfiguration
 from addons.ai.erpshop_moduleai_assistant.services import (
@@ -21,9 +21,6 @@ from addons.ai.erpshop_moduleai_assistant.services import (
     request_agent_completion,
     request_completion,
 )
-from core.views import ENTITY_CONFIG
-from modules.organization.context import OrganizationContext, reset_current_context, set_current_context
-
 from .models import (
     AIAgent,
     AICompanyCredit,
@@ -521,82 +518,23 @@ def expire_due_tool_approvals(*, now=None, batch_size=100):
     return expired_ids
 
 
-def _principal(task):
-    if task.branch_id is None:
-        raise BridgeError("branch_required", "Select an active branch before running ERP analysis.", 400)
-    ensure_organization_access(task.requested_by, task.company, task.branch)
-    context = OrganizationContext(
-        company_id=task.company_id,
-        branch_id=task.branch_id,
-        allowed_company_ids=(task.company_id,),
-        allowed_branch_ids=(task.branch_id,),
-        selected_company_ids=(task.company_id,),
-        selected_branch_ids=(task.branch_id,),
-    )
-    return BridgePrincipal(
+def _read_erp_snapshot(task, *, entity, selected_fields=None, filters=None):
+    """Read one bounded snapshot through the existing permission-checked bridge."""
+    if selected_fields is None:
+        selected_fields = task.selected_fields if entity == task.entity else []
+    if filters is None:
+        filters = task.filters if entity == task.entity else []
+    return read_erp_snapshot(
         user=task.requested_by,
         company=task.company,
         branch=task.branch,
-        context=context,
-        claims={"run": str(task.idempotency_key or task.pk)},
+        run_id=task.idempotency_key or task.pk,
+        entity=entity,
+        selected_fields=selected_fields,
+        filters=filters,
+        page_size=min(task.agent.max_context_records, bridge_api.MAX_PAGE_SIZE),
+        max_context_bytes=MAX_CONTEXT_BYTES,
     )
-
-
-def _read_erp_snapshot(task, *, entity, selected_fields=None, filters=None):
-    """Read one bounded snapshot through the existing permission-checked bridge."""
-    entity = str(entity or "").strip()
-    config = ENTITY_CONFIG.get(entity)
-    if config is None:
-        raise BridgeError("invalid_request", "The selected ERP entity is unavailable.", 400)
-    if selected_fields is None:
-        selected_fields = task.selected_fields if entity == task.entity else []
-    if not isinstance(selected_fields, list) or len(selected_fields) > 12:
-        raise BridgeError("invalid_request", "Choose at most 12 ERP fields.", 400)
-    selected_fields = [str(field).strip() for field in selected_fields if str(field).strip()]
-    if len(selected_fields) != len(set(selected_fields)):
-        raise BridgeError("invalid_request", "ERP fields must be unique.", 400)
-    exposed_fields = bridge_api.exposed_fields(config)
-    if selected_fields and any(field not in exposed_fields for field in selected_fields):
-        raise BridgeError("invalid_request", "One or more requested ERP fields are unavailable.", 400)
-    selected_fields = selected_fields or list(exposed_fields)[:8]
-    if filters is None:
-        filters = task.filters if entity == task.entity else []
-    if not isinstance(filters, list) or len(filters) > bridge_api.MAX_FILTERS:
-        raise BridgeError("invalid_request", "ERP filters are invalid.", 400)
-    try:
-        bridge_api._apply_filters(config["model"].objects.none(), config, filters)
-    except Exception as exc:
-        raise BridgeError("invalid_request", str(exc), 400) from exc
-    payload = {
-        "entity": entity,
-        "fields": selected_fields,
-        "filters": filters,
-        "page_size": min(task.agent.max_context_records, bridge_api.MAX_PAGE_SIZE),
-    }
-    principal = _principal(task)
-    context_token = set_current_context(principal.context)
-    try:
-        response = bridge_api.search_read(principal, payload)
-    finally:
-        reset_current_context(context_token)
-
-    included = []
-    used_bytes = 2
-    for record in response["records"]:
-        encoded = json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        if used_bytes + len(encoded) + 1 > MAX_CONTEXT_BYTES:
-            break
-        included.append(record)
-        used_bytes += len(encoded) + 1
-    truncated = bool(response.get("has_more") or len(included) < len(response["records"]))
-    snapshot = {
-        "entity": entity,
-        "fields": selected_fields,
-        "records": included,
-        "truncated": truncated,
-        "scope": {"company_id": task.company_id, "branch_id": task.branch_id},
-    }
-    return snapshot, len(included), truncated
 
 
 def _bounded_context(task):
@@ -802,6 +740,7 @@ def _run_agent(task, configuration, template, snapshot):
                 {
                     "role": "tool",
                     "tool_call_id": call["id"],
+                    "name": call["name"],
                     "content": _tool_result_content(tool_result),
                 }
             )

@@ -4,16 +4,106 @@
 {% block page_title %}{{ mode }} {{ config.singular }}{% endblock %}
 {% block content %}
   <div class="form-layout">
-    <form method="post" enctype="multipart/form-data" class="panel form-panel" data-dev-object data-dev-entity="{{ developer_meta.entity }}" data-dev-model="{{ developer_meta.model }}" data-dev-table="{{ developer_meta.table }}" data-dev-object-id="{{ developer_meta.object_id }}" data-dev-object-name="{{ developer_meta.object_name }}">
-      {% csrf_token %}
-      <header class="form-commandbar">
+    <section class="panel form-panel" data-dev-object data-dev-entity="{{ developer_meta.entity }}" data-dev-model="{{ developer_meta.model }}" data-dev-table="{{ developer_meta.table }}" data-dev-object-id="{{ developer_meta.object_id }}" data-dev-object-name="{{ developer_meta.object_name }}">
+      <header class="form-commandbar" data-record-commandbar>
         <span>{{ mode }} {{ config.singular }}</span>
         <div class="form-command-actions">
           {% include "core/_record_navigator.html" %}
           <a class="btn btn-secondary" href="{% url 'entity_list' entity %}">Cancel</a>
-          {% if workflow_locked %}<span class="document-state status-{{ current_status }}">{% if current_status %}Locked · {{ current_status|title }}{% else %}Read only{% endif %}</span>{% else %}<button class="btn btn-primary" type="submit">Save {{ config.singular }}</button>{% endif %}
+          {% for link in record_links %}<a class="btn {% if link.primary %}btn-primary{% else %}btn-secondary{% endif %}" href="{{ link.url }}">{{ link.label }}</a>{% endfor %}
+          {% if workflow_locked %}<span class="document-state status-{{ current_status }}">{% if current_status %}Locked · {{ object.get_status_display|default:current_status|title }}{% else %}Read only{% endif %}</span>{% else %}<button class="btn btn-primary" type="submit" form="entity-main-form">Save {{ config.singular }}</button>{% endif %}
+          {% for action in workflow_actions %}
+            {% if action.confirmation_message %}
+              <details class="record-command-drawer">
+                <summary class="btn {% if action.primary %}btn-primary{% else %}btn-secondary{% endif %}">{{ action.label }}</summary>
+                <form method="post" action="{% url 'document_action' entity object.pk action.key %}">
+                  {% csrf_token %}
+                  <p>{{ action.confirmation_message }}</p>
+                  <input type="hidden" name="confirm_early" value="1">
+                  <button class="btn {% if action.primary %}btn-primary{% else %}btn-secondary{% endif %} btn-block" type="submit">{{ action.label }}</button>
+                </form>
+              </details>
+            {% elif action.optional_reason_label %}
+              <details class="record-command-drawer">
+                <summary class="btn {% if action.primary %}btn-primary{% else %}btn-secondary{% endif %}">{{ action.label }}</summary>
+                <form method="post" action="{% url 'document_action' entity object.pk action.key %}">
+                  {% csrf_token %}
+                  <label for="workflow-reason-{{ action.key }}">{{ action.optional_reason_label }}{% if object.offboarding_id and action.key == 'reject' %} *{% endif %}</label>
+                  <textarea id="workflow-reason-{{ action.key }}" class="form-control" name="reason" rows="2" {% if object.offboarding_id and action.key == 'reject' %}required{% endif %}></textarea>
+                  <button class="btn {% if action.primary %}btn-primary{% else %}btn-secondary{% endif %} btn-block" type="submit">{{ action.label }}</button>
+                </form>
+              </details>
+            {% elif action.file_label %}
+              <details class="record-command-drawer">
+                <summary class="btn {% if action.primary %}btn-primary{% else %}btn-secondary{% endif %}">{{ action.label }}</summary>
+                <form method="post" enctype="multipart/form-data" action="{% url 'document_action' entity object.pk action.key %}">
+                  {% csrf_token %}
+                  <label for="workflow-file-{{ action.key }}">{{ action.file_label }}{% if object.requires_evidence %} *{% endif %}</label>
+                  <input id="workflow-file-{{ action.key }}" class="form-control" type="file" name="{{ action.file_field_name }}" {% if object.requires_evidence %}required{% endif %}>
+                  <button class="btn {% if action.primary %}btn-primary{% else %}btn-secondary{% endif %} btn-block" type="submit">{{ action.label }}</button>
+                </form>
+              </details>
+            {% elif action.date_label %}
+              <details class="record-command-drawer">
+                <summary class="btn {% if action.primary %}btn-primary{% else %}btn-secondary{% endif %}">{{ action.label }}</summary>
+                <form method="post" action="{% url 'document_action' entity object.pk action.key %}">
+                  {% csrf_token %}
+                  <label for="workflow-date-{{ action.key }}">{{ action.date_label }} *</label>
+                  <input id="workflow-date-{{ action.key }}" class="form-control" type="date" name="{{ action.date_field_name }}" value="{{ object.deadline|date:'Y-m-d' }}" required>
+                  <button class="btn {% if action.primary %}btn-primary{% else %}btn-secondary{% endif %} btn-block" type="submit">{{ action.label }}</button>
+                </form>
+              </details>
+            {% elif action.key == 'approve' or action.key == 'reject' or action.reason_label %}
+              <details class="record-command-drawer">
+                <summary class="btn {% if action.primary %}btn-primary{% else %}btn-secondary{% endif %}">{{ action.label }}</summary>
+                <form method="post" action="{% url 'document_action' entity object.pk action.key %}">
+                  {% csrf_token %}
+                  <label for="workflow-reason-{{ action.key }}">{% if action.reason_label %}{{ action.reason_label }}{% elif action.key == 'reject' %}Rejection reason{% else %}Approval reason{% endif %}{% if action.key == 'reject' or action.reason_label %} *{% endif %}</label>
+                  <textarea id="workflow-reason-{{ action.key }}" class="form-control" name="reason" rows="2" {% if action.key == 'reject' or action.reason_label %}required{% endif %}></textarea>
+                  <button class="btn {% if action.primary %}btn-primary{% else %}btn-secondary{% endif %} btn-block" type="submit">{{ action.label }}</button>
+                </form>
+              </details>
+            {% elif action.key == 'confirm-payment' %}
+              <details class="record-command-drawer">
+                <summary class="btn {% if action.primary %}btn-primary{% else %}btn-secondary{% endif %}">{{ action.label }}</summary>
+                <form method="post" action="{% url 'document_action' entity object.pk action.key %}">
+                  {% csrf_token %}
+                  <label for="payment-reference">Bank payment reference *</label>
+                  <input id="payment-reference" class="form-control" type="text" name="payment_reference" maxlength="160" required>
+                  <button class="btn {% if action.primary %}btn-primary{% else %}btn-secondary{% endif %} btn-block" type="submit">{{ action.label }}</button>
+                </form>
+              </details>
+            {% elif entity == 'employee-lifecycle-tasks' and action.key == 'complete' %}
+              <details class="record-command-drawer">
+                <summary class="btn {% if action.primary %}btn-primary{% else %}btn-secondary{% endif %}">{{ action.label }}</summary>
+                <form method="post" action="{% url 'document_action' entity object.pk action.key %}">
+                  {% csrf_token %}
+                  <label for="lifecycle-evidence-document">Verified evidence document ID{% if object.requires_evidence %} *{% endif %}</label>
+                  <input id="lifecycle-evidence-document" class="form-control" type="number" min="1" name="evidence_document_id" {% if object.requires_evidence %}required{% endif %}>
+                  <button class="btn {% if action.primary %}btn-primary{% else %}btn-secondary{% endif %} btn-block" type="submit">{{ action.label }}</button>
+                </form>
+              </details>
+            {% elif entity == 'employee-documents' and action.key == 'replace' %}
+              <details class="record-command-drawer">
+                <summary class="btn {% if action.primary %}btn-primary{% else %}btn-secondary{% endif %}">{{ action.label }}</summary>
+                <form method="post" action="{% url 'document_action' entity object.pk action.key %}">
+                  {% csrf_token %}
+                  <label for="replacement-document">Draft replacement document ID *</label>
+                  <input id="replacement-document" class="form-control" type="number" min="1" name="replacement_document_id" required>
+                  <button class="btn {% if action.primary %}btn-primary{% else %}btn-secondary{% endif %} btn-block" type="submit">{{ action.label }}</button>
+                </form>
+              </details>
+            {% else %}
+              <form method="post" action="{% url 'document_action' entity object.pk action.key %}">
+                {% csrf_token %}
+                <button class="btn {% if action.primary %}btn-primary{% else %}btn-secondary{% endif %}" type="submit">{{ action.label }}</button>
+              </form>
+            {% endif %}
+          {% endfor %}
         </div>
       </header>
+      <form id="entity-main-form" method="post" enctype="multipart/form-data">
+      {% csrf_token %}
       {% if form.non_field_errors %}<div class="message error">{{ form.non_field_errors }}</div>{% endif %}
       <div class="form-grid">
         {% for field in form %}
@@ -36,39 +126,40 @@
           </div>
         {% endfor %}
       </div>
-    </form>
+      </form>
+      {% if detail_sections %}
+        <div class="standard-detail-grid" aria-label="Record details">
+          {% for section in detail_sections %}
+            <section class="standard-detail-section">
+              <h3>{{ section.title }}</h3>
+              <dl>
+                {% for row in section.rows %}<div><dt>{{ row.0 }}</dt><dd>{{ row.1|default:"—" }}</dd></div>{% endfor %}
+              </dl>
+            </section>
+          {% endfor %}
+        </div>
+      {% endif %}
+      {% for table in detail_tables %}
+        <section class="standard-detail-table" aria-label="{{ table.title }}">
+          <h3>{{ table.title }}</h3>
+          <div class="line-table-wrap">
+            <table class="line-table">
+              <thead><tr>{% for header in table.headers %}<th>{{ header }}</th>{% endfor %}</tr></thead>
+              <tbody>
+                {% for row in table.rows %}<tr>{% for cell in row %}<td>{% if cell.actions %}<div class="line-action-group">{% for action in cell.actions %}<form method="post" action="{{ action.url }}">{% csrf_token %}{% if action.next %}<input type="hidden" name="next" value="{{ action.next }}">{% endif %}<button class="btn btn-sm {% if action.primary %}btn-primary{% else %}btn-secondary{% endif %}" type="submit">{{ action.label }}</button></form>{% endfor %}</div>{% elif cell.url %}<a href="{{ cell.url }}">{{ cell.label }}</a>{% else %}{{ cell|default:"—" }}{% endif %}</td>{% endfor %}</tr>
+                {% empty %}<tr><td colspan="20">{{ table.empty|default:"No details were recorded." }}</td></tr>{% endfor %}
+              </tbody>
+            </table>
+          </div>
+          {% if table.notice %}<p>{{ table.notice }}</p>{% endif %}
+        </section>
+      {% endfor %}
+    </section>
     <aside class="form-help">
       <p class="eyebrow">ERP GSSHOP</p>
       <h2>{{ config.singular }} record</h2>
       <p>Fields marked with an asterisk are required. Changes are recorded immediately after saving.</p>
       {% include "core/_smart_button_drawer.html" %}
-      {% if workflow_actions %}
-        <section class="workflow-actions-panel">
-          <div><small>Current status</small><strong>{{ current_status|title }}</strong></div>
-          {% for action in workflow_actions %}
-            <form method="post" action="{% url 'document_action' entity object.pk action.key %}">
-              {% csrf_token %}
-              {% if action.key == 'approve' or action.key == 'reject' or action.reason_label %}
-                <label for="workflow-reason-{{ action.key }}">{% if action.reason_label %}{{ action.reason_label }}{% elif action.key == 'reject' %}Rejection reason{% else %}Approval reason{% endif %}{% if action.key == 'reject' or action.reason_label %} *{% endif %}</label>
-                <textarea id="workflow-reason-{{ action.key }}" class="form-control" name="reason" rows="2" {% if action.key == 'reject' or action.reason_label %}required{% endif %}></textarea>
-              {% endif %}
-              {% if action.key == 'confirm-payment' %}
-                <label for="payment-reference">Bank payment reference *</label>
-                <input id="payment-reference" class="form-control" type="text" name="payment_reference" maxlength="160" required>
-              {% endif %}
-              {% if entity == 'employee-lifecycle-tasks' and action.key == 'complete' %}
-                <label for="lifecycle-evidence-document">Verified evidence document ID{% if object.requires_evidence %} *{% endif %}</label>
-                <input id="lifecycle-evidence-document" class="form-control" type="number" min="1" name="evidence_document_id" {% if object.requires_evidence %}required{% endif %}>
-              {% endif %}
-              {% if entity == 'employee-documents' and action.key == 'replace' %}
-                <label for="replacement-document">Draft replacement document ID *</label>
-                <input id="replacement-document" class="form-control" type="number" min="1" name="replacement_document_id" required>
-              {% endif %}
-              <button class="btn {% if action.primary %}btn-primary{% else %}btn-secondary{% endif %} btn-block" type="submit">{{ action.label }}</button>
-            </form>
-          {% endfor %}
-        </section>
-      {% endif %}
       {% if record_approval_enabled and object %}
         <section class="workflow-actions-panel">
           <div><small>Approval workflow</small><strong>{% if record_approval %}{{ record_approval.rule }} · {{ record_approval.get_status_display }}{% else %}Not submitted{% endif %}</strong></div>
@@ -91,7 +182,7 @@
           <div><small>Checklist task</small><strong>{{ object.name }}</strong></div>
           {% if object.onboarding_id %}<a class="btn btn-secondary btn-block" href="{% url 'entity_edit' 'employee-onboarding' object.onboarding_id %}">View onboarding process</a>{% endif %}
           {% if object.offboarding_id %}<a class="btn btn-secondary btn-block" href="{% url 'entity_edit' 'employee-offboarding' object.offboarding_id %}">View offboarding process</a>{% endif %}
-          {% if object.evidence_document_id %}<span>Evidence document: {{ object.evidence_document_id }}</span>{% endif %}
+          {% if object.attachment_name %}<a class="btn btn-secondary btn-block" href="{% url 'employee_lifecycle_task_attachment' object.pk %}">Download {{ object.attachment_name }}</a>{% endif %}
         </section>
       {% endif %}
       {% if entity == 'employee-change-requests' and object %}
@@ -125,31 +216,81 @@
   </div>
   {% if entity == 'employee-onboarding' or entity == 'employee-offboarding' %}
     {% if object %}
-      <section class="panel document-lines" aria-label="Checklist lines">
-        <div class="document-tabbar"><span class="active">Checklist Lines</span></div>
-        {% if lifecycle_tasks_preview %}
+      <section class="panel document-lines" aria-label="Lifecycle workspace">
+        <div class="document-tabbar">
+          <a class="{% if lifecycle_tab == 'overview' %}active{% endif %}" href="?tab=overview">Overview</a>
+          <a class="{% if lifecycle_tab == 'main' %}active{% endif %}" href="?tab=main">Main Information</a>
+          <a class="{% if lifecycle_tab == 'checklist' %}active{% endif %}" href="?tab=checklist">{% if entity == 'employee-onboarding' %}Onboarding Checklist{% else %}Offboarding Checklist{% endif %}</a>
+          {% if entity == 'employee-onboarding' %}
+            <a class="{% if lifecycle_tab == 'asset' %}active{% endif %}" href="?tab=asset">Asset Checklist</a>
+            <a class="{% if lifecycle_tab == 'training' %}active{% endif %}" href="?tab=training">Training</a>
+            <a class="{% if lifecycle_tab == 'elearning' %}active{% endif %}" href="?tab=elearning">Elearning</a>
+          {% endif %}
+          <a class="{% if lifecycle_tab == 'scoring' %}active{% endif %}" href="?tab=scoring">Scoring Progress</a>
+          <a class="{% if lifecycle_tab == 'notes' %}active{% endif %}" href="?tab=notes">Notes</a>
+        </div>
+        {% if lifecycle_tab == 'overview' %}
+          <div class="metric-grid lifecycle-metrics" aria-label="Checklist summary">
+            <article class="metric-card"><p>Total Task</p><strong>{{ lifecycle_counts.total }}</strong></article>
+            <article class="metric-card"><p>Completed</p><strong>{{ lifecycle_counts.completed }}</strong></article>
+            <article class="metric-card"><p>Overdue</p><strong>{{ lifecycle_counts.overdue }}</strong></article>
+            <article class="metric-card"><p>Need to Confirm</p><strong>{{ lifecycle_counts.need_confirmation }}</strong></article>
+            <article class="metric-card"><p>Overall Progress</p><strong>{{ object.overall_progress }}%</strong></article>
+          </div>
           <div class="line-table-wrap">
             <table class="line-table">
-              <thead><tr><th>Sequence</th><th>Checklist</th><th>Evidence</th><th>Status</th><th>Open</th></tr></thead>
+              <thead><tr><th>Activity</th><th>Component</th><th>Actor</th><th>Time</th></tr></thead>
               <tbody>
-                {% for task in lifecycle_tasks_preview %}
-                  <tr>
-                    <td>{{ task.sequence }}</td>
-                    <td>{{ task.name }}</td>
-                    <td>{% if task.evidence_document_number %}{{ task.evidence_document_number }}{% elif task.requires_evidence %}Required{% else %}Optional{% endif %}</td>
-                    <td>{{ task.get_status_display }}</td>
-                    <td><a href="{% url 'entity_edit' 'employee-lifecycle-tasks' task.pk %}">Open task</a></td>
-                  </tr>
-                {% endfor %}
+                {% for activity in lifecycle_activities %}
+                  <tr><td>{{ activity.description }}</td><td>{{ activity.component|title }}</td><td>{{ activity.actor|default:'System' }}</td><td>{{ activity.created_at|date:'Y-m-d H:i' }}</td></tr>
+                {% empty %}<tr><td colspan="4">No lifecycle activity has been recorded.</td></tr>{% endfor %}
               </tbody>
             </table>
           </div>
-          {% if lifecycle_tasks_has_more %}<p>Showing the first 50 lines. Use “View tasks” for the full list.</p>{% endif %}
+        {% elif lifecycle_tab == 'main' %}
+          <div class="line-table-wrap">
+            <table class="line-table">
+              <tbody>
+                <tr><th>Employee</th><td>{{ object.employee }}</td><th>Department</th><td>{{ object.department|default:'—' }}</td></tr>
+                <tr><th>Responsible User</th><td>{{ object.responsible_user }}</td><th>Template Checklist</th><td>{{ object.template_checklist }}</td></tr>
+                <tr><th>Start Date</th><td>{{ object.start_date|date:'Y-m-d' }}</td><th>End Date</th><td>{% if entity == 'employee-onboarding' %}{{ object.end_date|date:'Y-m-d' }}{% else %}{{ object.last_working_date|date:'Y-m-d' }}{% endif %}</td></tr>
+              </tbody>
+            </table>
+          </div>
+        {% elif lifecycle_tab == 'checklist' %}
+          {% if lifecycle_tasks_preview %}
+            <div class="line-table-wrap">
+              <table class="line-table">
+                <thead><tr><th>Sequence</th><th>Checklist</th><th>Activity Type</th><th>Responsible User</th><th>Deadline</th><th>Employee Confirmation</th><th>Attachment</th><th>Feedback</th><th>Status</th><th>Open</th></tr></thead>
+                <tbody>
+                  {% for task in lifecycle_tasks_preview %}
+                    <tr>
+                      <td>{{ task.sequence }}</td><td>{{ task.name }}</td><td>{{ task.get_activity_type_display }}</td><td>{{ task.responsible_user|default:'—' }}</td><td>{{ task.deadline|date:'Y-m-d'|default:'—' }}</td><td>{{ task.employee_confirmation|yesno:'Yes,No' }}</td>
+                      <td>{% if task.attachment_name %}<a href="{% url 'employee_lifecycle_task_attachment' task.pk %}">{{ task.attachment_name }}</a>{% elif task.requires_evidence %}Required{% else %}—{% endif %}</td>
+                      <td>{{ task.feedback|default:'—' }}</td><td>{{ task.get_status_display }}</td><td><a href="{% url 'entity_edit' 'employee-lifecycle-tasks' task.pk %}">Open task</a></td>
+                    </tr>
+                  {% endfor %}
+                </tbody>
+              </table>
+            </div>
+            {% if lifecycle_tasks_has_more %}<p>Showing the first 50 lines. Use “View tasks” for the full list.</p>{% endif %}
+          {% else %}<p>Select a checklist template to generate its snapshot lines.</p>{% endif %}
+        {% elif lifecycle_tab == 'asset' or lifecycle_tab == 'training' or lifecycle_tab == 'elearning' %}
+          <p class="empty">No {{ lifecycle_tab|title }} records are linked to this process.</p>
+        {% elif lifecycle_tab == 'scoring' %}
+          <div class="line-table-wrap">
+            <table class="line-table">
+              <thead><tr><th>Component</th><th>Weightage</th><th>Current Score</th></tr></thead>
+              <tbody>{% for score in lifecycle_score_rows %}<tr><td>{{ score.0 }}</td><td>{{ score.1 }}%</td><td>{{ score.2 }}%</td></tr>{% endfor %}</tbody>
+              <tfoot><tr><th>Total</th><th>{{ object.total_weightage }}%</th><th>{{ object.weighted_score }}%</th></tr></tfoot>
+            </table>
+          </div>
         {% else %}
-          <p>The checklist lines appear here when this process starts.</p>
+          <div class="info-strip">{{ object.notes|default:'No notes have been entered.'|linebreaksbr }}</div>
         {% endif %}
       </section>
     {% endif %}
   {% endif %}
+  {% block entity_extra %}{% endblock %}
 {% endblock %}
 {% block extra_js %}<script src="{% static 'js/image-field-preview.js' %}" defer></script>{% endblock %}

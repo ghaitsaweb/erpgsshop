@@ -8,6 +8,18 @@ from django.shortcuts import redirect
 from .workspaces import APP_WORKSPACES, ENTITY_APP_MAP
 
 
+def meets_menu_group_requirement(user, item, *, group_names=None):
+    """Apply optional group metadata without coupling the app shell to a domain."""
+    required_groups = set(item.get("required_groups", ()))
+    if not required_groups:
+        return True
+    if user.is_superuser:
+        return True
+    if group_names is None:
+        group_names = set(user.groups.values_list("name", flat=True))
+    return bool(set(group_names) & required_groups)
+
+
 @lru_cache(maxsize=None)
 def app_entities(app_slug):
     """Return every generic ERP entity that belongs to an application."""

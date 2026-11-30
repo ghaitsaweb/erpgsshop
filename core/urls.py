@@ -34,6 +34,11 @@ urlpatterns = [
         views.employee_document_attachment,
         name="employee_document_attachment",
     ),
+    path(
+        "app/employee-lifecycle-tasks/<int:pk>/attachment/",
+        views.employee_lifecycle_task_attachment,
+        name="employee_lifecycle_task_attachment",
+    ),
     path("app/<slug:entity>/", views.entity_list, name="entity_list"),
     path("app/<slug:entity>/jump/", views.entity_jump, name="entity_jump"),
     path("app/<slug:entity>/new/", views.entity_create, name="entity_create"),
@@ -41,6 +46,11 @@ urlpatterns = [
         "app/<slug:entity>/<int:pk>/image/<str:field_name>/",
         views.entity_image,
         name="entity_image",
+    ),
+    path(
+        "app/<slug:entity>/<int:pk>/attachment/",
+        views.entity_attachment,
+        name="entity_attachment",
     ),
     path("app/invoices/<int:pk>/add-payment/", views.invoice_add_payment, name="invoice_add_payment"),
     path("app/sales/merge/", views.sales_merge, name="sales_merge"),

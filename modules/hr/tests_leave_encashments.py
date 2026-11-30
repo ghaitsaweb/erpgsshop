@@ -16,6 +16,7 @@ from .access import HR_MANAGER
 from .leave_encashments import transition_leave_encashment
 from .leave_buckets import expire_leave_buckets
 from .models import (
+    ContractType,
     EmploymentContract,
     LeaveAllocation,
     LeaveBucket,
@@ -33,6 +34,9 @@ class LeaveEncashmentWorkflowTests(TestCase):
         )
         self.today = timezone.localdate()
         self.company = Company.objects.create(code="LEC", name="Leave Encashment Company")
+        self.contract_type = ContractType.objects.create(
+            company=self.company, code="permanent", name="Permanent"
+        )
         self.employee = Employee.objects.create(
             company=self.company, employee_id="LEC-1", name="Encashment Employee"
         )
@@ -56,7 +60,7 @@ class LeaveEncashmentWorkflowTests(TestCase):
         EmploymentContract.objects.create(
             employee=self.employee,
             number="LEC-CONTRACT",
-            contract_type=EmploymentContract.ContractType.PERMANENT,
+            contract_type=self.contract_type,
             start_date=self.today - timedelta(days=1),
             base_salary=Decimal("2200"),
             status=EmploymentContract.Status.ACTIVE,
@@ -252,7 +256,7 @@ class LeaveEncashmentWorkflowTests(TestCase):
             )
             EmploymentContract.objects.create(
                 employee=employee, number=f"LEC-CONTRACT-{bucket_count}",
-                contract_type=EmploymentContract.ContractType.PERMANENT,
+                contract_type=self.contract_type,
                 start_date=self.today - timedelta(days=1), base_salary=Decimal("2200"),
                 status=EmploymentContract.Status.ACTIVE,
             )

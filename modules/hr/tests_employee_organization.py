@@ -25,6 +25,7 @@ from .models import (
     CareerTransitionChangeHistory,
     CareerTransitionRequest,
     CareerTransitionType,
+    ContractType,
     Department,
     EmploymentContract,
     HRWorkflowAudit,
@@ -47,6 +48,9 @@ class EmployeeOrganizationWorkflowTests(TestCase):
         )
         self.client.force_login(self.user)
         self.company = Company.objects.create(code="ORG", name="Organization Company")
+        self.contract_type = ContractType.objects.create(
+            company=self.company, code="permanent", name="Permanent"
+        )
         self.branch_a = self.company.branches.get(is_main=True)
         self.branch_b = Branch.objects.create(company=self.company, code="B", name="Branch B")
         self.department_a = Department.objects.create(company=self.company, code="DA", name="Department A")
@@ -307,7 +311,7 @@ class EmployeeOrganizationWorkflowTests(TestCase):
         contract = EmploymentContract.objects.create(
             employee=self.employee,
             number="EXIT-CONTRACT",
-            contract_type=EmploymentContract.ContractType.PERMANENT,
+            contract_type=self.contract_type,
             start_date=timezone.localdate(),
             base_salary=Decimal("5000000.00"),
             status=EmploymentContract.Status.ACTIVE,
@@ -355,8 +359,10 @@ class EmployeeOrganizationWorkflowTests(TestCase):
                 [
                     EmploymentContract(
                         employee=employee,
+                        company=self.company,
                         number=f"EXIT-{suffix}-{index}",
                         contract_type=EmploymentContract.ContractType.PERMANENT,
+                        contract_type_record=self.contract_type,
                         start_date=timezone.localdate(),
                         status=EmploymentContract.Status.ACTIVE,
                     )

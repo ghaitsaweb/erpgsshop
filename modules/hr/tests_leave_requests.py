@@ -19,6 +19,7 @@ from .leave_requests import transition_leave_request
 from .leave_buckets import expire_leave_buckets
 from .models import (
     CompanyHoliday,
+    ContractType,
     EmploymentContract,
     HRWorkflowAudit,
     LeaveAllocation,
@@ -48,6 +49,9 @@ class LeaveRequestWorkflowTests(TestCase):
         self.client.force_login(self.user)
         self.company = Company.objects.create(code="LVA", name="Leave Company")
         self.other_company = Company.objects.create(code="LVB", name="Other Company")
+        self.contract_type = ContractType.objects.create(
+            company=self.company, code="permanent", name="Permanent"
+        )
         self.employee = self._employee("LVA-1")
         today = timezone.localdate()
         self.monday = today + timedelta(days=14 + (7 - today.weekday()) % 7)
@@ -66,7 +70,7 @@ class LeaveRequestWorkflowTests(TestCase):
         EmploymentContract.objects.create(
             employee=employee,
             number=f"CONTRACT-{code}",
-            contract_type=EmploymentContract.ContractType.PERMANENT,
+            contract_type=self.contract_type,
             start_date=timezone.localdate(),
             base_salary=Decimal("5000000"),
             status=EmploymentContract.Status.ACTIVE,

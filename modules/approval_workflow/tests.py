@@ -68,7 +68,12 @@ class EmployeeChangeApprovalTests(TestCase):
             actor,
             action,
             reason=reason,
-            apply_result=lambda target, result: transition_employee_change_request(target, result, actor),
+            apply_result=lambda target, result: transition_employee_change_request(
+                target,
+                result,
+                actor,
+                reason=reason,
+            ),
         )
 
     def test_submit_freezes_rule_and_approver_then_approval_applies_domain_change(self):

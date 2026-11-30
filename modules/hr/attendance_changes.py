@@ -11,7 +11,13 @@ from django.utils import timezone
 
 from core.models import Attendance, Employee
 
-from .models import AttendanceChangeRequest, AttendanceChangeRequestLine, ScheduleAssignment
+from .models import (
+    AttendanceChangeRequest,
+    AttendanceChangeRequestLine,
+    CompanyHoliday,
+    HRSetting,
+    ScheduleAssignment,
+)
 from .attendance_engine import recalculate_attendance
 
 
@@ -85,11 +91,13 @@ def _proposed_values(change_request, current, employee):
 
 
 @transaction.atomic
-def transition_attendance_change_request(change_request, action, actor):
+def transition_attendance_change_request(change_request, action, actor, *, reason=""):
     """Transition a bounded single-day or range correction atomically."""
     transition = ATTENDANCE_CHANGE_TRANSITIONS.get(action)
     if transition is None or change_request.status != transition[0]:
         raise ValidationError("That attendance change action is not available for the current status.")
+    if action == "reject" and not reason.strip():
+        raise ValidationError("A rejection reason is required.")
 
     if action in {"submit", "approve"}:
         # One employee lock serializes every date in this bounded request.
@@ -122,11 +130,87 @@ def transition_attendance_change_request(change_request, action, actor):
             end_date = change_request.date_end or change_request.attendance_date
             if end_date < change_request.attendance_date or (end_date - change_request.attendance_date).days > 31:
                 raise ValidationError("Attendance correction range must contain at most 32 valid calendar days.")
+            today = timezone.localdate()
+            if change_request.attendance_date > today or end_date > today:
+                raise ValidationError("Attendance Change Request dates cannot be in the future.")
+            hr_setting = (
+                HRSetting.objects.filter(company_id=change_request.employee.company_id)
+                .only(
+                    "attendance_change_past_date_limit",
+                    "attendance_change_attachment",
+                )
+                .first()
+            )
+            past_date_limit = hr_setting.attendance_change_past_date_limit if hr_setting else 0
+            if (
+                past_date_limit
+                and change_request.attendance_date < today - timedelta(days=past_date_limit)
+            ):
+                raise ValidationError(
+                    f"Date From cannot be older than {past_date_limit} day(s) from today."
+                )
             dates = [line.attendance_date for line in lines]
             if len(dates) > 32 or len(dates) != len(set(dates)):
                 raise ValidationError("Attendance correction lines must contain at most 32 unique dates.")
             if any(day < change_request.attendance_date or day > end_date for day in dates):
                 raise ValidationError("An attendance correction line is outside the request range.")
+            if any(
+                line.requested_check_in is None and line.requested_check_out is None
+                for line in lines
+            ):
+                raise ValidationError(
+                    "Every Attendance Change Line needs Correction In or Correction Out."
+                )
+            if any(not line.line_reason.strip() for line in lines):
+                raise ValidationError("Every Attendance Change Line needs a reason.")
+            if hr_setting and hr_setting.attendance_change_attachment and any(
+                not line.attachment_content for line in lines
+            ):
+                raise ValidationError(
+                    "Attachment is required for Attendance Change Request correction lines."
+                )
+            assignments = list(
+                ScheduleAssignment.objects.filter(
+                    employee_id=change_request.employee_id,
+                    active=True,
+                    date_start__lte=end_date,
+                )
+                .filter(Q(date_end__isnull=True) | Q(date_end__gte=change_request.attendance_date))
+                .select_related("schedule__shift")
+                .order_by("date_start", "pk")[:65]
+            )
+            if len(assignments) > 64:
+                raise ValidationError("Too many schedule assignments overlap this correction range.")
+            holidays = set(
+                CompanyHoliday.objects.filter(
+                    company_id=change_request.employee.company_id,
+                    holiday_date__in=dates,
+                ).values_list("holiday_date", flat=True)
+            )
+            weekdays = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+            schedule_by_date = {}
+            for attendance_date in dates:
+                matches = [
+                    assignment
+                    for assignment in assignments
+                    if assignment.date_start <= attendance_date
+                    and (assignment.date_end is None or assignment.date_end >= attendance_date)
+                ]
+                if len(matches) != 1:
+                    raise ValidationError(
+                        f"{attendance_date}: exactly one active schedule assignment is required."
+                    )
+                assignment = matches[0]
+                working_days = {
+                    item.strip()
+                    for item in assignment.schedule.working_days.split(",")
+                    if item.strip()
+                }
+                if weekdays[attendance_date.weekday()] not in working_days or attendance_date in holidays:
+                    raise ValidationError(
+                        f"{attendance_date}: Attendance Change Lines require an eligible working schedule."
+                    )
+                schedule_by_date[attendance_date] = assignment.schedule
             duplicate = AttendanceChangeRequest.objects.filter(
                 employee_id=change_request.employee_id,
                 status__in=["draft", "submitted", "approved"],
@@ -147,7 +231,7 @@ def transition_attendance_change_request(change_request, action, actor):
             update_fields = [
                 "snapshot_captured", "had_attendance", "original_check_in", "original_check_out",
                 "original_check_in_at", "original_check_out_at", "original_from_raw_attendance",
-                "original_status", "updated_at",
+                "original_status", "schedule_display", "updated_at",
             ]
             snapshot_at = timezone.now()
             for line in lines:
@@ -170,6 +254,11 @@ def transition_attendance_change_request(change_request, action, actor):
                 line.original_check_out_at = current["check_out_at"]
                 line.original_from_raw_attendance = current["from_raw_attendance"]
                 line.original_status = current["status"] or ""
+                schedule = schedule_by_date[line.attendance_date]
+                line.schedule_display = (
+                    f"{schedule.name} / {schedule.shift.name} / "
+                    f"{schedule.shift.start_time:%H:%M} - {schedule.shift.end_time:%H:%M}"
+                )
                 line.updated_at = snapshot_at
                 audit_lines.append({
                     "attendance_date": line.attendance_date.isoformat(),
@@ -300,13 +389,53 @@ def transition_attendance_change_request(change_request, action, actor):
 
     change_request.status = transition[1]
     update_fields = ["status", "updated_at"]
+    now = timezone.now()
     if action == "submit":
+        change_request.submitted_at = now
+        if change_request.company_id is None:
+            change_request.company_id = change_request.employee.company_id
+            update_fields.append("company")
+        if change_request.requester_id is None:
+            change_request.requester = actor
+            update_fields.append("requester")
         update_fields.extend([
             "snapshot_captured", "had_attendance", "original_check_in", "original_check_out",
             "original_check_in_at", "original_check_out_at", "original_from_raw_attendance", "original_status",
+            "submitted_at",
         ])
-    if action in {"approve", "reject"}:
+    if action == "approve":
+        change_request.approved_by = actor
+        change_request.approved_at = now
         change_request.approver = actor
-        update_fields.append("approver")
+        update_fields.extend(["approver", "approved_by", "approved_at"])
+    elif action == "reject":
+        change_request.rejected_by = actor
+        change_request.rejected_at = now
+        change_request.rejection_reason = reason.strip()
+        change_request.approver = actor
+        update_fields.extend(
+            ["approver", "rejected_by", "rejected_at", "rejection_reason"]
+        )
     change_request.save(update_fields=update_fields)
     return change_request
+
+
+def submit_attendance_change_request(change_request, actor):
+    return transition_attendance_change_request(change_request, "submit", actor)
+
+
+def approve_attendance_change_request(change_request, actor):
+    return transition_attendance_change_request(change_request, "approve", actor)
+
+
+def reject_attendance_change_request(change_request, actor, *, reason=""):
+    return transition_attendance_change_request(
+        change_request,
+        "reject",
+        actor,
+        reason=reason,
+    )
+
+
+def cancel_attendance_change_request(change_request, actor):
+    return transition_attendance_change_request(change_request, "cancel", actor)

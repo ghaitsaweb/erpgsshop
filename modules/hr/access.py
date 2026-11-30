@@ -71,6 +71,7 @@ CAREER_ENTITIES = {
 }
 SELF_SERVICE_ENTITIES = {
     "employees",
+    "raw-attendance",
     "attendance",
     "contracts",
     "leave-requests",
@@ -90,6 +91,7 @@ SELF_SERVICE_ENTITIES = {
     "employee-dependents",
     "employee-education",
     "employee-documents",
+    "employee-disciplinary",
     "employee-onboarding",
     "employee-offboarding",
     "employee-lifecycle-tasks",
@@ -128,6 +130,7 @@ SELF_SERVICE_ENTITIES = {
     "face-recognition-profiles",
 }
 SELF_MUTABLE_ENTITIES = {
+    "raw-attendance",
     "leave-requests",
     "overtime",
     "employee-change-requests",
@@ -148,6 +151,7 @@ SELF_MUTABLE_ENTITIES = {
     "leave-encashments",
     "employee-loan-requests",
     "training-requests",
+    "employee-lifecycle-tasks",
 }
 HR_SCOPED_ENTITIES = {
     "employees",
@@ -180,6 +184,8 @@ HR_SCOPED_ENTITIES = {
     "employee-documents",
     "employee-disciplinary",
     "employee-checklists",
+    "onboarding-checklists",
+    "offboarding-checklists",
     "employee-onboarding",
     "employee-offboarding",
     "employee-lifecycle-tasks",
@@ -322,6 +328,19 @@ def can_hr_entity_action(user, entity, action):
 
 def can_hr_workflow_action(user, entity, action, instance):
     """Separate requester transitions from approval authority."""
+    if entity == "employee-lifecycle-tasks":
+        process = instance.onboarding or instance.offboarding
+        if process is None:
+            return False
+        if action == "confirm":
+            return process.employee.user_id == user.pk
+        if action in {"approve", "reject"}:
+            return instance.responsible_user_id == user.pk
+        if action == "update-deadline":
+            return user.is_superuser or bool(_group_names(user) & FULL_HR_GROUPS)
+        return False
+    if entity == "employee-disciplinary" and action in {"confirm", "cancel"}:
+        return user.is_superuser or bool(_group_names(user) & FULL_HR_GROUPS)
     if entity == "employee-documents" and action in {"verify", "expire", "replace", "archive", "unarchive"}:
         return user.is_superuser or bool(_group_names(user) & FULL_HR_GROUPS)
     if entity == "leave-opening-balances" and action == "finalize":
@@ -431,7 +450,8 @@ def scope_hr_queryset(user, entity, queryset):
         return queryset.filter(
             Q(onboarding__employee_id__in=employee_ids)
             | Q(offboarding__employee_id__in=employee_ids)
-        )
+            | Q(responsible_user=user)
+        ).distinct()
     if "company" in fields:
         return queryset.filter(company_id__in=company_ids)
     if "course" in fields:
@@ -464,7 +484,10 @@ def scope_hr_form(form, user, entity):
         related_model = queryset.model
         related_fields = _model_field_names(related_model)
         if related_model is Employee:
-            field.queryset = employee_queryset
+            # Preserve domain restrictions installed by a specialized form
+            # (for example the Contract picker excluding employees who already
+            # have an open contract) while intersecting them with row access.
+            field.queryset = queryset.filter(pk__in=employee_queryset.values("pk"))
         elif related_model is Company:
             field.queryset = Company.objects.filter(pk__in=company_ids)
         elif "company" in related_fields:
@@ -475,4 +498,7 @@ def scope_hr_form(form, user, entity):
             field.queryset = queryset.filter(contract__employee_id__in=employee_queryset.values("pk"))
         elif "loan" in related_fields:
             field.queryset = queryset.filter(loan__employee_id__in=employee_queryset.values("pk"))
+    scope_to_user = getattr(form, "scope_to_user", None)
+    if scope_to_user is not None:
+        scope_to_user(user)
     return form

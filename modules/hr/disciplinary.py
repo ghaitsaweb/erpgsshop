@@ -93,7 +93,7 @@ def _queue_notification(case, event):
 def confirm_disciplinary_case(case, actor):
     """Confirm one draft, enforce escalation, and supersede lower active stages."""
     locked = (
-        EmployeeDisciplinary.objects.select_for_update()
+        EmployeeDisciplinary.objects.select_for_update(of=("self",))
         .select_related("company", "employee", "stage")
         .get(pk=case.pk)
     )
@@ -106,7 +106,7 @@ def confirm_disciplinary_case(case, actor):
     locked.full_clean(exclude={"reference"})
 
     ongoing = list(
-        EmployeeDisciplinary.objects.select_for_update()
+        EmployeeDisciplinary.objects.select_for_update(of=("self",))
         .filter(
             company_id=locked.company_id,
             employee_id=locked.employee_id,
@@ -171,7 +171,7 @@ def cancel_disciplinary_case(case, actor, reason):
     if not reason:
         raise ValidationError("Enter a cancellation reason.")
     locked = (
-        EmployeeDisciplinary.objects.select_for_update()
+        EmployeeDisciplinary.objects.select_for_update(of=("self",))
         .select_related("company", "employee", "stage")
         .get(pk=case.pk)
     )
@@ -188,7 +188,7 @@ def cancel_disciplinary_case(case, actor, reason):
     )
 
     restored = list(
-        EmployeeDisciplinary.objects.select_for_update()
+        EmployeeDisciplinary.objects.select_for_update(of=("self",))
         .filter(
             company_id=locked.company_id,
             employee_id=locked.employee_id,
@@ -243,7 +243,7 @@ def expire_disciplinary_cases(*, today=None, batch_size=DISCIPLINARY_BATCH_SIZE,
         with transaction.atomic():
             # scale-guard: allow SG001 — bounded by max_batches and the explicit batch_size slice.
             due = list(
-                EmployeeDisciplinary.objects.select_for_update()
+                EmployeeDisciplinary.objects.select_for_update(of=("self",))
                 .filter(
                     status=EmployeeDisciplinary.Status.CONFIRMED,
                     expiry_date__isnull=False,

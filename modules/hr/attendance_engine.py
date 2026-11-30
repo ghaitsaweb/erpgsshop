@@ -469,7 +469,7 @@ def proposal_from_attendance(attendance, employee, schedule, shift):
 @transaction.atomic
 def recalculate_attendance(attendance_id):
     attendance = (
-        Attendance.objects.select_for_update()
+        Attendance.objects.select_for_update(of=("self",))
         .select_related("employee__work_location")
         .get(pk=attendance_id)
     )
@@ -500,6 +500,7 @@ def process_employee_day(employee_id, work_date, *, expected_company_id=None):
             captured_at__lt=window_end,
         )
         .select_related("work_location")
+        .defer("face_image_content")
         .order_by("captured_at", "pk")
     )
     raw_events = list(raw_queryset[:1001])
@@ -557,7 +558,11 @@ def process_employee_day(employee_id, work_date, *, expected_company_id=None):
 
 @transaction.atomic
 def process_raw_event(raw_id, *, expected_company_id=None):
-    raw = RawAttendance.objects.select_related("employee__work_location").get(pk=raw_id)
+    raw = (
+        RawAttendance.objects.select_related("employee__work_location")
+        .defer("face_image_content")
+        .get(pk=raw_id)
+    )
     if raw.approval_status != RawAttendance.ApprovalStatus.APPROVED:
         raise ValidationError("Only approved raw attendance can be processed.")
     work_date = work_date_for_raw(raw.employee, raw)

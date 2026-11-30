@@ -8,9 +8,9 @@ from django.test import TestCase
 from django.db import connection
 from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
+from django.utils import timezone
 
-from core.models import Company
-from core.models import Product
+from core.models import Attendance, Company, Employee, Product
 from modules.apphub.models import ERPApp
 from modules.organization.models import UserOrganizationAccess
 
@@ -738,6 +738,90 @@ class HashyAssistantTests(TestCase):
         self.assertEqual((reply.input_tokens, reply.output_tokens), (4, 6))
         self.assertEqual(reply.provider_message_id, "reply-1")
 
+    def test_gashyai_reads_live_attendance_through_the_shared_erp_tool(self):
+        config = AssistantConfiguration.objects.create(
+            company=self.company,
+            provider=AssistantConfiguration.Provider.OPENAI_COMPATIBLE,
+            api_base_url="https://provider.example/v1",
+            credential_env_var="AI_TEST_KEY",
+            model_name="test-model",
+            active=True,
+            allow_erp_context=True,
+        )
+        employee = Employee.objects.create(
+            company=self.company,
+            branch=self.branch,
+            employee_id="ATT-DEMO-001",
+            name="Demo Absensi",
+        )
+        Attendance.objects.create(
+            employee=employee,
+            attendance_date=timezone.localdate(),
+            check_in_at=timezone.now(),
+            status=Attendance.Status.PRESENT,
+        )
+        session = AssistantSession.objects.create(
+            company=self.company,
+            branch=self.branch,
+            configuration=config,
+            user=self.user,
+        )
+        queued = AssistantMessage.objects.create(
+            session=session,
+            role=AssistantMessage.Role.USER,
+            content="Hari ini yang absensi nama employee siapa saja?",
+            state=AssistantMessage.State.PENDING,
+        )
+        tool_turn = {
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "attendance-today",
+                    "name": "erp_read",
+                    "arguments": {
+                        "entity": "attendance",
+                        "fields": ["employee", "attendance_date", "check_in_at", "check_out_at", "status"],
+                        "filters": [
+                            {"field": "attendance_date", "op": "eq", "value": timezone.localdate().isoformat()}
+                        ],
+                    },
+                }
+            ],
+            "input_tokens": 12,
+            "output_tokens": 4,
+            "provider_message_id": "tool-turn",
+            "finish_reason": "tool_calls",
+            "latency_ms": 10,
+        }
+        final_turn = {
+            "content": "Demo Absensi sudah check-in hari ini.",
+            "tool_calls": [],
+            "input_tokens": 10,
+            "output_tokens": 8,
+            "provider_message_id": "final-turn",
+            "finish_reason": "stop",
+            "latency_ms": 9,
+        }
+
+        with patch(
+            "addons.ai.erpshop_moduleai_assistant.services.request_agent_completion",
+            side_effect=[tool_turn, final_turn],
+        ) as provider:
+            result = execute_message(queued.pk)
+
+        reply = session.messages.get(role=AssistantMessage.Role.ASSISTANT)
+        self.assertEqual(result["status"], AssistantMessage.State.COMPLETED)
+        self.assertEqual(reply.content, final_turn["content"])
+        self.assertEqual((reply.input_tokens, reply.output_tokens), (22, 12))
+        second_messages = provider.call_args_list[1].args[1]
+        tool_payload = json.loads(next(message["content"] for message in second_messages if message["role"] == "tool"))
+        record = tool_payload["snapshot"]["records"][0]
+        self.assertEqual(record["employee"]["display_name"], "Demo Absensi")
+        self.assertEqual(record["employee"]["reference"], "ATT-DEMO-001")
+        self.assertEqual(record["attendance_date"], timezone.localdate().isoformat())
+        audit = session.audit_events.get(event="erp_tool_read")
+        self.assertEqual((audit.details["tool"], audit.details["record_count"]), ("erp_read", 1))
+
     def test_tool_capable_provider_turn_preserves_structured_calls(self):
         config = AssistantConfiguration.objects.create(
             company=self.company,
@@ -759,6 +843,7 @@ class HashyAssistantTests(TestCase):
                                 "id": "call_1",
                                 "type": "function",
                                 "function": {"name": "erp_read", "arguments": '{"entity":"products"}'},
+                                "extra_content": {"google": {"thought_signature": "signature-1"}},
                             }
                         ],
                     },
@@ -782,10 +867,97 @@ class HashyAssistantTests(TestCase):
             opener.return_value.open.return_value.__enter__.return_value.read.return_value = json.dumps(payload).encode()
             result = request_agent_completion(config, [{"role": "user", "content": "Read products."}], tools)
 
-        self.assertEqual(result["tool_calls"], [{"id": "call_1", "name": "erp_read", "arguments": {"entity": "products"}}])
+        self.assertEqual(
+            result["tool_calls"],
+            [
+                {
+                    "id": "call_1",
+                    "name": "erp_read",
+                    "arguments": {"entity": "products"},
+                    "extra_content": {"google": {"thought_signature": "signature-1"}},
+                }
+            ],
+        )
         self.assertEqual(result["finish_reason"], "tool_calls")
         request_payload = json.loads(opener.return_value.open.call_args.args[0].data.decode())
         self.assertEqual(request_payload["tools"][0]["function"]["name"], "erp_read")
+
+    def test_openai_agent_followup_serializes_internal_tool_calls(self):
+        config = AssistantConfiguration.objects.create(
+            company=self.company,
+            provider=AssistantConfiguration.Provider.OPENAI_COMPATIBLE,
+            api_base_url="https://provider.example/v1",
+            credential_env_var="AI_TEST_KEY",
+            model_name="test-model",
+            active=True,
+        )
+        payload = {
+            "id": "final-reply",
+            "choices": [{"finish_reason": "stop", "message": {"content": "Done."}}],
+            "usage": {"prompt_tokens": 9, "completion_tokens": 2},
+        }
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "erp_schema",
+                    "description": "Inspect ERP schema.",
+                    "parameters": {"type": "object", "properties": {"query": {"type": "string"}}},
+                },
+            }
+        ]
+        messages = [
+            {"role": "user", "content": "Read attendance."},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "name": "erp_schema",
+                        "arguments": {"query": "attendance"},
+                        "extra_content": {"google": {"thought_signature": "signature-1"}},
+                    }
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_1",
+                "name": "erp_schema",
+                "content": '{"status":"completed"}',
+            },
+        ]
+
+        with patch.dict("os.environ", {"AI_TEST_KEY": "test-only"}), patch(
+            "addons.ai.erpshop_moduleai_assistant.services.build_opener"
+        ) as opener:
+            opener.return_value.open.return_value.__enter__.return_value.read.return_value = json.dumps(payload).encode()
+            result = request_agent_completion(config, messages, tools)
+
+        self.assertEqual(result["content"], "Done.")
+        request_payload = json.loads(opener.return_value.open.call_args.args[0].data.decode())
+        assistant_message = request_payload["messages"][1]
+        self.assertNotIn("content", assistant_message)
+        self.assertEqual(
+            assistant_message["tool_calls"],
+            [
+                {
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "erp_schema", "arguments": '{"query":"attendance"}'},
+                    "extra_content": {"google": {"thought_signature": "signature-1"}},
+                }
+            ],
+        )
+        self.assertEqual(
+            request_payload["messages"][2],
+            {
+                "role": "tool",
+                "tool_call_id": "call_1",
+                "name": "erp_schema",
+                "content": '{"status":"completed"}',
+            },
+        )
 
     def test_provider_url_and_account_status_cannot_be_faked(self):
         with self.assertRaises(AssistantProviderError):

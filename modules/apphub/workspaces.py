@@ -4,6 +4,8 @@ These definitions connect application cards to the clean-room ERP screens. They
 contain no HMX source code or assets.
 """
 
+from copy import deepcopy
+
 
 APP_WORKSPACES = {
     "foundation": {
@@ -297,7 +299,8 @@ APP_WORKSPACES["hr"]["entities"].extend(
         "employee-change-relation-history", "employee-address-changes", "employee-emergency-contact-changes",
         "employee-bank-account-changes", "employee-dependent-changes", "employee-education-changes",
         "employee-emergency-contacts", "employee-bank-accounts", "employee-dependents", "employee-education",
-        "employee-disciplinary", "employee-checklists", "employee-onboarding", "employee-offboarding", "employee-lifecycle-tasks",
+        "employee-disciplinary", "employee-checklists", "onboarding-checklists", "offboarding-checklists",
+        "employee-onboarding", "employee-offboarding", "employee-lifecycle-tasks",
         "raw-attendance", "shifts", "work-schedules", "schedule-assignments", "leave-types", "leave-allocations", "leave-blackout-periods",
         "overtime-rules", "payroll-periods", "salary-components", "travel-requests", "training-programs",
         "cash-advances", "hr-years", "company-holidays", "employee-grades", "skills", "document-types",
@@ -453,6 +456,8 @@ for entity in (
     "employee-documents",
     "employee-disciplinary",
     "employee-checklists",
+    "onboarding-checklists",
+    "offboarding-checklists",
     "employee-onboarding",
     "employee-offboarding",
     "employee-lifecycle-tasks",
@@ -569,6 +574,8 @@ ENTITY_MENU_LABELS = {
     "employee-documents": "Employee Documents",
     "employee-disciplinary": "Employee Disciplinary",
     "employee-checklists": "Employee Checklists",
+    "onboarding-checklists": "Employee Onboarding Checklists",
+    "offboarding-checklists": "Employee Offboarding Checklists",
     "employee-onboarding": "Employee Onboarding",
     "employee-offboarding": "Employee Offboarding",
     "employee-lifecycle-tasks": "Lifecycle Checklist Tasks",
@@ -1536,8 +1543,11 @@ APP_MENU_GROUPS = {
             "label": "Employees",
             "icon": "E",
             "items": [
-                {"label": "Employees", "entity": "employees"},
-                {"label": "Employee Change Requests", "entity": "employee-change-requests"},
+                {"label": "Employee", "entity": "employees"},
+                {"label": "Employee Change Request", "entity": "employee-change-requests"},
+                {"label": "Documents", "entity": "employee-documents"},
+                {"label": "Contracts", "entity": "contracts"},
+                {"label": "Employee Disciplinary", "entity": "employee-disciplinary"},
                 {"label": "Change Request Details", "entity": "employee-change-request-lines"},
                 {"label": "Change Request History", "entity": "employee-change-request-history"},
                 {"label": "Relationship Change History", "entity": "employee-change-relation-history"},
@@ -1546,20 +1556,14 @@ APP_MENU_GROUPS = {
                 {"label": "Requested Bank Accounts", "entity": "employee-bank-account-changes"},
                 {"label": "Requested Dependents", "entity": "employee-dependent-changes"},
                 {"label": "Requested Education", "entity": "employee-education-changes"},
-                {"label": "Employment Contracts", "entity": "contracts"},
-                {"label": "Employee Documents", "entity": "employee-documents"},
-                {"label": "Employee Disciplinary", "entity": "employee-disciplinary"},
                 {"label": "Employee Addresses", "entity": "employee-addresses"},
                 {"label": "Employee Emergency Contacts", "entity": "employee-emergency-contacts"},
                 {"label": "Employee Bank Accounts", "entity": "employee-bank-accounts"},
                 {"label": "Employee Dependents", "entity": "employee-dependents"},
                 {"label": "Employee Education", "entity": "employee-education"},
                 {"label": "Employee Relations", "entity": "employee-relations"},
-                {"label": "Contract Types", "entity": "contract-types"},
                 {"label": "Contract Allowances", "entity": "contract-allowances"},
-                {"label": "Contract Letter Templates", "entity": "contract-letter-templates"},
                 {"label": "Contract Letters", "entity": "contract-letters"},
-                {"label": "Disciplinary Stages", "entity": "disciplinary-stages"},
                 {"label": "Employee ID Cards", "entity": "employee-id-cards"},
                 {"label": "ID Card Templates", "entity": "employee-id-card-templates"},
                 {"label": "Face Recognition Profiles", "entity": "face-recognition-profiles"},
@@ -1574,28 +1578,14 @@ APP_MENU_GROUPS = {
             "icon": "B",
             "items": [
                 {"label": "Onboarding Dashboard", "feature": "onboarding-dashboard"},
-                {"label": "Employee Onboarding", "entity": "employee-onboarding"},
                 {"label": "Offboarding Dashboard", "feature": "offboarding-dashboard"},
+                {"label": "Employee Onboarding", "entity": "employee-onboarding"},
                 {"label": "Employee Offboarding", "entity": "employee-offboarding"},
-                {"label": "Employee Checklists", "entity": "employee-checklists"},
-                {"label": "Checklist Tasks", "entity": "employee-lifecycle-tasks"},
-            ],
-        },
-        {
-            "label": "Attendance",
-            "icon": "A",
-            "items": [
-                {"label": "Employee Attendance", "entity": "attendance"},
-                {"label": "Raw Attendance", "entity": "raw-attendance"},
-                {"label": "My Attendance", "entity": "attendance"},
-                {"label": "Attendance Change Requests", "entity": "attendance-change-requests"},
-                {"label": "Live Tracking Sessions", "entity": "live-tracking-sessions"},
-                {"label": "Recompute Attendance", "entity": "attendance-recomputes"},
-                {"label": "Recompute Transactions", "entity": "attendance-recompute-transactions"},
-                {"label": "Work Schedules", "entity": "work-schedules"},
-                {"label": "Shift Master", "entity": "shifts"},
-                {"label": "Schedule Assignment", "entity": "schedule-assignments"},
-                {"label": "Schedule Exchanges", "entity": "schedule-exchanges"},
+                {"label": "Configuration", "children": [
+                    {"label": "Employee Checklists", "entity": "employee-checklists"},
+                    {"label": "Employee Onboarding Checklists", "entity": "onboarding-checklists"},
+                    {"label": "Employee Offboarding Checklists", "entity": "offboarding-checklists"},
+                ]},
             ],
         },
         {
@@ -1720,6 +1710,9 @@ APP_MENU_GROUPS = {
                 {"label": "HR Year", "entity": "hr-years"},
                 {"label": "Company Public Holidays", "entity": "company-holidays"},
                 {"label": "Employee Grades", "entity": "employee-grades"},
+                {"label": "Contract Type", "entity": "contract-types"},
+                {"label": "Contract Letter", "entity": "contract-letter-templates"},
+                {"label": "Disciplinary Stage", "entity": "disciplinary-stages"},
                 {"label": "Skills", "entity": "skills"},
                 {"label": "Document Types", "entity": "document-types"},
                 {"label": "Workflow Audit", "entity": "hr-workflow-audits"},
@@ -1729,8 +1722,11 @@ APP_MENU_GROUPS = {
             "label": "Reporting",
             "icon": "Q",
             "items": [
-                {"label": "Employee Analysis", "feature": "employee-analysis"},
-                {"label": "Attendance Analysis", "feature": "attendance-analysis"},
+                {
+                    "label": "Employee Analysis",
+                    "feature": "employee-analysis",
+                    "required_groups": ["HR Super User", "HR Manager", "HR Administrator"],
+                },
                 {"label": "Leave Analysis", "feature": "leave-analysis"},
                 {"label": "Payroll Analysis", "feature": "payroll-analysis"},
             ],
@@ -2012,12 +2008,26 @@ def filter_menu_items(items, predicate):
     return permitted
 
 
-def register_workspace_contribution(app_slug, *, group_label, group_icon, items):
-    """Allow an installed module to contribute entities and menu leaves.
+def _workspace_item_key(item):
+    return (
+        item.get("entity"),
+        item.get("feature"),
+        item.get("url"),
+        item.get("app_slug"),
+        item.get("label"),
+    )
 
-    The app hub owns presentation only; feature modules own their entity names,
-    labels, and placement. Registration is idempotent for Django autoreload.
-    """
+
+def register_workspace_group(
+    app_slug,
+    *,
+    group_label,
+    group_icon,
+    items,
+    replace=False,
+    after=None,
+):
+    """Register one module-owned, optionally nested application menu group."""
     workspace = APP_WORKSPACES.setdefault(
         app_slug,
         {"tagline": "", "entities": [], "workflow": [], "hide_unlisted_menu_entities": True},
@@ -2026,23 +2036,42 @@ def register_workspace_contribution(app_slug, *, group_label, group_icon, items)
     group = next((row for row in definitions if row.get("label") == group_label), None)
     if group is None:
         group = {"label": group_label, "icon": group_icon, "items": []}
-        definitions.append(group)
+        insert_at = next(
+            (index + 1 for index, row in enumerate(definitions) if row.get("label") == after),
+            len(definitions),
+        )
+        definitions.insert(insert_at, group)
+    else:
+        group["icon"] = group_icon
     group_items = group.setdefault("items", [])
-    existing = {
-        (row.get("entity"), row.get("label"))
-        for row in group_items
-        if row.get("entity")
-    }
-    for raw_item in items:
-        entity = raw_item["entity"]
+    incoming = deepcopy(list(items))
+    if replace:
+        group_items[:] = incoming
+    else:
+        existing = {_workspace_item_key(row) for row in group_items}
+        for item in incoming:
+            key = _workspace_item_key(item)
+            if key not in existing:
+                group_items.append(item)
+                existing.add(key)
+    for item in iter_menu_items(incoming):
+        entity = item.get("entity") or item.get("permission_entity")
+        if not entity:
+            continue
         if entity not in workspace["entities"]:
             workspace["entities"].append(entity)
         ENTITY_APP_MAP[entity] = app_slug
-        ENTITY_MENU_LABELS.setdefault(entity, raw_item["label"])
-        key = (entity, raw_item["label"])
-        if key not in existing:
-            group_items.append(dict(raw_item))
-            existing.add(key)
+        ENTITY_MENU_LABELS.setdefault(entity, item["label"])
+
+
+def register_workspace_contribution(app_slug, *, group_label, group_icon, items):
+    """Backward-compatible registration for flat module-owned entity leaves."""
+    register_workspace_group(
+        app_slug,
+        group_label=group_label,
+        group_icon=group_icon,
+        items=items,
+    )
 
 
 def find_menu_feature(app_slug, feature):
@@ -2150,6 +2179,7 @@ def hr_feature_definition(feature_slug):
                     "slug": feature_slug,
                     "title": item["label"],
                     "group": group["label"],
+                    "required_groups": item.get("required_groups", ()),
                     "description": descriptions.get(
                         feature_slug,
                         f"Manage {item['label'].lower()} within the Human Resources workspace.",

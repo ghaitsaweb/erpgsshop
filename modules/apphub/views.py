@@ -16,7 +16,7 @@ from django.utils.http import url_has_allowed_host_and_scheme
 from django.views.decorators.http import require_POST
 
 from .discovery import AddonManifestError
-from .access import can_access_app
+from .access import can_access_app, meets_menu_group_requirement
 from .developer_mode import (
     DEVELOPER_ACTOR_SESSION_KEY,
     DEVELOPER_IMPERSONATED_SESSION_KEY,
@@ -265,8 +265,13 @@ def app_workspace(request, slug):
 
     if app.enabled:
         from core.views import ENTITY_CONFIG, _can, _scope_queryset
+        user_group_names = set(request.user.groups.values_list("name", flat=True))
 
         def can_open_menu_item(item):
+            if not meets_menu_group_requirement(
+                request.user, item, group_names=user_group_names
+            ):
+                return False
             permission_entity = item.get("permission_entity") or item.get("entity")
             return not permission_entity or (
                 permission_entity in ENTITY_CONFIG
@@ -346,6 +351,8 @@ def hr_feature(request, feature):
     definition = hr_feature_definition(feature)
     if definition is None:
         raise Http404("Human Resources feature not found.")
+    if not meets_menu_group_requirement(request.user, definition):
+        return _app_access_denied(request)
 
     app = get_object_or_404(ERPApp, slug="hr")
     if not can_access_app(request.user, app.slug):

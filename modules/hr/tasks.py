@@ -4,12 +4,21 @@ from django.utils import timezone
 
 from .disciplinary import expire_disciplinary_cases, render_disciplinary_letter
 from .leave_buckets import expire_leave_buckets
+from .lifecycle_checklists import mark_overdue_lifecycle_processes
 from .document_lifecycle import expire_employee_documents, refresh_employee_document_compliance
 from .document_notifications import (
     dispatch_document_expiry_notifications,
     queue_document_expiry_notifications,
 )
-from .models import EmployeeDisciplinary, EmployeeDocument, EmployeeDocumentNotification, LeaveBucket
+from .models import (
+    EmployeeDisciplinary,
+    EmployeeDocument,
+    EmployeeDocumentNotification,
+    EmployeeOffboarding,
+    EmployeeOnboarding,
+    LeaveBucket,
+    LifecycleStatus,
+)
 from .payroll_runs import (
     mark_payroll_processing_failed,
     process_payroll_generation_batch,
@@ -50,6 +59,22 @@ def expire_disciplinary_cases_task():
         expiry_date__lte=timezone.localdate(),
     ).exists():
         expire_disciplinary_cases_task.apply_async(countdown=10)
+    return touched
+
+
+@shared_task(name="hr.mark_overdue_lifecycle_processes", ignore_result=True)
+def mark_overdue_lifecycle_processes_task():
+    today = timezone.localdate()
+    touched = mark_overdue_lifecycle_processes(today=today, batch_size=EXPIRY_BATCH_SIZE)
+    has_more = EmployeeOnboarding.objects.filter(
+        status=LifecycleStatus.CONFIRM,
+        end_date__lt=today,
+    ).exists() or EmployeeOffboarding.objects.filter(
+        status=LifecycleStatus.CONFIRM,
+        last_working_date__lt=today,
+    ).exists()
+    if has_more:
+        mark_overdue_lifecycle_processes_task.apply_async(countdown=10)
     return touched
 
 

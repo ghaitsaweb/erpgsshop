@@ -19,6 +19,7 @@ from .access import (
 
 SELF_SERVICE_VIEW_MODELS = {
     "employee",
+    "rawattendance",
     "attendance",
     "employmentcontract",
     "leaverequest",
@@ -38,6 +39,8 @@ SELF_SERVICE_VIEW_MODELS = {
     "employeedependent",
     "employeeeducation",
     "employeedocument",
+    "employeedisciplinary",
+    "employeedisciplinaryhistory",
     "employeeonboarding",
     "employeeoffboarding",
     "employeelifecycletask",
@@ -80,6 +83,7 @@ SELF_SERVICE_VIEW_MODELS = {
     "attendancestatusline",
 }
 SELF_SERVICE_REQUEST_MODELS = {
+    "rawattendance",
     "leaverequest",
     "overtimerequest",
     "employeechangerequest",
@@ -101,6 +105,7 @@ SELF_SERVICE_REQUEST_MODELS = {
     "employeeloanrequest",
     "trainingrequest",
 }
+SELF_SERVICE_CHANGE_ONLY_MODELS = {"employeelifecycletask"}
 PAYROLL_MODELS = {
     "employee",
     "employmentcontract",
@@ -170,7 +175,7 @@ def ensure_hr_roles(**_kwargs):
     self_service_permissions = _permissions(SELF_SERVICE_VIEW_MODELS, {"view"}) | _permissions(
         SELF_SERVICE_REQUEST_MODELS,
         {"add", "change"},
-    )
+    ) | _permissions(SELF_SERVICE_CHANGE_ONLY_MODELS, {"change"})
     role_permissions = {
         HR_SUPER_USER: all_hr_permissions,
         HR_MANAGER: all_hr_permissions,

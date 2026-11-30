@@ -18,9 +18,13 @@
         {% endif %}
       </div>
     </div>
-    <div class="disciplinary-hero__actions">
+    <div class="disciplinary-hero__actions form-command-actions" data-record-commandbar>
       {% if not is_new %}{% include "core/_record_navigator.html" %}<span class="disciplinary-state disciplinary-state--{{ case.status }}">{{ case.get_status_display }}</span>{% else %}<span class="disciplinary-state disciplinary-state--draft">Not saved</span>{% endif %}
       <a class="btn btn-secondary" href="{% url 'entity_list' 'employee-disciplinary' %}">Back to cases</a>
+      {% if active_tab == 'case' and is_new %}<button class="btn btn-primary" type="submit" form="disciplinary-main-form">Create draft case</button>{% endif %}
+      {% if active_tab == 'case' and can_edit_case %}<button class="btn btn-primary" type="submit" form="disciplinary-main-form">Save draft changes</button>{% endif %}
+      {% if can_confirm %}<form method="post" data-confirm-action="Confirm this disciplinary case?">{% csrf_token %}<input type="hidden" name="workspace_action" value="confirm_case"><button class="btn btn-primary" type="submit">Confirm &amp; start validity</button></form>{% endif %}
+      {% if can_cancel %}<details class="record-command-drawer"><summary class="btn btn-danger">Cancel case</summary><form method="post">{% csrf_token %}<input type="hidden" name="workspace_action" value="cancel_case"><div class="field"><label for="top-cancel-reason">Cancellation reason<span class="required">*</span></label><textarea class="form-control" id="top-cancel-reason" name="cancel_reason" rows="4" required></textarea><small>A valid superseded stage will be restored automatically.</small></div><button class="btn btn-danger btn-block" type="submit">Confirm cancellation</button></form></details>{% endif %}
     </div>
   </header>
 
@@ -46,7 +50,7 @@
         {% if not is_new %}<span class="status">{% if can_edit_case %}Draft editable{% else %}Lifecycle locked{% endif %}</span>{% endif %}
       </header>
       {% if is_new or can_edit_case %}
-      <form method="post" class="disciplinary-form">
+      <form method="post" class="disciplinary-form" id="disciplinary-main-form">
         {% csrf_token %}{% if not is_new %}<input type="hidden" name="workspace_action" value="save_case">{% endif %}
         {% if case_form.non_field_errors %}<div class="message error">{{ case_form.non_field_errors }}</div>{% endif %}
         <div class="disciplinary-form__grid">
@@ -58,7 +62,6 @@
           </div>
           {% endfor %}
         </div>
-        <div class="form-actions"><button class="btn btn-primary" type="submit">{% if is_new %}Create draft case{% else %}Save draft changes{% endif %}</button></div>
       </form>
       {% else %}
       <dl class="disciplinary-facts">
@@ -91,18 +94,8 @@
         <p class="eyebrow">Lifecycle actions</p><h2>What happens next?</h2>
         {% if can_confirm %}
         <p class="muted">Confirmation allocates the official number, calculates validity, and supersedes any lower On Going stage.</p>
-        <form method="post" data-confirm-action="Confirm this disciplinary case?">
-          {% csrf_token %}<input type="hidden" name="workspace_action" value="confirm_case"><button class="btn btn-primary btn-block" type="submit">Confirm & start validity</button>
-        </form>
         {% elif can_cancel %}
-        <details class="disciplinary-cancel-drawer">
-          <summary>Cancel On Going case</summary>
-          <form method="post">
-            {% csrf_token %}<input type="hidden" name="workspace_action" value="cancel_case">
-            <div class="field"><label for="cancel-reason">Cancellation reason<span class="required">*</span></label><textarea class="form-control" id="cancel-reason" name="cancel_reason" rows="4" required></textarea><small>A valid superseded stage will be restored automatically.</small></div>
-            <button class="btn btn-danger btn-block" type="submit">Yes, cancel case</button>
-          </form>
-        </details>
+        <p class="muted">Cancellation requires a reason and restores a valid superseded stage automatically. Use the command in the top action bar.</p>
         {% else %}<p class="disciplinary-locked-note">This record is retained as immutable employee-relations history.</p>{% endif %}
       </section>
       {% endif %}

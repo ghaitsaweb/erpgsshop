@@ -2,6 +2,7 @@ from pathlib import Path
 from io import BytesIO
 from zipfile import BadZipFile, ZipFile
 from hashlib import sha256
+from datetime import timedelta
 import re
 
 from decimal import Decimal, ROUND_HALF_UP
@@ -19,7 +20,6 @@ from .employee_change_fields import CHANGE_REQUEST_FIELDS
 from .models import (
     AttendanceChangeRequest,
     AttendanceChangeRequestLine,
-    ApprovalStatus,
     CareerTransitionRequest,
     CashAdvance,
     CashAdvanceLine,
@@ -34,13 +34,16 @@ from .models import (
     EmployeeDocumentBulkUploadLine,
     EmployeeDisciplinary,
     EmployeeChecklist,
+    EmployeeChecklistTemplate,
     EmployeeOffboarding,
     EmployeeOnboarding,
     ExpenseProduct,
     EmploymentContract,
+    HRSetting,
     LeaveAllocation,
     LeaveEncashment,
     LeaveRequest,
+    LifecycleStatus,
     RawAttendance,
     TrainingConduct,
     TrainingConductParticipant,
@@ -74,53 +77,224 @@ class EmployeeChecklistForm(StyledModelForm):
             "company",
             "name",
             "lifecycle",
-            "description",
-            "responsible_role",
-            "sequence",
-            "requires_evidence",
-            "active",
+            "activity_type",
+            "responsible_user",
         ]
-        widgets = {"description": forms.Textarea(attrs={"rows": 4})}
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields["responsible_user"].required = True
+
+    def clean(self):
+        cleaned = super().clean()
+        self.instance.requires_evidence = (
+            cleaned.get("activity_type") == EmployeeChecklist.ActivityType.UPLOAD_DOCUMENT
+        )
+        return cleaned
+
+
+class _LifecycleChecklistForm(StyledModelForm):
+    target_lifecycle = None
+
+    class Meta:
+        model = EmployeeChecklistTemplate
+        fields = ["company", "name", "departments", "checklist_lines"]
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        company_id = None
+        if self.is_bound and str(self.data.get("company", "")).isdecimal():
+            company_id = int(self.data["company"])
+        elif self.instance and self.instance.pk:
+            company_id = self.instance.company_id
+        if company_id:
+            self.fields["departments"].queryset = self.fields["departments"].queryset.filter(
+                company_id=company_id
+            )
+            self.fields["checklist_lines"].queryset = EmployeeChecklist.objects.filter(
+                company_id=company_id,
+                lifecycle=self.target_lifecycle,
+                active=True,
+            ).order_by("sequence", "name", "pk")
+        else:
+            self.fields["departments"].queryset = self.fields["departments"].queryset.none()
+            self.fields["checklist_lines"].queryset = EmployeeChecklist.objects.none()
+
+    def clean(self):
+        cleaned = super().clean()
+        company = cleaned.get("company")
+        departments = cleaned.get("departments")
+        checklist_lines = cleaned.get("checklist_lines")
+        if not departments:
+            self.add_error("departments", "Select at least one department.")
+        if not checklist_lines:
+            self.add_error("checklist_lines", "Select at least one checklist line.")
+        if company and departments and departments.exclude(company=company).exists():
+            self.add_error("departments", "Every department must belong to the template company.")
+        if company and checklist_lines and checklist_lines.exclude(
+            company=company,
+            lifecycle=self.target_lifecycle,
+        ).exists():
+            self.add_error(
+                "checklist_lines",
+                "Every checklist line must belong to the template company and lifecycle.",
+            )
+        return cleaned
+
+    def save(self, commit=True):
+        instance = super().save(commit=False)
+        instance.lifecycle = self.target_lifecycle
+        if commit:
+            instance.save()
+            self.save_m2m()
+        return instance
+
+
+class OnboardingChecklistForm(_LifecycleChecklistForm):
+    target_lifecycle = EmployeeChecklist.Lifecycle.ONBOARDING
+
+
+class OffboardingChecklistForm(_LifecycleChecklistForm):
+    target_lifecycle = EmployeeChecklist.Lifecycle.OFFBOARDING
 
 
 class EmployeeOnboardingForm(StyledModelForm):
     class Meta:
         model = EmployeeOnboarding
-        fields = ["employee", "start_date", "owner", "notes"]
+        fields = [
+            "employee", "start_date", "end_date", "owner", "checklist_template",
+            "checklist_weight", "asset_checklist_weight", "elearning_weight",
+            "training_weight", "notes",
+        ]
         widgets = {"notes": forms.Textarea(attrs={"rows": 5})}
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields["end_date"].required = True
+        self.fields["checklist_template"].required = True
+        employee_id = None
+        if self.is_bound and str(self.data.get("employee", "")).isdecimal():
+            employee_id = int(self.data["employee"])
+        elif self.instance and self.instance.employee_id:
+            employee_id = self.instance.employee_id
+        templates = EmployeeChecklistTemplate.objects.filter(
+            lifecycle=EmployeeChecklist.Lifecycle.ONBOARDING
+        )
+        if employee_id:
+            from core.models import Employee
+
+            employee = Employee.objects.filter(pk=employee_id).only(
+                "company_id", "department_record_id"
+            ).first()
+            if employee:
+                templates = templates.filter(company_id=employee.company_id)
+                if employee.department_record_id:
+                    templates = templates.filter(departments=employee.department_record_id)
+                else:
+                    templates = templates.none()
+            else:
+                templates = templates.none()
+        else:
+            templates = templates.none()
+        self.fields["checklist_template"].queryset = templates.distinct().order_by("name", "pk")
 
     def clean(self):
         cleaned = super().clean()
         employee = cleaned.get("employee")
-        if employee and self.instance.status == self.instance._meta.model._meta.get_field("status").default:
+        if employee and self.instance.status == LifecycleStatus.DRAFT:
             duplicate = EmployeeOnboarding.objects.filter(
                 employee=employee,
-                status=ApprovalStatus.SUBMITTED,
+                status__in=[
+                    LifecycleStatus.SUBMITTED,
+                    LifecycleStatus.CONFIRM,
+                    LifecycleStatus.OVERDUE,
+                ],
             ).exclude(pk=self.instance.pk)
             if duplicate.exists():
                 self.add_error("employee", "This employee already has an active onboarding process.")
+        start_date = cleaned.get("start_date")
+        end_date = cleaned.get("end_date")
+        if start_date and end_date and end_date < start_date:
+            self.add_error("end_date", "End date cannot be earlier than start date.")
+        total_weightage = sum(
+            cleaned.get(field) or 0
+            for field in (
+                "checklist_weight", "asset_checklist_weight",
+                "elearning_weight", "training_weight",
+            )
+        )
+        if total_weightage > 100:
+            self.add_error("checklist_weight", "Maximum Total Weightage is 100.")
         return cleaned
 
 
 class EmployeeOffboardingForm(StyledModelForm):
     class Meta:
         model = EmployeeOffboarding
-        fields = ["employee", "last_working_date", "owner", "reason", "notes"]
+        fields = [
+            "employee", "start_date", "last_working_date", "owner", "checklist_template",
+            "checklist_weight", "asset_checklist_weight", "exit_interview_weight",
+            "notes",
+        ]
         widgets = {
-            "reason": forms.Textarea(attrs={"rows": 4}),
             "notes": forms.Textarea(attrs={"rows": 5}),
         }
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields["checklist_template"].required = True
+        employee_id = None
+        if self.is_bound and str(self.data.get("employee", "")).isdecimal():
+            employee_id = int(self.data["employee"])
+        elif self.instance and self.instance.employee_id:
+            employee_id = self.instance.employee_id
+        templates = EmployeeChecklistTemplate.objects.filter(
+            lifecycle=EmployeeChecklist.Lifecycle.OFFBOARDING
+        )
+        if employee_id:
+            from core.models import Employee
+
+            employee = Employee.objects.filter(pk=employee_id).only(
+                "company_id", "department_record_id"
+            ).first()
+            if employee:
+                templates = templates.filter(company_id=employee.company_id)
+                if employee.department_record_id:
+                    templates = templates.filter(departments=employee.department_record_id)
+                else:
+                    templates = templates.none()
+            else:
+                templates = templates.none()
+        else:
+            templates = templates.none()
+        self.fields["checklist_template"].queryset = templates.distinct().order_by("name", "pk")
 
     def clean(self):
         cleaned = super().clean()
         employee = cleaned.get("employee")
-        if employee and self.instance.status == self.instance._meta.model._meta.get_field("status").default:
+        if employee and self.instance.status == LifecycleStatus.DRAFT:
             duplicate = EmployeeOffboarding.objects.filter(
                 employee=employee,
-                status=ApprovalStatus.SUBMITTED,
+                status__in=[
+                    LifecycleStatus.SUBMITTED,
+                    LifecycleStatus.CONFIRM,
+                    LifecycleStatus.OVERDUE,
+                ],
             ).exclude(pk=self.instance.pk)
             if duplicate.exists():
                 self.add_error("employee", "This employee already has an active offboarding process.")
+        start_date = cleaned.get("start_date")
+        end_date = cleaned.get("last_working_date")
+        if start_date and end_date and end_date < start_date:
+            self.add_error("last_working_date", "End date cannot be earlier than start date.")
+        total_weightage = sum(
+            cleaned.get(field) or 0
+            for field in (
+                "checklist_weight", "asset_checklist_weight", "exit_interview_weight",
+            )
+        )
+        if total_weightage > 100:
+            self.add_error("checklist_weight", "Maximum Total Weightage is 100.")
         return cleaned
 
 
@@ -583,8 +757,13 @@ class AttendanceChangeRequestForm(StyledModelForm):
         model = AttendanceChangeRequest
         fields = [
             "employee", "attendance_date", "date_end",
-            "requested_check_in", "requested_check_out", "reason",
+            "reason",
         ]
+        labels = {
+            "attendance_date": "Date From",
+            "date_end": "Date To",
+            "reason": "Request Reason",
+        }
 
     def clean(self):
         cleaned = super().clean()
@@ -594,31 +773,96 @@ class AttendanceChangeRequestForm(StyledModelForm):
             self.add_error("date_end", "End date must be on or after the start date.")
         if start_date and end_date and (end_date - start_date).days > 31:
             self.add_error("date_end", "One correction request can cover at most 32 calendar days.")
-        if (
-            start_date == end_date
-            and cleaned.get("requested_check_in") is None
-            and cleaned.get("requested_check_out") is None
-            and not (self.instance.pk and self.instance.correction_lines.exists())
-        ):
-            self.add_error("requested_check_in", "Enter a corrected check-in or check-out time.")
+        today = timezone.localdate()
+        if start_date and start_date > today:
+            self.add_error("attendance_date", "Date From cannot be in the future.")
+        if end_date and end_date > today:
+            self.add_error("date_end", "Date To cannot be in the future.")
+        employee = cleaned.get("employee")
+        if employee and start_date:
+            past_limit = (
+                HRSetting.objects.filter(company_id=employee.company_id)
+                .values_list("attendance_change_past_date_limit", flat=True)
+                .first()
+                or 0
+            )
+            if past_limit and start_date < today - timedelta(days=past_limit):
+                self.add_error(
+                    "attendance_date",
+                    f"Date From cannot be older than {past_limit} day(s) from today.",
+                )
         return cleaned
 
 
 class AttendanceChangeRequestLineForm(StyledModelForm):
+    attachment = forms.FileField(
+        required=False,
+        help_text="PDF, image, Word, or Excel file; maximum 10 MB.",
+    )
+
     class Meta:
         model = AttendanceChangeRequestLine
-        fields = ["request", "attendance_date", "requested_check_in", "requested_check_out"]
+        fields = [
+            "request",
+            "attendance_date",
+            "requested_check_in",
+            "requested_check_out",
+            "line_reason",
+        ]
+        labels = {
+            "attendance_date": "Date",
+            "requested_check_in": "Correction In",
+            "requested_check_out": "Correction Out",
+            "line_reason": "Reason",
+        }
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.fields["request"].queryset = self.fields["request"].queryset.filter(status="draft")
+        self.fields["line_reason"].required = True
+        if self.instance.pk:
+            self.fields["request"].disabled = True
+            self.fields["attendance_date"].disabled = True
+        if self.instance.attachment_name:
+            self.fields["attachment"].help_text = (
+                f"Current evidence: {self.instance.attachment_name}. Upload a file to replace it."
+            )
 
     def clean(self):
         cleaned = super().clean()
         request = cleaned.get("request")
         if self.instance.pk and request and request.pk != self.instance.request_id:
             self.add_error("request", "The parent request cannot be changed after this line is created.")
+        if cleaned.get("requested_check_in") is None and cleaned.get("requested_check_out") is None:
+            self.add_error("requested_check_in", "Enter Correction In or Correction Out.")
+        attachment = cleaned.get("attachment")
+        if attachment:
+            allowed_extensions = {
+                ".pdf", ".png", ".jpg", ".jpeg", ".gif", ".webp",
+                ".doc", ".docx", ".xls", ".xlsx",
+            }
+            if Path(attachment.name).suffix.lower() not in allowed_extensions:
+                self.add_error("attachment", "Attachment type is not allowed.")
+            if attachment.size == 0:
+                self.add_error("attachment", "Attachment cannot be empty.")
+            if attachment.size > 10 * 1024 * 1024:
+                self.add_error("attachment", "Attachment cannot exceed 10 MB.")
         return cleaned
+
+    def save(self, commit=True):
+        instance = super().save(commit=False)
+        attachment = self.cleaned_data.get("attachment")
+        if attachment:
+            instance.attachment_name = Path(attachment.name).name[:255]
+            instance.attachment_content_type = (
+                attachment.content_type or "application/octet-stream"
+            )[:120]
+            attachment.seek(0)
+            instance.attachment_content = attachment.read()
+        if commit:
+            instance.save()
+            self.save_m2m()
+        return instance
 
 
 class EmploymentContractForm(StyledModelForm):

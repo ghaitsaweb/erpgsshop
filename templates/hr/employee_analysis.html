@@ -1,0 +1,121 @@
+{% extends "base.html" %}
+{% block title %}{{ feature.title }} · ERP GSSHOP{% endblock %}
+{% block page_title %}{{ feature.title }}{% endblock %}
+{% block content %}
+  <section class="module-hero">
+    <div class="module-hero-main">
+      <span class="module-mark">E</span>
+      <div>
+        <p class="eyebrow light">{{ app.name }} · {{ feature.group }}</p>
+        <h2>Employee Analysis</h2>
+        <p>HMX pivot view by Department and Employee, with Male, Female, and latest active Contract Salary measures.</p>
+      </div>
+    </div>
+  </section>
+
+  <section class="panel accounting-report-filters">
+    <form method="get" class="accounting-filter-grid">
+      <label>
+        <span>Search employee</span>
+        <input type="search" name="q" value="{{ analytics.query }}" placeholder="ID, name, or department">
+      </label>
+      <label>
+        <span>Department</span>
+        <select name="department">
+          <option value="">All departments</option>
+          {% for row in analytics.departments %}
+            {% if row.department_record_id %}
+              <option value="{{ row.department_record_id }}" {% if analytics.department_filter == row.department_record_id|stringformat:"s" %}selected{% endif %}>{{ row.analysis_department }}</option>
+            {% endif %}
+          {% endfor %}
+        </select>
+      </label>
+      <div class="accounting-filter-actions">
+        <button class="btn btn-primary" type="submit">Apply</button>
+        <a class="btn btn-secondary" href="{% url 'hr_feature' 'employee-analysis' %}">Reset</a>
+      </div>
+    </form>
+  </section>
+
+  <section class="metric-grid">
+    {% for metric in analytics.metrics %}
+      <article class="metric-card {{ metric.tone }}">
+        <span class="metric-dot"></span>
+        <p>{{ metric.label }}</p>
+        <strong>{% if metric.label == "Salary" %}{{ metric.value|floatformat:2 }}{% else %}{{ metric.value }}{% endif %}</strong>
+        <small>{{ metric.detail }}</small>
+      </article>
+    {% endfor %}
+  </section>
+
+  <section class="panel">
+    <div class="panel-head">
+      <div>
+        <p class="eyebrow">Pivot level 1</p>
+        <h2>Department</h2>
+      </div>
+      <small>Maximum 100 department rows</small>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Department</th><th class="align-right">Employees</th><th class="align-right">Male</th><th class="align-right">Female</th><th class="align-right">Salary</th></tr>
+        </thead>
+        <tbody>
+          {% for row in analytics.departments %}
+            <tr>
+              <td><strong>{{ row.analysis_department }}</strong></td>
+              <td class="align-right">{{ row.employee_count }}</td>
+              <td class="align-right">{{ row.male_count }}</td>
+              <td class="align-right">{{ row.female_count }}</td>
+              <td class="align-right">{{ row.contract_wage|floatformat:2 }}</td>
+            </tr>
+          {% empty %}
+            <tr><td colspan="5" class="empty">No employee data in your company and branch scope.</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-head">
+      <div>
+        <p class="eyebrow">Pivot level 2</p>
+        <h2>Employee</h2>
+      </div>
+      <small>{{ analytics.page.paginator.count }} scoped rows</small>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Department</th><th>Employee</th><th class="align-right">Male</th><th class="align-right">Female</th><th class="align-right">Salary</th></tr>
+        </thead>
+        <tbody>
+          {% for employee in analytics.page.object_list %}
+            <tr>
+              <td>{{ employee.analysis_department }}</td>
+              <td><a href="{% url 'entity_edit' 'employees' employee.pk %}">{{ employee.name }}</a><small class="muted"> · {{ employee.employee_id }}</small></td>
+              <td class="align-right">{{ employee.analysis_male }}</td>
+              <td class="align-right">{{ employee.analysis_female }}</td>
+              <td class="align-right">{{ employee.analysis_salary|floatformat:2 }}</td>
+            </tr>
+          {% empty %}
+            <tr><td colspan="5" class="empty">No employee data matches these filters.</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% if analytics.page.paginator.num_pages > 1 %}
+      <nav class="pagination" aria-label="Employee Analysis pages">
+        <span>
+          {% if analytics.page.has_previous %}<a href="?q={{ analytics.query|urlencode }}&department={{ analytics.department_filter }}&page={{ analytics.page.previous_page_number }}">Previous</a>{% endif %}
+        </span>
+        <span>Page {{ analytics.page.number }} of {{ analytics.page.paginator.num_pages }}</span>
+        <span>
+          {% if analytics.page.has_next %}<a href="?q={{ analytics.query|urlencode }}&department={{ analytics.department_filter }}&page={{ analytics.page.next_page_number }}">Next</a>{% endif %}
+        </span>
+      </nav>
+    {% endif %}
+  </section>
+{% endblock %}

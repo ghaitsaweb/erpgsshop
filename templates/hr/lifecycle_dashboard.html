@@ -1,0 +1,44 @@
+{% extends "base.html" %}
+{% block title %}{{ feature.title }} · ERP GSSHOP{% endblock %}
+{% block page_title %}{{ feature.title }}{% endblock %}
+{% block content %}
+  <section class="module-hero">
+    <div class="module-hero-main">
+      <span class="module-mark">{% if analytics.onboarding %}O{% else %}E{% endif %}</span>
+      <div>
+        <p class="eyebrow light">{{ app.name }} · {{ feature.group }}</p>
+        <h2>{{ feature.title }}</h2>
+        <p>Checklist confirmations assigned to you, within your company and employee access scope.</p>
+      </div>
+    </div>
+  </section>
+
+  <section class="metric-grid" aria-label="Lifecycle metrics">
+    {% for metric in analytics.metrics %}
+      <article class="metric-card {{ metric.tone }}"><span class="metric-dot"></span><p>{{ metric.label }}</p><strong>{{ metric.value }}</strong><small>{{ metric.detail }}</small></article>
+    {% endfor %}
+  </section>
+
+  <section class="panel">
+    <div class="document-tabbar">
+      {% for label in analytics.tab_labels %}<span class="{% if forloop.first %}active{% endif %}">{{ label }}{% if forloop.first %} ({{ analytics.action_required }}){% endif %}</span>{% endfor %}
+    </div>
+    {% if analytics.has_context %}
+      <div class="line-table-wrap">
+        <table class="line-table">
+          <thead><tr><th>Employee</th><th>Department</th><th>Checklist</th><th>Activity Type</th><th>Responsible User</th><th>Feedback</th><th>Attachment</th><th>Confirmation</th><th>Status</th><th>Due Date</th><th>Open</th></tr></thead>
+          <tbody>
+            {% for task in analytics.page.object_list %}
+              {% if analytics.onboarding %}{% with process=task.onboarding %}
+                <tr><td>{{ process.employee.name }}</td><td>{{ process.department|default:'—' }}</td><td>{{ task.name }}</td><td>{{ task.get_activity_type_display }}</td><td>{{ task.responsible_user }}</td><td>{{ task.feedback|default:'—' }}</td><td>{% if task.attachment_name %}<a href="{% url 'employee_lifecycle_task_attachment' task.pk %}">{{ task.attachment_name }}</a>{% else %}—{% endif %}</td><td>{{ task.employee_confirmation|yesno:'Yes,No' }}</td><td>{{ task.get_status_display }}</td><td>{{ task.deadline|date:'Y-m-d'|default:'—' }}</td><td><a href="{% url 'entity_edit' 'employee-lifecycle-tasks' task.pk %}">Review</a></td></tr>
+              {% endwith %}{% else %}{% with process=task.offboarding %}
+                <tr><td>{{ process.employee.name }}</td><td>{{ process.department|default:'—' }}</td><td>{{ task.name }}</td><td>{{ task.get_activity_type_display }}</td><td>{{ task.responsible_user }}</td><td>{{ task.feedback|default:'—' }}</td><td>{% if task.attachment_name %}<a href="{% url 'employee_lifecycle_task_attachment' task.pk %}">{{ task.attachment_name }}</a>{% else %}—{% endif %}</td><td>{{ task.employee_confirmation|yesno:'Yes,No' }}</td><td>{{ task.get_status_display }}</td><td>{{ task.deadline|date:'Y-m-d'|default:'—' }}</td><td><a href="{% url 'entity_edit' 'employee-lifecycle-tasks' task.pk %}">Review</a></td></tr>
+              {% endwith %}{% endif %}
+            {% empty %}<tr><td colspan="11" class="empty">No checklist confirmation needs your review.</td></tr>{% endfor %}
+          </tbody>
+        </table>
+      </div>
+      {% if analytics.page.paginator.num_pages > 1 %}<div class="pagination">{% if analytics.page.has_previous %}<a href="?page={{ analytics.page.previous_page_number }}">← Previous</a>{% endif %}<span>Page {{ analytics.page.number }} of {{ analytics.page.paginator.num_pages }}</span>{% if analytics.page.has_next %}<a href="?page={{ analytics.page.next_page_number }}">Next →</a>{% endif %}</div>{% endif %}
+    {% else %}<p class="empty">No lifecycle checklist is assigned to your account.</p>{% endif %}
+  </section>
+{% endblock %}

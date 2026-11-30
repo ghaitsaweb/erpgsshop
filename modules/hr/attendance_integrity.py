@@ -97,6 +97,7 @@ def scan_attendance_integrity(
             captured_at__lt=end_at,
         )
         .annotate(shared_device_time=Exists(other_employee_punch))
+        .defer("face_image_content")
         .order_by("employee_id", "captured_at", "pk")
         .all()[:5001]
     )

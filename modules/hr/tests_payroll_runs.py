@@ -19,6 +19,7 @@ from .access import PAYROLL_ADMIN
 from .models import (
     ApprovalStatus,
     CompensationBenefit,
+    ContractType,
     EmploymentContract,
     LeaveRequest,
     LeaveEncashment,
@@ -57,6 +58,12 @@ class PayrollRunChecklistTests(TestCase):
         self.client.force_login(self.manager)
         self.company = Company.objects.create(code="PCA", name="A Payroll Check Company")
         self.other_company = Company.objects.create(code="PCB", name="Z Other Payroll Company")
+        self.contract_types = {
+            company.pk: ContractType.objects.create(
+                company=company, code="permanent", name="Permanent"
+            )
+            for company in (self.company, self.other_company)
+        }
         self.today = timezone.localdate()
         self.period = PayrollPeriod.objects.create(
             company=self.company,
@@ -75,7 +82,7 @@ class PayrollRunChecklistTests(TestCase):
         contract = EmploymentContract.objects.create(
             employee=employee,
             number=f"PC-CONTRACT-{number}",
-            contract_type=EmploymentContract.ContractType.PERMANENT,
+            contract_type=self.contract_types[company.pk],
             start_date=self.today,
             base_salary=Decimal("5000000"),
             status=EmploymentContract.Status.ACTIVE,

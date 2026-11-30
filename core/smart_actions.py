@@ -2405,6 +2405,8 @@ def build_standard_smart_actions(entity_config, explicit_actions=()):
         generated.append(definition)
 
     for child_entity, child_config in sorted(entity_config.items()):
+        if child_config.get("auto_smart_actions", True) is False:
+            continue
         child_model = child_config.get("model")
         if child_model not in model_entities:
             continue

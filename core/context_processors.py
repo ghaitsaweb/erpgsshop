@@ -3,7 +3,7 @@ from collections import OrderedDict
 from django.db.utils import OperationalError, ProgrammingError
 from django.urls import reverse
 
-from modules.apphub.access import can_access_app
+from modules.apphub.access import can_access_app, meets_menu_group_requirement
 from modules.apphub.models import ERPApp
 from modules.apphub.navigation import application_launch_url
 from modules.apphub.workspaces import (
@@ -44,6 +44,11 @@ def navigation(request):
     sections = []
     apps_by_slug = {}
     installed_apps = []
+    user_group_names = (
+        set(request.user.groups.values_list("name", flat=True))
+        if request.user.is_authenticated and not request.user.is_superuser
+        else set()
+    )
     try:
         installed_apps = [
             app
@@ -76,6 +81,10 @@ def navigation(request):
         from core.views import ENTITY_CONFIG, _can
 
         def can_open_menu_item(item):
+            if not meets_menu_group_requirement(
+                request.user, item, group_names=user_group_names
+            ):
+                return False
             permission_entity = item.get("permission_entity") or item.get("entity")
             return not permission_entity or (
                 permission_entity in ENTITY_CONFIG
@@ -182,6 +191,10 @@ def navigation(request):
             )
             for group in app_menu_groups(app.slug):
                 for item in iter_menu_items(group["items"]):
+                    if not meets_menu_group_requirement(
+                        request.user, item, group_names=user_group_names
+                    ):
+                        continue
                     target_url = None
                     if item.get("entity"):
                         item_entity = item["entity"]

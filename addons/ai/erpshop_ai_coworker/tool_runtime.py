@@ -14,6 +14,8 @@ from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.utils import timezone
 
+from addons.ai.erpshop_hashy_bridge.agent_runtime import ERP_READ_TOOL_DEFINITION
+
 from .models import AITaskEvent, AIToolApproval
 
 
@@ -35,18 +37,7 @@ _NO_REDIRECT_OPENER = build_opener(_NoRedirect)
 
 
 TOOL_DEFINITIONS = {
-    "erp_read": {
-        "description": "Read a bounded, permission-checked ERP record snapshot. This never changes ERP data.",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "entity": {"type": "string", "description": "ERP entity slug to read."},
-                "fields": {"type": "array", "items": {"type": "string"}, "maxItems": 12},
-                "filters": {"type": "array", "items": {"type": "object"}},
-            },
-            "additionalProperties": False,
-        },
-    },
+    "erp_read": ERP_READ_TOOL_DEFINITION["function"],
     "web_search": {
         "description": "Request an external web search. A human must approve it before any network request.",
         "parameters": {

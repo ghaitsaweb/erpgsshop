@@ -81,6 +81,7 @@
   height: min(680px, calc(100dvh - 140px));
   min-height: 440px;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: auto auto minmax(0, 1fr) auto auto;
   overflow: hidden;
   border: 1px solid rgba(255, 255, 255, .72);
@@ -95,6 +96,7 @@
 }
 
 .gashyai-panel[hidden] { display: none; }
+.gashyai-panel > * { min-width: 0; }
 @keyframes gashyai-panel-in { from { opacity: 0; transform: translateY(15px) scale(.96); } }
 
 .gashyai-panel-head {
@@ -117,21 +119,21 @@
 .gashyai-head-actions a, .gashyai-head-actions button { width: 34px; height: 34px; display: grid; place-items: center; padding: 0; border: 1px solid rgba(255,255,255,.2); border-radius: 11px; color: white; background: rgba(255,255,255,.1); cursor: pointer; text-decoration: none; font-size: 17px; }
 .gashyai-head-actions a:hover, .gashyai-head-actions button:hover { background: rgba(255,255,255,.2); }
 
-.gashyai-session-strip { padding: 11px 12px 10px; border-bottom: 1px solid #e7e5f4; background: rgba(255,255,255,.78); }
+.gashyai-session-strip { min-width: 0; padding: 11px 12px 10px; overflow: hidden; border-bottom: 1px solid #e7e5f4; background: rgba(255,255,255,.78); }
 .gashyai-new-chat { display: inline-flex; align-items: center; gap: 6px; padding: 7px 10px; border: 0; border-radius: 10px; color: #5b21b6; background: #ede9fe; cursor: pointer; font-size: 10px; font-weight: 800; }
 .gashyai-new-chat:hover { background: #ddd6fe; }
-.gashyai-session-list { display: flex; gap: 6px; margin-top: 8px; overflow-x: auto; scrollbar-width: thin; }
+.gashyai-session-list { min-width: 0; max-width: 100%; display: flex; gap: 6px; margin-top: 8px; overflow-x: auto; scrollbar-width: thin; }
 .gashyai-session-chip { flex: 0 0 auto; max-width: 150px; padding: 6px 9px; overflow: hidden; border: 1px solid #e4e1ef; border-radius: 999px; color: #697086; background: white; cursor: pointer; font-size: 9px; font-weight: 700; text-overflow: ellipsis; white-space: nowrap; }
 .gashyai-session-chip:hover, .gashyai-session-chip.is-active { border-color: #a78bfa; color: #5b21b6; background: #f5f3ff; }
 
-.gashyai-panel-body { min-height: 0; padding: 18px 17px; overflow-y: auto; overscroll-behavior: contain; background: radial-gradient(circle at 20% 0, rgba(237,233,254,.75), transparent 32%), linear-gradient(180deg, #fbfaff, #fff); }
+.gashyai-panel-body { min-width: 0; min-height: 0; padding: 18px 17px; overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; background: radial-gradient(circle at 20% 0, rgba(237,233,254,.75), transparent 32%), linear-gradient(180deg, #fbfaff, #fff); }
 .gashyai-welcome { max-width: 310px; margin: 10% auto 0; text-align: center; }
 .gashyai-welcome-mark { width: 72px; height: 72px; display: grid; place-items: center; margin: 0 auto 13px; border: 1px solid #ddd6fe; border-radius: 24px; background: linear-gradient(145deg, #fff, #f2efff); box-shadow: 0 14px 35px rgba(91,33,182,.13); }
 .gashyai-welcome-mark img { width: 55px; height: 55px; }
 .gashyai-welcome h2 { margin: 0; color: #282342; font-size: 19px; letter-spacing: -.03em; }
 .gashyai-welcome p { margin: 8px 0 0; color: #777d91; font-size: 11px; line-height: 1.6; }
 
-.gashyai-message { max-width: 88%; margin: 0 0 12px; padding: 10px 12px; border: 1px solid #e7e5ee; border-radius: 15px 15px 15px 4px; color: #34384c; background: white; box-shadow: 0 4px 15px rgba(31,26,64,.045); }
+.gashyai-message { min-width: 0; width: fit-content; max-width: 88%; margin: 0 0 12px; padding: 10px 12px; border: 1px solid #e7e5ee; border-radius: 15px 15px 15px 4px; color: #34384c; background: white; box-shadow: 0 4px 15px rgba(31,26,64,.045); }
 .gashyai-message.is-user { margin-left: auto; border-color: #d8ccff; border-radius: 15px 15px 4px 15px; color: #30265b; background: linear-gradient(145deg, #f3f0ff, #ece7ff); }
 .gashyai-message.is-failed { border-color: #fecaca; background: #fff7f7; }
 .gashyai-message header { display: flex; justify-content: space-between; gap: 9px; margin-bottom: 4px; color: #7c3aed; font-size: 8px; font-weight: 800; }

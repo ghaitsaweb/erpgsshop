@@ -16,6 +16,10 @@ HR_CELERY_BEAT_SCHEDULE = {
         "task": "hr.expire_disciplinary_cases",
         "schedule": 86400.0,
     },
+    "hr-mark-overdue-lifecycle-processes": {
+        "task": "hr.mark_overdue_lifecycle_processes",
+        "schedule": 86400.0,
+    },
     "hr-refresh-employee-document-compliance": {
         "task": "hr.refresh_employee_document_compliance",
         "schedule": 86400.0,

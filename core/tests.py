@@ -18,7 +18,8 @@ from django.utils import timezone
 from modules.apphub.discovery import discover_app_catalog
 from modules.apphub.models import ERPApp
 from modules.apphub.upgrade import upgrade_target_apps
-from modules.apphub.workspaces import app_menu_groups
+from modules.apphub.navigation import application_launch_url
+from modules.apphub.workspaces import app_menu_groups, iter_menu_items
 from modules.finance.models import Account, JournalEntry, JournalLine
 from modules.hr.access import HR_MANAGER, HR_SUPERVISOR, HR_USER, scope_hr_queryset
 from modules.hr.detail_config import ENTITY_MODELS as HR_DETAIL_ENTITY_MODELS
@@ -323,7 +324,7 @@ class ERPIntegrityTests(TestCase):
         navigation_entities = {
             item["entity"]
             for group in app_menu_groups("hr")
-            for item in group["items"]
+            for item in iter_menu_items(group["items"])
             if "entity" in item
         }
 
@@ -625,21 +626,21 @@ class ERPIntegrityTests(TestCase):
         self.assertContains(response, "AI Coworker")
         self.assertContains(response, "Installed")
         self.assertContains(response, 'id="menu-search-input"')
-        self.assertContains(response, 'href="/apps/hr/"')
+        self.assertContains(response, f'href="{application_launch_url(self.user, "hr")}"')
         self.assertContains(response, "Refresh Apps")
         refresh_response = self.client.post("/apps/refresh/")
         self.assertRedirects(refresh_response, "/apps/")
         search_response = self.client.get("/apps/", {"q": "Human Resources"})
         self.assertEqual(search_response.context["result_count"], 1)
         self.assertContains(search_response, "Human Resources")
-        hr_response = self.client.get("/apps/hr/")
+        hr_response = self.client.get("/apps/hr/", follow=True)
         self.assertContains(hr_response, "Employees")
         self.assertContains(hr_response, "Organizations")
         self.assertContains(hr_response, "Onboarding &amp; Offboarding")
         self.assertContains(hr_response, "Loan Management")
         self.assertContains(hr_response, "Career Transition")
         self.assertContains(hr_response, "Employee Expenses")
-        self.assertContains(hr_response, "15 groups")
+        self.assertContains(hr_response, "Human Resources Dashboard")
         self.assertContains(hr_response, 'href="/app/business-units/"')
         self.assertContains(hr_response, 'href="/app/employee-onboarding/"')
         self.assertContains(hr_response, 'href="/app/leave-types/"')
@@ -652,11 +653,13 @@ class ERPIntegrityTests(TestCase):
         self.assertContains(hr_response, "#icon-users")
         self.assertContains(hr_response, 'href="/app/departments/"')
         self.assertContains(hr_response, 'href="/app/leave-requests/"')
-        self.assertContains(hr_response, 'href="/apps/pos/"')
-        self.assertContains(hr_response, "Typical flow")
+        self.assertContains(
+            hr_response,
+            f'href="{application_launch_url(self.user, "pos")}"',
+        )
         employee_response = self.client.get("/app/employees/")
         self.assertContains(employee_response, "Human Resources")
-        self.assertContains(employee_response, "Employment Contracts")
+        self.assertContains(employee_response, "Contracts")
         self.assertContains(employee_response, "Overtime Requests")
         self.assertContains(employee_response, 'class="breadcrumbs"')
         organization_chart = self.client.get("/apps/hr/feature/organization-chart/")
@@ -668,12 +671,15 @@ class ERPIntegrityTests(TestCase):
         self.assertEqual(payslip_response.context["active_app_slug"], "hr")
         self.assertContains(payslip_response, "Human Resources")
         self.assertContains(payslip_response, "Payroll Run")
-        purchase_response = self.client.get("/apps/purchase/")
+        purchase_response = self.client.get("/apps/purchase/", follow=True)
         self.assertContains(purchase_response, 'href="/apps/purchase/feature/overview/"')
         self.assertContains(purchase_response, "Purchase Order Analysis")
         for definition in discover_app_catalog():
             with self.subTest(app=definition["slug"]):
-                self.assertEqual(self.client.get(f"/apps/{definition['slug']}/").status_code, 200)
+                self.assertEqual(
+                    self.client.get(f"/apps/{definition['slug']}/", follow=True).status_code,
+                    200,
+                )
 
     @patch("modules.apphub.views.execute_upgrade")
     @patch("modules.apphub.views.pending_migration_plan")
@@ -1314,7 +1320,7 @@ class HRRecordRuleTests(TestCase):
     def test_self_service_menu_hides_configuration(self):
         call_command("sync_apps", verbosity=0)
         self.client.force_login(self.employee_user)
-        response = self.client.get("/apps/hr/")
+        response = self.client.get("/apps/hr/", follow=True)
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, 'href="/app/leave-requests/"')
         self.assertNotContains(response, 'href="/app/hr-settings/"')

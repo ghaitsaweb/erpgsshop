@@ -1,9 +1,54 @@
 """CRUD registry for detailed HR PRD records not covered by the base screens."""
 
 from django.db import models
+from django.utils import timezone
+
+from core.models import Attendance
 
 from . import models as hr_models
+from .attendance_views import (
+    EmployeeAttendanceForm,
+    attendance_change_detail_context,
+    attendance_change_line_attachment,
+    attendance_detail_context,
+    attendance_list_context,
+    create_attendance_change_request,
+    edit_attendance_change_request,
+    filter_attendance_list,
+    prepare_attendance_change_request_form,
+)
+from .attendance_recompute import (
+    AttendanceRecomputeForm,
+    apply_all_recompute,
+    apply_recompute_transaction,
+    attendance_recompute_detail_context,
+    create_attendance_recompute,
+    exclude_recompute_transaction,
+    include_recompute_transaction,
+    reject_all_recompute,
+    reject_recompute_transaction,
+)
+from .attendance_changes import (
+    approve_attendance_change_request,
+    cancel_attendance_change_request,
+    reject_attendance_change_request,
+    submit_attendance_change_request,
+)
 from .attendance_integrity import transition_attendance_integrity_case
+from .raw_attendance import (
+    edit_raw_attendance,
+    raw_attendance_deletable,
+    raw_attendance_list_context,
+    transition_raw_attendance,
+)
+from .contract_views import (
+    contract_attachment_download,
+    contract_create,
+    contract_list_metrics,
+    contract_workspace,
+    create_contract_allowance_from_form,
+    filter_contract_list,
+)
 from .document_bulk_upload import (
     apply_employee_document_bulk_upload,
     process_employee_document_bulk_upload,
@@ -13,26 +58,36 @@ from .document_lifecycle import transition_employee_document
 from .document_notifications import send_manual_document_expiry_reminder
 from .disciplinary_views import disciplinary_create, disciplinary_workspace
 from .contracts import transition_employment_contract
-from .lifecycle_checklists import complete_lifecycle_task, transition_lifecycle_process
-from .contract_views import (
-    contract_attachment_download,
-    contract_create,
-    contract_workspace,
-    create_contract_allowance_from_form,
+from .lifecycle_checklists import (
+    confirm_lifecycle_task,
+    review_lifecycle_task,
+    transition_lifecycle_process,
+    update_lifecycle_task_deadline,
 )
 from .forms import (
+    AttendanceChangeRequestForm,
     AttendanceChangeRequestLineForm,
     ContractAllowanceForm,
     DisciplinaryStageForm,
     EmployeeChangeRequestLineForm,
+    EmployeeChecklistForm,
     EmployeeDocumentBulkUploadForm,
     EmployeeDocumentForm,
     EmployeeDisciplinaryForm,
+    EmployeeOffboardingForm,
+    EmployeeOnboardingForm,
     EmploymentContractForm,
+    OffboardingChecklistForm,
+    OnboardingChecklistForm,
+    RawAttendanceForm,
 )
 
 
 ENTITY_MODELS = {
+    "attendance": Attendance,
+    "raw-attendance": hr_models.RawAttendance,
+    "attendance-change-requests": hr_models.AttendanceChangeRequest,
+    "attendance-recomputes": hr_models.AttendanceRecompute,
     "employee-disciplinary": hr_models.EmployeeDisciplinary,
     "disciplinary-stages": hr_models.DisciplinaryStage,
     "contracts": hr_models.EmploymentContract,
@@ -44,6 +99,8 @@ ENTITY_MODELS = {
     "employee-documents": hr_models.EmployeeDocument,
     "document-types": hr_models.DocumentType,
     "employee-checklists": hr_models.EmployeeChecklist,
+    "onboarding-checklists": hr_models.EmployeeChecklistTemplate,
+    "offboarding-checklists": hr_models.EmployeeChecklistTemplate,
     "employee-onboarding": hr_models.EmployeeOnboarding,
     "employee-offboarding": hr_models.EmployeeOffboarding,
     "employee-lifecycle-tasks": hr_models.EmployeeLifecycleTask,
@@ -136,17 +193,350 @@ def _build_config(entity, model):
     return config
 
 
-def _lifecycle_detail_context(_request, instance):
+def _lifecycle_detail_context(request, instance):
     preview_rows = list(
-        instance.checklist_tasks.select_related("evidence_document").order_by("sequence", "pk")[:51]
+        instance.checklist_tasks.select_related("responsible_user", "template")
+        .defer("attachment_content")
+        .order_by("sequence", "pk")[:51]
     )
+    counts = instance.checklist_tasks.order_by().aggregate(
+        total=models.Count("pk"),
+        completed=models.Count(
+            "pk", filter=models.Q(status=hr_models.EmployeeLifecycleTask.Status.COMPLETED)
+        ),
+        need_confirmation=models.Count(
+            "pk",
+            filter=models.Q(
+                status=hr_models.EmployeeLifecycleTask.Status.WAITING_FOR_CONFIRMATION
+            ),
+        ),
+        overdue=models.Count(
+            "pk",
+            filter=(
+                models.Q(deadline__lt=timezone.localdate())
+                & ~models.Q(status=hr_models.EmployeeLifecycleTask.Status.COMPLETED)
+            ),
+        ),
+    )
+    activities = list(
+        instance.activity_logs.select_related("actor").order_by("-created_at", "-pk")[:20]
+    )
+    if isinstance(instance, hr_models.EmployeeOnboarding):
+        score_rows = [
+            ("Asset Checklist", instance.asset_checklist_weight, 0),
+            ("Checklist", instance.checklist_weight, instance.weighted_score),
+            ("E-Learning", instance.elearning_weight, 0),
+            ("Training", instance.training_weight, 0),
+        ]
+    else:
+        score_rows = [
+            ("Offboarding Checklist", instance.checklist_weight, instance.weighted_score),
+            ("Asset Checklist", instance.asset_checklist_weight, 0),
+            ("Exit Interview", instance.exit_interview_weight, 0),
+        ]
+    lifecycle_tab = request.GET.get("tab", "overview")
+    if lifecycle_tab not in {
+        "overview", "main", "checklist", "asset", "training", "elearning", "scoring", "notes",
+    }:
+        lifecycle_tab = "overview"
     return {
         "lifecycle_tasks_preview": preview_rows[:50],
         "lifecycle_tasks_has_more": len(preview_rows) > 50,
+        "lifecycle_counts": counts,
+        "lifecycle_activities": activities,
+        "lifecycle_score_rows": score_rows,
+        "lifecycle_tab": lifecycle_tab,
     }
 
 
+def _onboarding_checklist_list(_request, queryset):
+    return queryset.filter(lifecycle=hr_models.EmployeeChecklist.Lifecycle.ONBOARDING)
+
+
+def _offboarding_checklist_list(_request, queryset):
+    return queryset.filter(lifecycle=hr_models.EmployeeChecklist.Lifecycle.OFFBOARDING)
+
+
 HR_DETAIL_ENTITY_CONFIG = {entity: _build_config(entity, model) for entity, model in ENTITY_MODELS.items()}
+
+HR_DETAIL_ENTITY_CONFIG["attendance"].update({
+    "title": "Employee Attendance",
+    "singular": "Employee Attendance",
+    "columns": [
+        ("employee", "Employee"),
+        ("attendance_date", "Working Date"),
+        ("check_in_at", "Check In"),
+        ("check_out_at", "Check Out"),
+        ("status", "Primary Status"),
+    ],
+    "search": [
+        "employee__employee_id",
+        "employee__name",
+        "employee__company__code",
+        "employee__company__name",
+    ],
+    "form": EmployeeAttendanceForm,
+    "form_fields": EmployeeAttendanceForm.Meta.fields,
+    "select_related": [
+        "employee__company",
+        "employee__department_record",
+        "employee__job_position",
+        "employee__work_location",
+        "calculation__schedule",
+        "calculation__shift",
+        "calculation__check_in_work_location",
+        "calculation__check_out_work_location",
+    ],
+    "prefetch_related": [
+        "status_lines__status_definition",
+        "status_lines__formula_rule",
+    ],
+    "creatable": False,
+    "editable": False,
+    "deletable": False,
+    "selectable": False,
+    "allow_readonly_detail": True,
+    "view_modes": ("list", "form"),
+    "list_filter_builder": filter_attendance_list,
+    "list_context_builder": attendance_list_context,
+    "list_filter_template": "hr/_attendance_list_filters.html",
+    "detail_context": attendance_detail_context,
+})
+
+HR_DETAIL_ENTITY_CONFIG["raw-attendance"].update({
+    "title": "Raw Attendance",
+    "singular": "Raw Attendance Event",
+    "columns": [
+        ("captured_at", "Captured At"),
+        ("employee", "Employee"),
+        ("event_type", "Event"),
+        ("source", "Source"),
+        ("approval_status", "Approval"),
+        ("processed", "Processed"),
+    ],
+    "search": [
+        "employee__employee_id",
+        "employee__name",
+        "source",
+        "device_identifier",
+        "source_event_key",
+    ],
+    "form": RawAttendanceForm,
+    "form_fields": RawAttendanceForm.Meta.fields,
+    "select_related": ["employee", "work_location", "approval_by"],
+    "defer": ["face_image_content"],
+    "view_modes": ("list", "form"),
+    "post_edit_handler": edit_raw_attendance,
+    "list_context_builder": raw_attendance_list_context,
+    "deletable": raw_attendance_deletable,
+    "workflow_field": "approval_status",
+    "workflow_locked_statuses": {
+        hr_models.RawAttendance.ApprovalStatus.APPROVED,
+        hr_models.RawAttendance.ApprovalStatus.REJECTED,
+    },
+    "workflow": {
+        "approve-punch": {
+            "label": "Approve Punch",
+            "from": [hr_models.RawAttendance.ApprovalStatus.PENDING],
+            "to": hr_models.RawAttendance.ApprovalStatus.APPROVED,
+            "primary": True,
+            "handler": lambda instance, actor: transition_raw_attendance(
+                instance, "approve-punch", actor
+            ),
+        },
+        "reject-punch": {
+            "label": "Reject Punch",
+            "from": [hr_models.RawAttendance.ApprovalStatus.PENDING],
+            "to": hr_models.RawAttendance.ApprovalStatus.REJECTED,
+            "request_fields": {"reason": "reason"},
+            "handler": lambda instance, actor, reason=None: transition_raw_attendance(
+                instance, "reject-punch", actor, reason=reason or ""
+            ),
+        },
+        "process": {
+            "label": "Process Day",
+            "from": [hr_models.RawAttendance.ApprovalStatus.APPROVED],
+            "to": hr_models.RawAttendance.ApprovalStatus.APPROVED,
+            "primary": True,
+            "available": lambda instance: not instance.processed,
+            "success_message": "Raw punches processed into one daily attendance record.",
+            "handler": lambda instance, actor: transition_raw_attendance(
+                instance, "process", actor
+            ),
+        },
+    },
+})
+
+HR_DETAIL_ENTITY_CONFIG["face-recognition-profiles"].update({
+    "defer": ["face_image_content", "face_descriptor"],
+})
+
+HR_DETAIL_ENTITY_CONFIG["attendance-change-requests"].update({
+    "title": "Employee Attendance Change",
+    "singular": "Attendance Change Request",
+    "columns": [
+        ("reference", "Reference"),
+        ("employee", "Employee"),
+        ("attendance_date", "Date From"),
+        ("date_end", "Date To"),
+        ("requester", "Requester"),
+        ("status", "Status"),
+    ],
+    "search": ["reference", "employee__employee_id", "employee__name", "reason"],
+    "form": AttendanceChangeRequestForm,
+    "form_fields": AttendanceChangeRequestForm.Meta.fields,
+    "select_related": [
+        "employee__company",
+        "company",
+        "requester",
+        "approver",
+        "approved_by",
+        "rejected_by",
+    ],
+    "view_modes": ("list", "form"),
+    "create_handler": create_attendance_change_request,
+    "post_edit_handler": edit_attendance_change_request,
+    "form_preparer": prepare_attendance_change_request_form,
+    "detail_context": attendance_change_detail_context,
+    "workflow": {
+        "submit": {
+            "label": "Submit",
+            "from": ["draft"],
+            "to": "submitted",
+            "primary": True,
+            "handler": submit_attendance_change_request,
+        },
+        "approve": {
+            "label": "Approve",
+            "from": ["submitted"],
+            "to": "approved",
+            "primary": True,
+            "handler": approve_attendance_change_request,
+        },
+        "reject": {
+            "label": "Reject",
+            "from": ["submitted"],
+            "to": "rejected",
+            "handler": reject_attendance_change_request,
+            "request_fields": {"reason": "reason"},
+        },
+        "cancel": {
+            "label": "Cancel",
+            "from": ["submitted"],
+            "to": "cancelled",
+            "handler": cancel_attendance_change_request,
+        },
+    },
+    "workflow_locked_statuses": {"submitted", "approved", "rejected", "cancelled"},
+})
+
+HR_DETAIL_ENTITY_CONFIG["attendance-recomputes"].update({
+    "title": "Recompute Attendance",
+    "singular": "Recompute Log",
+    "columns": [
+        ("reference", "Name"),
+        ("state", "State"),
+        ("trigger_type", "Trigger Type"),
+        ("company", "Company"),
+        ("date_from", "Date From"),
+        ("date_to", "Date To"),
+        ("scope_type", "Scope Type"),
+        ("total_record", "Total Records"),
+        ("created_by", "Created By"),
+        ("requested_at", "Requested At"),
+    ],
+    "search": ["reference", "company__name", "created_by__username"],
+    "form": AttendanceRecomputeForm,
+    "form_fields": AttendanceRecomputeForm.Meta.fields,
+    "select_related": ["company", "branch", "created_by", "applied_by"],
+    "prefetch_related": ["employees", "departments", "job_positions", "work_locations"],
+    "view_modes": ("list", "form"),
+    "create_handler": create_attendance_recompute,
+    "detail_context": attendance_recompute_detail_context,
+    "workflow_field": "state",
+    "workflow": {
+        "apply-all": {
+            "label": "Apply All",
+            "from": [hr_models.AttendanceRecompute.State.READY_FOR_REVIEW],
+            "to": hr_models.AttendanceRecompute.State.APPLIED,
+            "primary": True,
+            "handler": apply_all_recompute,
+        },
+        "reject-all": {
+            "label": "Reject All",
+            "from": [
+                hr_models.AttendanceRecompute.State.READY_FOR_REVIEW,
+                hr_models.AttendanceRecompute.State.PROCESSING,
+                hr_models.AttendanceRecompute.State.FAILED,
+            ],
+            "to": hr_models.AttendanceRecompute.State.REJECTED,
+            "handler": reject_all_recompute,
+        },
+    },
+    "workflow_locked_statuses": {hr_models.AttendanceRecompute.State.APPLIED},
+    "list_exact_filters": {
+        "state": {value for value, _label in hr_models.AttendanceRecompute.State.choices},
+    },
+    "deletable": True,
+    "delete_blocker": lambda instance: (
+        "Recompute Log can only be deleted while it is in Draft status."
+        if instance.state != hr_models.AttendanceRecompute.State.DRAFT else ""
+    ),
+})
+
+HR_DETAIL_ENTITY_CONFIG["attendance-recompute-transactions"].update({
+    "title": "Recompute Transactions",
+    "singular": "Recompute Transaction",
+    "columns": [
+        ("employee", "Employee"),
+        ("attendance_date", "Attendance Date"),
+        ("raw_count", "Raw Count"),
+        ("previous_status", "Previous State"),
+        ("proposed_check_in", "In"),
+        ("proposed_check_out", "Out"),
+        ("proposed_worked_hours", "Hours"),
+        ("proposed_attendance_status", "New Status"),
+        ("outcome", "Outcome"),
+        ("excluded", "Excluded"),
+    ],
+    "search": ["employee__employee_id", "employee__name", "processing_note", "error_message"],
+    "select_related": ["recompute", "employee", "previous_attendance", "applied_attendance"],
+    "creatable": False,
+    "editable": False,
+    "deletable": False,
+    "selectable": False,
+    "workflow": {
+        "exclude": {
+            "label": "Exclude",
+            "from": ["pending", "failed", "rejected"],
+            "to": "pending",
+            "success_statuses": ["failed", "rejected"],
+            "handler": exclude_recompute_transaction,
+        },
+        "include": {
+            "label": "Include",
+            "from": ["pending", "failed", "rejected"],
+            "to": "pending",
+            "success_statuses": ["failed", "rejected"],
+            "handler": include_recompute_transaction,
+        },
+        "apply": {
+            "label": "Apply",
+            "from": [hr_models.AttendanceRecomputeTransaction.Status.PENDING],
+            "to": hr_models.AttendanceRecomputeTransaction.Status.APPLIED,
+            "handler": apply_recompute_transaction,
+        },
+        "reject": {
+            "label": "Reject",
+            "from": [
+                hr_models.AttendanceRecomputeTransaction.Status.PENDING,
+                hr_models.AttendanceRecomputeTransaction.Status.FAILED,
+            ],
+            "to": hr_models.AttendanceRecomputeTransaction.Status.REJECTED,
+            "handler": reject_recompute_transaction,
+        },
+    },
+})
 
 HR_DETAIL_ENTITY_CONFIG["employee-disciplinary"].update({
     "title": "Employee Disciplinary",
@@ -154,9 +544,11 @@ HR_DETAIL_ENTITY_CONFIG["employee-disciplinary"].update({
     "columns": [
         ("reference", "Disciplinary Number"),
         ("employee", "Employee"),
+        ("department", "Department"),
         ("stage", "Stage"),
         ("incident_date", "Disciplined Date"),
         ("expiry_date", "Valid Until"),
+        ("company", "Company"),
         ("status", "State"),
     ],
     "search": [
@@ -193,11 +585,14 @@ HR_DETAIL_ENTITY_CONFIG["contracts"].update({
     "title": "Employment Contracts",
     "singular": "Employment Contract",
     "columns": [
-        ("number", "Number"), ("employee", "Employee"),
-        ("contract_type_record", "Contract Type"), ("branch", "Branch"),
-        ("start_date", "Start"), ("end_date", "End"), ("status", "Status"),
+        ("reference", "Contract Reference"), ("employee", "Employee"),
+        ("job_position", "Job Position"), ("branch", "Branch"),
+        ("status", "Status"), ("company", "Company"),
     ],
-    "search": ["number", "employee__employee_id", "employee__name", "contract_type_record__name"],
+    "search": [
+        "number", "employee__employee_id", "employee__name",
+        "job_position__name", "branch__name", "contract_type_record__name", "status",
+    ],
     "form": EmploymentContractForm,
     "select_related": [
         "company", "employee", "contract_type_record", "department", "job_position",
@@ -207,6 +602,8 @@ HR_DETAIL_ENTITY_CONFIG["contracts"].update({
     "create_handler": contract_create,
     "edit_handler": contract_workspace,
     "attachment_download_handler": contract_attachment_download,
+    "list_metrics_builder": contract_list_metrics,
+    "list_filter_builder": filter_contract_list,
     "workflow": {
         "submit": {
             "label": "Submit for Approval",
@@ -407,76 +804,176 @@ HR_DETAIL_ENTITY_CONFIG["employee-checklists"].update({
     "title": "Employee Checklists",
     "singular": "Employee Checklist",
     "columns": [
-        ("name", "Checklist"), ("lifecycle", "Lifecycle"),
-        ("responsible_role", "Responsible Role"), ("sequence", "Sequence"),
-        ("active", "Active"),
+        ("name", "Name"), ("lifecycle", "Checklist Type"),
+        ("activity_type", "Activity Type"),
+        ("responsible_user", "Responsible User"), ("company", "Company"),
     ],
-    "search": ["name", "description", "responsible_role"],
-    "form_fields": [
-        "company", "name", "lifecycle", "description", "responsible_role",
-        "sequence", "requires_evidence", "active",
-    ],
+    "search": ["name", "description", "responsible_role", "responsible_user__username"],
+    "form": EmployeeChecklistForm,
+    "form_fields": EmployeeChecklistForm.Meta.fields,
+    "select_related": ["company", "responsible_user"],
+})
+
+HR_DETAIL_ENTITY_CONFIG["onboarding-checklists"].update({
+    "title": "Employee Onboarding Checklists",
+    "singular": "Employee Onboarding Checklist",
+    "columns": [("name", "Name"), ("departments_display", "Department")],
+    "search": ["name", "departments__name"],
+    "form": OnboardingChecklistForm,
+    "form_fields": OnboardingChecklistForm.Meta.fields,
     "select_related": ["company"],
+    "prefetch_related": ["departments", "checklist_lines"],
+    "list_filter_builder": _onboarding_checklist_list,
+    "auto_smart_actions": False,
+})
+
+HR_DETAIL_ENTITY_CONFIG["offboarding-checklists"].update({
+    "title": "Employee Offboarding Checklists",
+    "singular": "Employee Offboarding Checklist",
+    "columns": [("name", "Name"), ("departments_display", "Department")],
+    "search": ["name", "departments__name"],
+    "form": OffboardingChecklistForm,
+    "form_fields": OffboardingChecklistForm.Meta.fields,
+    "select_related": ["company"],
+    "prefetch_related": ["departments", "checklist_lines"],
+    "list_filter_builder": _offboarding_checklist_list,
+    "auto_smart_actions": False,
 })
 
 HR_DETAIL_ENTITY_CONFIG["employee-onboarding"].update({
     "title": "Employee Onboarding",
     "singular": "Onboarding Process",
     "columns": [
-        ("employee", "Employee"), ("start_date", "Start Date"),
-        ("owner", "Owner"), ("progress", "Progress %"), ("status", "Status"),
+        ("code", "Code"), ("employee", "Employee"),
+        ("department", "Department"), ("responsible_user", "Responsible User"),
+        ("template_checklist", "Template Checklist"),
+        ("overall_progress", "Overall Progress"), ("status", "State"),
     ],
     "search": ["employee__employee_id", "employee__name", "owner__username"],
-    "form_fields": ["employee", "start_date", "owner", "notes"],
-    "select_related": ["employee", "owner"],
+    "form": EmployeeOnboardingForm,
+    "form_fields": [
+        "employee", "start_date", "end_date", "owner", "checklist_template",
+        "checklist_weight", "asset_checklist_weight", "elearning_weight",
+        "training_weight", "notes",
+    ],
+    "select_related": [
+        "employee", "employee__company", "employee__department_record",
+        "employee__supervisor", "owner", "checklist_template",
+    ],
     "workflow": {
         "submit": {
-            "label": "Start Onboarding", "from": ["draft", "submitted"],
+            "label": "Submit", "from": [hr_models.LifecycleStatus.DRAFT],
             "to": "submitted", "primary": True,
             "handler": lambda instance, actor: transition_lifecycle_process(instance, "submit", actor),
         },
+        "run": {
+            "label": "Run Onboarding", "from": [hr_models.LifecycleStatus.SUBMITTED],
+            "to": hr_models.LifecycleStatus.CONFIRM, "primary": True,
+            "confirmation_message": lambda instance: (
+                "Current date is earlier than the configured start date. Start now?"
+                if instance.start_date > timezone.localdate() else ""
+            ),
+            "request_fields": {"confirm_early": "confirm_early"},
+            "handler": lambda instance, actor, confirm_early=None: transition_lifecycle_process(
+                instance, "run", actor, confirm_early=confirm_early
+            ),
+        },
         "complete": {
-            "label": "Complete Onboarding", "from": ["submitted"], "to": "approved",
+            "label": "Complete", "from": [hr_models.LifecycleStatus.CONFIRM],
+            "to": hr_models.LifecycleStatus.COMPLETED,
+            "confirmation_message": "Are you sure you want to complete this onboarding?",
             "handler": lambda instance, actor: transition_lifecycle_process(instance, "complete", actor),
         },
         "cancel": {
-            "label": "Cancel", "from": ["draft", "submitted"], "to": "cancelled",
+            "label": "Cancel", "from": [
+                hr_models.LifecycleStatus.SUBMITTED,
+                hr_models.LifecycleStatus.CONFIRM,
+                hr_models.LifecycleStatus.OVERDUE,
+            ], "to": hr_models.LifecycleStatus.CANCELLED,
             "handler": lambda instance, actor: transition_lifecycle_process(instance, "cancel", actor),
         },
     },
-    "workflow_locked_statuses": {"submitted", "approved", "rejected", "cancelled"},
-    "deletable": False,
+    "workflow_locked_statuses": {
+        hr_models.LifecycleStatus.SUBMITTED,
+        hr_models.LifecycleStatus.CONFIRM,
+        hr_models.LifecycleStatus.OVERDUE,
+        hr_models.LifecycleStatus.COMPLETED,
+        hr_models.LifecycleStatus.CANCELLED,
+    },
+    "delete_blocker": lambda instance: (
+        "Only a Draft employee onboarding can be deleted."
+        if instance.status != hr_models.LifecycleStatus.DRAFT else ""
+    ),
     "detail_context": _lifecycle_detail_context,
+    "allow_readonly_detail": True,
 })
 
 HR_DETAIL_ENTITY_CONFIG["employee-offboarding"].update({
     "title": "Employee Offboarding",
     "singular": "Offboarding Process",
     "columns": [
-        ("employee", "Employee"), ("last_working_date", "Last Working Date"),
-        ("owner", "Owner"), ("progress", "Progress %"), ("status", "Status"),
+        ("code", "Code"), ("employee", "Employee"),
+        ("department", "Department"), ("responsible_user", "Responsible User"),
+        ("template_checklist", "Template Checklist"),
+        ("overall_progress", "Overall Progress"), ("status", "State"),
     ],
     "search": ["employee__employee_id", "employee__name", "owner__username", "reason"],
-    "form_fields": ["employee", "last_working_date", "owner", "reason", "notes"],
-    "select_related": ["employee", "owner"],
+    "form": EmployeeOffboardingForm,
+    "form_fields": [
+        "employee", "start_date", "last_working_date", "owner", "checklist_template",
+        "checklist_weight", "asset_checklist_weight", "exit_interview_weight",
+        "notes",
+    ],
+    "select_related": [
+        "employee", "employee__company", "employee__department_record",
+        "employee__supervisor", "owner", "checklist_template",
+    ],
     "workflow": {
         "submit": {
-            "label": "Start Offboarding", "from": ["draft", "submitted"],
+            "label": "Submit", "from": [hr_models.LifecycleStatus.DRAFT],
             "to": "submitted", "primary": True,
             "handler": lambda instance, actor: transition_lifecycle_process(instance, "submit", actor),
         },
+        "run": {
+            "label": "Run Offboarding", "from": [hr_models.LifecycleStatus.SUBMITTED],
+            "to": hr_models.LifecycleStatus.CONFIRM, "primary": True,
+            "confirmation_message": lambda instance: (
+                "Current date is earlier than the configured start date. Start now?"
+                if instance.start_date > timezone.localdate() else ""
+            ),
+            "request_fields": {"confirm_early": "confirm_early"},
+            "handler": lambda instance, actor, confirm_early=None: transition_lifecycle_process(
+                instance, "run", actor, confirm_early=confirm_early
+            ),
+        },
         "complete": {
-            "label": "Complete Offboarding", "from": ["submitted"], "to": "approved",
+            "label": "Complete", "from": [hr_models.LifecycleStatus.CONFIRM, hr_models.LifecycleStatus.OVERDUE],
+            "to": hr_models.LifecycleStatus.COMPLETED,
+            "confirmation_message": "Are you sure you want to complete this offboarding?",
             "handler": lambda instance, actor: transition_lifecycle_process(instance, "complete", actor),
         },
         "cancel": {
-            "label": "Cancel", "from": ["draft", "submitted"], "to": "cancelled",
+            "label": "Cancel", "from": [
+                hr_models.LifecycleStatus.SUBMITTED,
+                hr_models.LifecycleStatus.CONFIRM,
+                hr_models.LifecycleStatus.OVERDUE,
+            ], "to": hr_models.LifecycleStatus.CANCELLED,
             "handler": lambda instance, actor: transition_lifecycle_process(instance, "cancel", actor),
         },
     },
-    "workflow_locked_statuses": {"submitted", "approved", "rejected", "cancelled"},
-    "deletable": False,
+    "workflow_locked_statuses": {
+        hr_models.LifecycleStatus.SUBMITTED,
+        hr_models.LifecycleStatus.CONFIRM,
+        hr_models.LifecycleStatus.OVERDUE,
+        hr_models.LifecycleStatus.COMPLETED,
+        hr_models.LifecycleStatus.CANCELLED,
+    },
+    "delete_blocker": lambda instance: (
+        "Only a Draft employee offboarding can be deleted."
+        if instance.status != hr_models.LifecycleStatus.DRAFT else ""
+    ),
     "detail_context": _lifecycle_detail_context,
+    "allow_readonly_detail": True,
 })
 
 HR_DETAIL_ENTITY_CONFIG["employee-document-bulk-uploads"].update({
@@ -582,24 +1079,65 @@ HR_DETAIL_ENTITY_CONFIG["employee-lifecycle-tasks"].update({
     "singular": "Lifecycle Checklist Task",
     "columns": [
         ("name", "Task"), ("onboarding", "Onboarding"),
-        ("offboarding", "Offboarding"), ("requires_evidence", "Evidence Required"),
-        ("evidence_document", "Evidence Document"), ("status", "Status"),
+        ("offboarding", "Offboarding"), ("responsible_user", "Responsible User"),
+        ("activity_type", "Activity Type"), ("deadline", "Deadline"),
+        ("employee_confirmation", "Confirmation"), ("status", "Status"),
     ],
-    "select_related": ["onboarding__employee", "offboarding__employee", "evidence_document"],
+    "select_related": [
+        "onboarding__employee", "offboarding__employee", "responsible_user", "template",
+    ],
     "form_fields": [],
     "creatable": False,
     "deletable": False,
+    "allow_readonly_detail": True,
     "workflow_locked_statuses": set(hr_models.EmployeeLifecycleTask.Status.values),
     "workflow": {
-        "complete": {
-            "label": "Complete Checklist Task",
-            "from": [hr_models.EmployeeLifecycleTask.Status.PENDING],
+        "update-deadline": {
+            "label": "Set Deadline",
+            "from": [
+                hr_models.EmployeeLifecycleTask.Status.NOT_COMPLETED,
+                hr_models.EmployeeLifecycleTask.Status.WAITING_FOR_CONFIRMATION,
+            ],
+            "to": hr_models.EmployeeLifecycleTask.Status.NOT_COMPLETED,
+            "date_label": "Deadline",
+            "date_field_name": "deadline",
+            "handler": lambda instance, actor, deadline=None: update_lifecycle_task_deadline(
+                instance, actor, deadline=deadline
+            ),
+            "request_fields": {"deadline": "deadline"},
+        },
+        "confirm": {
+            "label": "Confirm Task",
+            "from": [hr_models.EmployeeLifecycleTask.Status.NOT_COMPLETED],
+            "to": hr_models.EmployeeLifecycleTask.Status.WAITING_FOR_CONFIRMATION,
+            "primary": True,
+            "file_label": "Attachment",
+            "file_field_name": "attachment",
+            "handler": lambda instance, actor, attachment=None: confirm_lifecycle_task(
+                instance, actor, attachment=attachment
+            ),
+            "request_file_fields": {"attachment": "attachment"},
+        },
+        "approve": {
+            "label": "Approve",
+            "from": [hr_models.EmployeeLifecycleTask.Status.WAITING_FOR_CONFIRMATION],
             "to": hr_models.EmployeeLifecycleTask.Status.COMPLETED,
             "primary": True,
-            "handler": lambda instance, actor, evidence_document_id=None: complete_lifecycle_task(
-                instance, actor, evidence_document_id=evidence_document_id
+            "optional_reason_label": "Feedback / Notes",
+            "handler": lambda instance, actor, reason=None: review_lifecycle_task(
+                instance, actor, approve=True, reason=reason
             ),
-            "request_fields": {"evidence_document_id": "evidence_document_id"},
+            "request_fields": {"reason": "reason"},
+        },
+        "reject": {
+            "label": "Reject",
+            "from": [hr_models.EmployeeLifecycleTask.Status.WAITING_FOR_CONFIRMATION],
+            "to": hr_models.EmployeeLifecycleTask.Status.NOT_COMPLETED,
+            "optional_reason_label": "Feedback / Notes",
+            "handler": lambda instance, actor, reason=None: review_lifecycle_task(
+                instance, actor, approve=False, reason=reason
+            ),
+            "request_fields": {"reason": "reason"},
         },
     },
 })
@@ -644,11 +1182,16 @@ HR_DETAIL_ENTITY_CONFIG["attendance-change-request-lines"].update({
     "singular": "Attendance Correction Line",
     "columns": [
         ("request", "Request"), ("attendance_date", "Date"),
+        ("schedule_display", "Schedule"),
         ("requested_check_in", "Check In"), ("requested_check_out", "Check Out"),
-        ("snapshot_captured", "Snapshot Captured"),
+        ("line_reason", "Reason"),
+        ("attachment_name", "Attachment"),
     ],
     "form": AttendanceChangeRequestLineForm,
     "select_related": ["request", "request__employee"],
+    "parent_request_filter": True,
+    "parent_entity": "attendance-change-requests",
+    "attachment_download_handler": attendance_change_line_attachment,
     "locks_with_parent_status": True,
 })
 HR_DETAIL_ENTITY_CONFIG["employee-change-request-history"].update(

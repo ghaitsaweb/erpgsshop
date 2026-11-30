@@ -9,7 +9,13 @@ from django.core.paginator import Paginator
 from django.db import IntegrityError, transaction
 from django.db.models import Count, F, ImageField, Max, Prefetch, Q, Sum
 from django.db.models.deletion import ProtectedError, RestrictedError
-from django.forms import BaseInlineFormSet, ModelChoiceField, inlineformset_factory, modelform_factory
+from django.forms import (
+    BaseInlineFormSet,
+    ModelChoiceField,
+    ModelMultipleChoiceField,
+    inlineformset_factory,
+    modelform_factory,
+)
 from django.http import FileResponse, Http404, HttpResponse, JsonResponse, QueryDict
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
@@ -18,7 +24,6 @@ from django.utils.http import content_disposition_header, url_has_allowed_host_a
 from django.views.decorators.http import require_GET, require_POST
 
 from .forms import (
-    AttendanceForm,
     CompanyForm,
     ContactForm,
     EmployeeForm,
@@ -123,8 +128,6 @@ from modules.hr.models import (
     AdvanceCycle,
     AdvanceLimitConsumption,
     Appraisal,
-    AttendanceChangeRequest,
-    AttendanceRecompute,
     BusinessUnit,
     Candidate,
     CareerTransitionLetter,
@@ -139,6 +142,7 @@ from modules.hr.models import (
     EmployeeCategory,
     EmployeeChangeRequest,
     EmployeeDocument,
+    EmployeeLifecycleTask,
     EmployeeLoanRequest,
     EmployeeRelation,
     ExpenseCycle,
@@ -176,7 +180,6 @@ from modules.hr.models import (
     PayrollRunPreviewLine,
     PayrollVariable,
     Payslip,
-    RawAttendance,
     SalaryComponent,
     SalaryPackage,
     ScheduleAssignment,
@@ -212,7 +215,6 @@ from modules.hr.change_requests import (
     transition_employee_change_request,
 )
 from modules.hr.career_transitions import transition_career_request
-from modules.hr.attendance_changes import transition_attendance_change_request
 from modules.hr.leave_requests import transition_leave_request
 from modules.hr.leave_encashments import transition_leave_encashment
 from modules.hr.leave_opening_balances import finalize_leave_opening_balance
@@ -225,15 +227,12 @@ from modules.hr.payroll_runs import (
 from modules.hr.payroll_payments import prepare_payroll_disbursement, post_payroll_disbursement
 from modules.hr.leave_buckets import current_allocation_availability
 from modules.hr.forms import (
-    AttendanceChangeRequestForm,
     CareerTransitionRequestForm,
     EmployeeChangeRequestForm,
     LeaveAllocationForm,
     LeaveEncashmentForm,
     LeaveRequestForm,
-    RawAttendanceForm,
 )
-from modules.hr.raw_attendance import transition_raw_attendance
 from modules.localization.models import DocumentSequence, LocalizationPack, PayrollParameter, TaxRule
 from modules.operations.models import (
     Asset,
@@ -378,15 +377,6 @@ LIVE_TRACKING_WORKFLOW = {
     "cancel": {"label": "Cancel", "from": ["draft", "running"], "to": "cancelled"},
 }
 
-ATTENDANCE_RECOMPUTE_WORKFLOW = {
-    "process": {"label": "Process", "from": ["draft"], "to": "processing", "primary": True},
-    "review": {"label": "Ready for Review", "from": ["processing"], "to": "ready", "primary": True},
-    "apply": {"label": "Apply", "from": ["ready"], "to": "applied", "primary": True},
-    "reject": {"label": "Reject", "from": ["ready"], "to": "rejected"},
-    "fail": {"label": "Mark Failed", "from": ["processing"], "to": "failed"},
-}
-
-
 ENTITY_CONFIG = {
     "companies": {
         "model": Company,
@@ -528,20 +518,6 @@ ENTITY_CONFIG = {
         "deletable": False,
         "selectable": False,
     },
-    "attendance": {
-        "model": Attendance,
-        "form": AttendanceForm,
-        "title": "Attendance",
-        "singular": "Attendance",
-        "columns": [
-            ("attendance_date", "Work Date"), ("employee", "Employee"),
-            ("check_in", "Check In"), ("check_out", "Check Out"),
-            ("check_in_at", "Raw Check In At"), ("check_out_at", "Raw Check Out At"),
-            ("status", "Status"),
-        ],
-        "search": ["employee__employee_id", "employee__name"],
-        "select_related": ["employee"],
-    },
     # Human Resources
     "departments": {
         "model": Department,
@@ -617,9 +593,9 @@ ENTITY_CONFIG = {
         "model": WorkLocation,
         "title": "Work Locations",
         "singular": "Work Location",
-        "columns": [("code", "Code"), ("name", "Location"), ("company", "Company"), ("timezone", "Timezone"), ("active", "Active")],
+        "columns": [("code", "Code"), ("name", "Location"), ("company", "Company"), ("radius_meters", "Radius (m)"), ("timezone", "Timezone"), ("active", "Active")],
         "search": ["code", "name", "address", "timezone"],
-        "form_fields": ["company", "code", "name", "address", "timezone", "active"],
+        "form_fields": ["company", "code", "name", "address", "latitude", "longitude", "radius_meters", "timezone", "active"],
         "select_related": ["company"],
     },
     "job-positions": {
@@ -646,39 +622,6 @@ ENTITY_CONFIG = {
         "select_related": ["employee", "requester", "approver"],
         "workflow": {key: value for key, value in APPROVAL_WORKFLOW.items() if key != "reset"},
         "workflow_locked_statuses": {"submitted", "approved", "rejected", "cancelled"},
-    },
-    "raw-attendance": {
-        "model": RawAttendance,
-        "form": RawAttendanceForm,
-        "deletable": False,
-        "title": "Raw Attendance",
-        "singular": "Raw Attendance Event",
-        "columns": [
-            ("captured_at", "Captured At"), ("employee", "Employee"),
-            ("event_type", "Event"), ("source", "Source"),
-            ("approval_status", "Approval"), ("processed", "Processed"),
-        ],
-        "search": ["employee__employee_id", "employee__name", "source", "device_identifier", "source_event_key"],
-        "select_related": ["employee", "work_location", "approval_by"],
-        "workflow_field": "approval_status",
-        "workflow_locked_statuses": {
-            RawAttendance.ApprovalStatus.APPROVED,
-            RawAttendance.ApprovalStatus.REJECTED,
-        },
-        "workflow": {
-            "approve-punch": {
-                "label": "Approve Punch", "from": [RawAttendance.ApprovalStatus.PENDING],
-                "to": RawAttendance.ApprovalStatus.APPROVED, "primary": True,
-            },
-            "reject-punch": {
-                "label": "Reject Punch", "from": [RawAttendance.ApprovalStatus.PENDING],
-                "to": RawAttendance.ApprovalStatus.REJECTED,
-            },
-            "process": {
-                "label": "Process Day", "from": [RawAttendance.ApprovalStatus.APPROVED],
-                "to": RawAttendance.ApprovalStatus.APPROVED, "primary": True,
-            },
-        },
     },
     "shifts": {
         "model": Shift,
@@ -832,7 +775,12 @@ ENTITY_CONFIG = {
         "singular": "HR Settings",
         "columns": [("company", "Company"), ("standard_hours_per_day", "Hours/Day"), ("attendance_tolerance_minutes", "Tolerance Minutes"), ("leave_approval_levels", "Leave Levels"), ("payroll_currency", "Currency")],
         "search": ["company__name", "payroll_currency"],
-        "form_fields": ["company", "standard_hours_per_day", "attendance_tolerance_minutes", "leave_approval_levels", "overtime_approval_required", "payroll_currency"],
+        "form_fields": [
+            "company", "standard_hours_per_day", "attendance_tolerance_minutes",
+            "leave_approval_levels", "overtime_approval_required",
+            "use_face_recognition", "face_similarity_threshold",
+            "allow_out_of_radius_attendance", "payroll_currency",
+        ],
         "select_related": ["company"],
     },
     "loan-types": {
@@ -1345,24 +1293,6 @@ ENTITY_CONFIG.update(
             "select_related": ["employee", "exchange_with", "approver"],
             "workflow": APPROVAL_WORKFLOW,
         },
-        "attendance-change-requests": {
-            "model": AttendanceChangeRequest,
-            "title": "Attendance Change Requests",
-            "singular": "Attendance Change Request",
-            "columns": [
-                ("employee", "Employee"), ("attendance_date", "Start Date"),
-                ("date_end", "End Date"), ("requested_check_in", "Check In"),
-                ("requested_check_out", "Check Out"), ("status", "Status"),
-            ],
-            "search": ["employee__employee_id", "employee__name", "reason"],
-            "form": AttendanceChangeRequestForm,
-            "select_related": ["employee", "approver"],
-            "workflow": {
-                **{key: APPROVAL_WORKFLOW[key] for key in ("submit", "approve", "reject")},
-                "cancel": {"label": "Cancel", "from": ["submitted"], "to": "cancelled"},
-            },
-            "workflow_locked_statuses": {"submitted", "approved", "rejected", "cancelled"},
-        },
         "live-tracking-sessions": {
             "model": LiveTrackingSession,
             "title": "Live Tracking Sessions",
@@ -1372,16 +1302,6 @@ ENTITY_CONFIG.update(
             "form_fields": ["employee", "started_at", "stopped_at", "last_latitude", "last_longitude", "notes"],
             "select_related": ["employee"],
             "workflow": LIVE_TRACKING_WORKFLOW,
-        },
-        "attendance-recomputes": {
-            "model": AttendanceRecompute,
-            "title": "Attendance Recompute",
-            "singular": "Attendance Recompute",
-            "columns": [("company", "Company"), ("date_start", "Start"), ("date_end", "End"), ("employee_count", "Employees"), ("status", "Status")],
-            "search": ["company__name", "notes", "requested_by__username"],
-            "form_fields": ["company", "date_start", "date_end", "employee_count", "requested_by", "notes"],
-            "select_related": ["company", "requested_by"],
-            "workflow": ATTENDANCE_RECOMPUTE_WORKFLOW,
         },
         "leave-structures": {
             "model": LeaveStructure,
@@ -2506,6 +2426,14 @@ def _can(user, action, model, entity=None):
     )
 
 
+def _config_capability(config, name, request, *, default=True):
+    """Resolve a static or request-aware entity UI/operation capability."""
+    capability = config.get(name, default)
+    if callable(capability):
+        capability = capability(request)
+    return bool(capability)
+
+
 def _scope_queryset(user, entity, queryset):
     queryset = scope_approval_queryset(user, entity, queryset)
     queryset = scope_hr_queryset(user, entity, queryset)
@@ -2809,7 +2737,7 @@ def _relation_header_form_class(entity, config):
 def _prepare_relation_widgets(form, entity):
     """Replace unbounded FK selects with a scoped server-search control."""
     for field_name, field in form.fields.items():
-        if not isinstance(field, ModelChoiceField):
+        if not isinstance(field, ModelChoiceField) or isinstance(field, ModelMultipleChoiceField):
             continue
         if field.widget.attrs.get("data-master-search-url"):
             continue
@@ -2825,10 +2753,11 @@ def _prepare_relation_widgets(form, entity):
             if row:
                 initial_label = _relation_row_text(row, display_fields, identifier_name)
         attrs = dict(field.widget.attrs)
+        relation_label = field.label or field_name.replace("_", " ")
         attrs.update(
             {
                 "data-relation-search-url": reverse("relation_search", args=[entity, field_name]),
-                "data-relation-search-placeholder": f"Search {field.label.lower()}...",
+                "data-relation-search-placeholder": f"Search {relation_label.lower()}...",
                 "data-initial-label": initial_label,
             }
         )
@@ -2917,6 +2846,22 @@ def entity_image(request, entity, pk, field_name):
     response["Content-Disposition"] = content_disposition_header(False, image.name.rsplit("/", 1)[-1])
     response["X-Content-Type-Options"] = "nosniff"
     return response
+
+
+@login_required
+@require_GET
+def entity_attachment(request, entity, pk):
+    """Delegate one scoped binary download to its module-owned handler."""
+    config = _config(entity)
+    handler = config.get("attachment_download_handler")
+    if handler is None or not callable(handler):
+        raise Http404("Attachment not found.")
+    model = config["model"]
+    if not _can(request.user, "view", model, entity):
+        raise Http404("Attachment not found.")
+    queryset = _scope_queryset(request.user, entity, model.objects.all())
+    instance = get_object_or_404(queryset, pk=pk)
+    return handler(instance)
 
 
 def _build_document_tabs(document, form, line_sections, instance, user):
@@ -3021,9 +2966,14 @@ def _document_context(request, entity, config, instance=None, mode="Create"):
             )
         )
         configured_line_limit = section.get("line_limit", document.get("line_limit"))
+        formset_base_class = section.get("formset", BaseInlineFormSet)
         if is_derived_line_total:
+            formset_base_class = (
+                CashAdvanceLineFormSet
+                if entity == "cash-advances"
+                else ExpenseClaimLineFormSet
+            )
             formset_options = {
-                "formset": CashAdvanceLineFormSet if entity == "cash-advances" else ExpenseClaimLineFormSet,
                 "max_num": 100,
                 "validate_max": True,
                 "absolute_max": 120,
@@ -3055,7 +3005,7 @@ def _document_context(request, entity, config, instance=None, mode="Create"):
             model,
             section["line_model"],
             form=line_form_class,
-            formset=section.get("formset", BaseInlineFormSet),
+            formset=formset_base_class,
             fields=section["line_fields"],
             extra=section.get("extra", 1),
             can_delete=True,
@@ -3627,6 +3577,23 @@ def dashboard(request):
     return render(request, "core/dashboard.html", context)
 
 
+def _apply_self_service_scope(request, config, model, queryset):
+    """Apply an action-style `scope=mine` domain without domain-specific branches."""
+    if request.GET.get("scope") != "mine":
+        return queryset
+    self_scope_lookup = config.get("self_scope_lookup")
+    if self_scope_lookup is None:
+        try:
+            employee_field = model._meta.get_field("employee")
+        except FieldDoesNotExist:
+            employee_field = None
+        if employee_field is not None and employee_field.related_model is Employee:
+            self_scope_lookup = "employee__user"
+    if self_scope_lookup:
+        return queryset.filter(**{self_scope_lookup: request.user})
+    return queryset
+
+
 @login_required
 def entity_list(request, entity):
     config = _config(entity)
@@ -3652,9 +3619,36 @@ def entity_list(request, entity):
             can_delete=_can(request.user, "delete", model, entity),
         )
     queryset = _scope_queryset(request.user, entity, model.objects.all())
+    queryset = _apply_self_service_scope(request, config, model, queryset)
+    exact_filters = dict(config.get("list_exact_filters", {}))
+    try:
+        status_field = model._meta.get_field("status")
+    except FieldDoesNotExist:
+        status_field = None
+    if status_field is not None and status_field.choices:
+        exact_filters.setdefault("status", {value for value, _label in status_field.choices})
+    for parameter, allowed_values in exact_filters.items():
+        value = request.GET.get(parameter, "").strip()
+        if value and value in allowed_values:
+            queryset = queryset.filter(**{parameter: value})
     queryset, config, smart_action_scope, scope_query = _apply_smart_action_scope(
         request, entity, queryset, config
     )
+    list_metrics_builder = config.get("list_metrics_builder")
+    list_metrics = list_metrics_builder(queryset) if list_metrics_builder else []
+    list_filter_builder = config.get("list_filter_builder")
+    if list_filter_builder:
+        queryset = list_filter_builder(request, queryset)
+    list_context_builder = config.get("list_context_builder")
+    list_context = {}
+    if list_context_builder is not None:
+        if not callable(list_context_builder):
+            raise ImproperlyConfigured(f"Entity '{entity}' list_context_builder must be callable.")
+        list_context = list_context_builder(request, queryset)
+        if not isinstance(list_context, dict):
+            raise ImproperlyConfigured(
+                f"Entity '{entity}' list_context_builder must return a dictionary."
+            )
     collection_handler = config.get("collection_handler")
     if collection_handler is not None and smart_action_scope is None:
         if not callable(collection_handler):
@@ -3734,6 +3728,23 @@ def entity_list(request, entity):
         kanban_groups = [{"label": label, "rows": group_rows} for label, group_rows in grouped.items()]
     elif rows:
         kanban_groups = [{"label": config["title"], "rows": rows}]
+    can_delete = _config_capability(config, "deletable", request) and _can(
+        request.user, "delete", model, entity
+    )
+    can_merge_sales = (
+        entity == "sales"
+        and _can(request.user, "add", model, entity)
+        and _can(request.user, "change", model, entity)
+    )
+    collection_actions = [
+        action
+        for action in config.get("collection_actions", [])
+        if not action.get("requires_change") or _can(request.user, "change", model, entity)
+    ]
+    can_select = (
+        _config_capability(config, "selectable", request)
+        and (can_delete or can_merge_sales or bool(collection_actions))
+    )
     context = {
         "entity": entity,
         "config": config,
@@ -3747,26 +3758,25 @@ def entity_list(request, entity):
         "layout": layout,
         "view_modes": view_modes,
         "kanban_groups": kanban_groups,
+        "list_metrics": list_metrics,
         "employee_kanban_cards": _employee_kanban_cards(rows) if config.get("kanban_variant") == "employee" else [],
         "developer_meta": developer_metadata(model, entity=entity),
         "can_add": config.get("creatable", True) and _can(request.user, "add", model, entity),
         "can_change": (
             config.get("editable", True) and _can(request.user, "change", model, entity)
         ) or (
-            config.get("readonly_detail", False) and _can(request.user, "view", model, entity)
+            (config.get("readonly_detail", False) or config.get("allow_readonly_detail", False))
+            and _can(request.user, "view", model, entity)
         ),
-        "can_select": config.get("selectable", True),
-        "can_delete": config.get("deletable", True) and _can(request.user, "delete", model, entity),
-        "can_merge_sales": entity == "sales"
-        and _can(request.user, "add", model, entity)
-        and _can(request.user, "change", model, entity),
-        "collection_actions": [
-            action
-            for action in config.get("collection_actions", [])
-            if not action.get("requires_change") or _can(request.user, "change", model, entity)
-        ],
+        "can_select": can_select,
+        "can_delete": can_delete,
+        "can_merge_sales": can_merge_sales,
+        "collection_actions": collection_actions,
         "smart_action_scope": smart_action_scope,
         "scope_query": scope_query,
+        "create_query": "scope=mine" if request.GET.get("scope") == "mine" else "",
+        "record_query": request.GET.urlencode(),
+        **list_context,
     }
     if smart_action_scope:
         source = smart_action_scope["source"]
@@ -3800,7 +3810,12 @@ def entity_jump(request, entity):
     can_open = (
         _can(request.user, "view", model, entity)
         if entity == "training-conducts"
-        else config.get("editable", True) and _can(request.user, "change", model, entity)
+        else (
+            config.get("editable", True) and _can(request.user, "change", model, entity)
+        ) or (
+            config.get("allow_readonly_detail", False)
+            and _can(request.user, "view", model, entity)
+        )
     )
     if not can_open:
         messages.error(request, "You do not have permission to open this record.")
@@ -3870,10 +3885,12 @@ def entity_create(request, entity):
     if config.get("parent_request_filter") and request.method == "GET" and config.get("creatable", True):
         request_id = request.GET.get("request")
         if request_id and request_id.isdecimal():
+            parent_entity = config.get("parent_entity", "employee-change-requests")
+            parent_model = _config(parent_entity)["model"]
             parent_queryset = _scope_queryset(
                 request.user,
-                "employee-change-requests",
-                EmployeeChangeRequest.objects.filter(status="draft"),
+                parent_entity,
+                parent_model.objects.filter(status="draft"),
             )
             parent = parent_queryset.filter(pk=int(request_id)).first()
             if parent:
@@ -3903,7 +3920,7 @@ def entity_create(request, entity):
         if form.errors:
             return render(
                 request,
-                "core/entity_form.html",
+                config.get("form_template", "core/entity_form.html"),
                 {
                     "form": form,
                     "config": config,
@@ -3923,7 +3940,7 @@ def entity_create(request, entity):
         return redirect("entity_list", entity=entity)
     return render(
         request,
-        "core/entity_form.html",
+        config.get("form_template", "core/entity_form.html"),
         {
             "form": form,
             "config": config,
@@ -3948,7 +3965,12 @@ def entity_edit(request, entity, pk):
         if not _can(request.user, "view", model, entity):
             messages.error(request, "You do not have permission to view this record.")
             return redirect("entity_list", entity=entity)
-        scoped_queryset = _scope_queryset(request.user, entity, model.objects.all())
+        scoped_queryset = _apply_self_service_scope(
+            request,
+            config,
+            model,
+            _scope_queryset(request.user, entity, model.objects.all()),
+        )
         instance = get_object_or_404(scoped_queryset, pk=pk)
         return training_conduct_form(
             request,
@@ -3987,10 +4009,21 @@ def entity_edit(request, entity, pk):
                 "developer_meta": developer_metadata(model, entity=entity, instance=instance),
             },
         )
-    if not config.get("editable", True) or not _can(request.user, "change", model, entity):
+    if (
+        not config.get("editable", True)
+        or not _can(request.user, "change", model, entity)
+    ) and not (
+        config.get("allow_readonly_detail", False)
+        and _can(request.user, "view", model, entity)
+    ):
         messages.error(request, "This record is immutable or you do not have permission to edit it.")
         return redirect("entity_list", entity=entity)
-    scoped_queryset = _scope_queryset(request.user, entity, model.objects.all())
+    scoped_queryset = _apply_self_service_scope(
+        request,
+        config,
+        model,
+        _scope_queryset(request.user, entity, model.objects.all()),
+    )
     edit_handler = config.get("edit_handler")
     if edit_handler is not None:
         if not callable(edit_handler):
@@ -4004,10 +4037,35 @@ def entity_edit(request, entity, pk):
             can_workflow=lambda action, instance: _can_workflow(request.user, entity, action, instance),
             scope_form=lambda form: _scope_form(form, request.user, entity),
         )
-    if entity == "raw-attendance" and request.method == "POST":
-        return _edit_raw_attendance(request, config, scoped_queryset, pk)
-    if entity == "attendance-change-requests" and request.method == "POST":
-        return _edit_attendance_change_request(request, config, scoped_queryset, pk)
+    can_change = config.get("editable", True) and _can(request.user, "change", model, entity)
+    can_view_readonly = config.get("allow_readonly_detail", False) and _can(
+        request.user, "view", model, entity
+    )
+    if not can_change and not can_view_readonly:
+        messages.error(request, "This record is immutable or you do not have permission to edit it.")
+        return redirect("entity_list", entity=entity)
+    scoped_queryset = _apply_self_service_scope(
+        request,
+        config,
+        model,
+        _scope_queryset(request.user, entity, model.objects.all()),
+    )
+    if config.get("select_related"):
+        scoped_queryset = scoped_queryset.select_related(*config["select_related"])
+    if config.get("prefetch_related"):
+        scoped_queryset = scoped_queryset.prefetch_related(*config["prefetch_related"])
+    post_edit_handler = config.get("post_edit_handler")
+    if request.method == "POST" and post_edit_handler is not None:
+        if not callable(post_edit_handler):
+            raise ImproperlyConfigured(f"Entity '{entity}' post_edit_handler must be callable.")
+        return post_edit_handler(
+            request,
+            config,
+            scoped_queryset,
+            pk,
+            can_change=can_change,
+            scope_form=lambda form: _scope_form(form, request.user, entity),
+        )
     if entity == "employee-change-requests" and request.method == "POST":
         return _edit_employee_change_request(request, config, scoped_queryset, pk)
     if entity == "employee-change-requests":
@@ -4047,20 +4105,23 @@ def entity_edit(request, entity, pk):
         raise ImproperlyConfigured(f"Entity '{entity}' edit_locked must be callable.")
     custom_edit_locked = bool(edit_locked(instance)) if edit_locked is not None else False
     workflow_locked = (entity == "attendance" and instance.from_raw_attendance) or (
-        entity == "raw-attendance" and instance.processed
-    ) or (
         entity == "payslips" and instance.payroll_run_id is not None
     ) or custom_edit_locked or (
         (config.get("parent_request_filter") or config.get("locks_with_parent_status"))
         and instance.request.status != "draft"
     ) or (
         bool(config.get("workflow")) and current_status in locked_statuses
-    )
+    ) or not can_change
     if request.method == "POST" and workflow_locked:
-        messages.error(request, "This record is locked by its workflow status.")
+        messages.error(request, "This record is read-only or locked by its workflow status.")
         return redirect("entity_edit", entity=entity, pk=pk)
     form = _form_class(config)(request.POST or None, request.FILES or None, instance=instance)
     _scope_form(form, request.user, entity)
+    form_preparer = config.get("form_preparer")
+    if form_preparer is not None:
+        if not callable(form_preparer):
+            raise ImproperlyConfigured(f"Entity '{entity}' form_preparer must be callable.")
+        form_preparer(request, form, instance)
     if workflow_locked:
         for field in form.fields.values():
             field.disabled = True
@@ -4072,7 +4133,8 @@ def entity_edit(request, entity, pk):
     workflow_actions = [
         {"key": key, **definition}
         for key, definition in config.get("workflow", {}).items()
-        if current_status in definition["from"]
+        if can_change
+        and current_status in definition["from"]
         and (
             definition.get("available") is None
             or (
@@ -4080,13 +4142,16 @@ def entity_edit(request, entity, pk):
                 and definition["available"](instance)
             )
         )
-        and not (entity == "raw-attendance" and key == "process" and instance.processed)
         and (
             can_user_act(record_pending_approval, request.user)
             if key in {"approve", "reject"} and record_pending_approval is not None
             else _can_workflow(request.user, entity, key, instance)
         )
     ]
+    for workflow_action in workflow_actions:
+        confirmation_message = workflow_action.get("confirmation_message")
+        if callable(confirmation_message):
+            workflow_action["confirmation_message"] = confirmation_message(instance)
     approval_context = _approval_transaction_context(
         instance,
         request.user,
@@ -4102,7 +4167,7 @@ def entity_edit(request, entity, pk):
             raise ImproperlyConfigured(f"Entity '{entity}' detail_context must return a dictionary.")
     return render(
         request,
-        "core/entity_form.html",
+        config.get("form_template", "core/entity_form.html"),
         {
             "form": form,
             "config": config,
@@ -4119,78 +4184,6 @@ def entity_edit(request, entity, pk):
             "developer_meta": developer_metadata(model, entity=entity, instance=instance),
             **approval_context,
             **detail_context,
-        },
-    )
-
-
-@transaction.atomic
-def _edit_raw_attendance(request, config, scoped_queryset, pk):
-    """Serialize edits with processing and keep consumed punches immutable."""
-    original = get_object_or_404(scoped_queryset, pk=pk)
-    Employee.objects.select_for_update().get(pk=original.employee_id)
-    instance = get_object_or_404(scoped_queryset.select_for_update(), pk=pk)
-    if (
-        instance.employee_id != original.employee_id
-        or instance.processed
-        or instance.approval_status != RawAttendance.ApprovalStatus.PENDING
-    ):
-        messages.error(request, "Only an unchanged pending raw punch can be edited.")
-        return redirect("entity_edit", entity="raw-attendance", pk=pk)
-    form = RawAttendanceForm(request.POST, request.FILES, instance=instance)
-    _scope_form(form, request.user, "raw-attendance")
-    if form.is_valid():
-        form.save()
-        messages.success(request, "Raw Attendance Event updated successfully.")
-        return redirect("entity_list", entity="raw-attendance")
-    return render(
-        request,
-        "core/entity_form.html",
-        {
-            "form": form,
-            "config": config,
-            "entity": "raw-attendance",
-            "mode": "Edit",
-            "object": instance,
-            "current_status": instance.approval_status,
-            "workflow_actions": [
-                {"key": key, **definition}
-                for key, definition in config["workflow"].items()
-                if instance.approval_status in definition["from"]
-                and not (key == "process" and instance.processed)
-                and _can_workflow(request.user, "raw-attendance", key, instance)
-            ],
-            "workflow_locked": False,
-            "developer_meta": developer_metadata(RawAttendance, entity="raw-attendance", instance=instance),
-        },
-    )
-
-
-@transaction.atomic
-def _edit_attendance_change_request(request, config, scoped_queryset, pk):
-    """Keep submitted correction values immutable under concurrent approval."""
-    instance = get_object_or_404(scoped_queryset.select_for_update(), pk=pk)
-    if instance.status != "draft":
-        messages.error(request, "This record is locked by its workflow status.")
-        return redirect("entity_edit", entity="attendance-change-requests", pk=pk)
-    form = AttendanceChangeRequestForm(request.POST, request.FILES, instance=instance)
-    _scope_form(form, request.user, "attendance-change-requests")
-    if form.is_valid():
-        form.save()
-        messages.success(request, "Attendance Change Request updated successfully.")
-        return redirect("entity_list", entity="attendance-change-requests")
-    return render(
-        request,
-        "core/entity_form.html",
-        {
-            "form": form,
-            "config": config,
-            "entity": "attendance-change-requests",
-            "mode": "Edit",
-            "object": instance,
-            "current_status": instance.status,
-            "workflow_actions": [{"key": "submit", **APPROVAL_WORKFLOW["submit"]}],
-            "workflow_locked": False,
-            "developer_meta": developer_metadata(AttendanceChangeRequest, entity="attendance-change-requests", instance=instance),
         },
     )
 
@@ -4245,7 +4238,9 @@ def entity_delete(request, entity, pk):
     if unavailable:
         return unavailable
     model = config["model"]
-    if not config.get("deletable", True) or not _can(request.user, "delete", model, entity):
+    if not _config_capability(config, "deletable", request) or not _can(
+        request.user, "delete", model, entity
+    ):
         messages.error(request, "This record cannot be deleted or you do not have permission.")
         return redirect("entity_list", entity=entity)
     instance = get_object_or_404(_delete_queryset(request.user, entity, config), pk=pk)
@@ -4281,7 +4276,9 @@ def entity_bulk_delete(request, entity):
         return unavailable
     model = config["model"]
     return_to = _delete_return_to(request, entity)
-    if not config.get("deletable", True) or not _can(request.user, "delete", model, entity):
+    if not _config_capability(config, "deletable", request) or not _can(
+        request.user, "delete", model, entity
+    ):
         messages.error(request, "These records cannot be deleted or you do not have permission.")
         return redirect(return_to)
 
@@ -4438,6 +4435,36 @@ def employee_document_attachment(request, pk):
 
 @require_GET
 @login_required
+def employee_lifecycle_task_attachment(request, pk):
+    if not _can(request.user, "view", EmployeeLifecycleTask, "employee-lifecycle-tasks"):
+        raise Http404("Attachment not found.")
+    queryset = _scope_queryset(
+        request.user,
+        "employee-lifecycle-tasks",
+        EmployeeLifecycleTask.objects.only(
+            "id",
+            "onboarding_id",
+            "offboarding_id",
+            "responsible_user_id",
+            "attachment_name",
+            "attachment_content_type",
+            "attachment_content",
+        ),
+    )
+    task = get_object_or_404(queryset, pk=pk)
+    if not task.attachment_name or not task.attachment_content:
+        raise Http404("Attachment not found.")
+    response = HttpResponse(
+        bytes(task.attachment_content),
+        content_type=task.attachment_content_type or "application/octet-stream",
+    )
+    response["Content-Disposition"] = content_disposition_header(True, task.attachment_name)
+    response["X-Content-Type-Options"] = "nosniff"
+    return response
+
+
+@require_GET
+@login_required
 def document_pdf(request, entity, pk):
     config = _config(entity)
     unavailable = _unavailable_application(request, entity)
@@ -4534,6 +4561,17 @@ def rental_line_delete(request, pk):
 @login_required
 def document_action(request, entity, pk, action):
     config = _config(entity)
+
+    def return_to_record():
+        next_url = request.POST.get("next", "").strip()
+        if next_url and url_has_allowed_host_and_scheme(
+            next_url,
+            allowed_hosts={request.get_host()},
+            require_https=request.is_secure(),
+        ):
+            return redirect(next_url)
+        return redirect("entity_edit", entity=entity, pk=pk)
+
     unavailable = _unavailable_application(request, entity)
     if unavailable:
         return unavailable
@@ -4553,7 +4591,6 @@ def document_action(request, entity, pk, action):
         # checklists, or contract state; the generic approval adapter must not
         # bypass their workflow authorization.
         local_workflow_entities = {
-            "attendance-change-requests",
             "leave-requests",
             "career-transition-requests",
         }
@@ -4601,39 +4638,7 @@ def document_action(request, entity, pk, action):
         approval_advanced = False
         workflow_audit_details = {}
         with transaction.atomic():
-            if entity == "raw-attendance":
-                locked = get_object_or_404(
-                    scoped_queryset.select_for_update().select_related("employee"), pk=pk
-                )
-                if locked.approval_status != current_status:
-                    updated = 0
-                else:
-                    try:
-                        locked = transition_raw_attendance(
-                            locked,
-                            action,
-                            request.user,
-                            reason=request.POST.get("reason", ""),
-                        )
-                    except ValidationError as exc:
-                        messages.error(request, "; ".join(exc.messages))
-                        return redirect("entity_edit", entity=entity, pk=pk)
-                    instance = locked
-                    actual_status = locked.approval_status
-                    updated = 1
-            elif entity == "attendance-change-requests":
-                locked = get_object_or_404(scoped_queryset.select_for_update(), pk=pk)
-                if locked.status != current_status:
-                    updated = 0
-                else:
-                    try:
-                        transition_attendance_change_request(locked, action, request.user)
-                    except ValidationError as exc:
-                        messages.error(request, "; ".join(exc.messages))
-                        return redirect("entity_edit", entity=entity, pk=pk)
-                    instance = locked
-                    updated = 1
-            elif entity == "leave-requests":
+            if entity == "leave-requests":
                 try:
                     instance = transition_leave_request(
                         instance, action, request.user, reason=request.POST.get("reason", "")
@@ -4818,10 +4823,18 @@ def document_action(request, entity, pk, action):
                             argument: request.POST.get(field_name)
                             for argument, field_name in definition.get("request_fields", {}).items()
                         }
+                        request_kwargs.update(
+                            {
+                                argument: request.FILES.get(field_name)
+                                for argument, field_name in definition.get(
+                                    "request_file_fields", {}
+                                ).items()
+                            }
+                        )
                         instance = workflow_handler(locked, request.user, **request_kwargs)
                     except ValidationError as exc:
                         messages.error(request, "; ".join(exc.messages))
-                        return redirect("entity_edit", entity=entity, pk=pk)
+                        return return_to_record()
                     actual_status = getattr(instance, workflow_field, definition["to"])
                     updated = 1
             elif definition.get("service_controls_state") and model._meta.app_label in {
@@ -4872,13 +4885,15 @@ def document_action(request, entity, pk, action):
                         entity=entity,
                         record_id=instance.pk,
                         action=action,
-                        previous_status=(
-                            "unprocessed" if entity == "raw-attendance" and action == "process"
-                            else current_status or ""
+                        previous_status=getattr(
+                            instance,
+                            "_workflow_audit_previous_status",
+                            current_status or "",
                         ),
-                        new_status=(
-                            "processed" if entity == "raw-attendance" and action == "process"
-                            else actual_status
+                        new_status=getattr(
+                            instance,
+                            "_workflow_audit_new_status",
+                            actual_status,
                         ),
                         actor=request.user,
                         details=getattr(instance, "_workflow_audit_details", {}),
@@ -4891,8 +4906,8 @@ def document_action(request, entity, pk, action):
                 )
         if updated != 1:
             messages.error(request, "The record changed while this action was running. Please review it again.")
-        elif entity == "raw-attendance" and action == "process":
-            messages.success(request, "Raw punches processed into one daily attendance record.")
+        elif definition.get("success_message"):
+            messages.success(request, definition["success_message"])
         elif approval_advanced:
             messages.success(request, "Approval recorded and advanced to the next level.")
         elif actual_status is None and definition["to"] is None:
@@ -4904,7 +4919,7 @@ def document_action(request, entity, pk, action):
             messages.error(request, f"{config['singular']} finished in {str(actual_status).replace('_', ' ').title()}; review the validation details.")
         else:
             messages.success(request, f"{config['singular']} moved to {str(actual_status).replace('_', ' ').title()}.")
-        return redirect("entity_edit", entity=entity, pk=pk)
+        return return_to_record()
     model = config["model"]
     if not _can(request.user, "change", model, entity):
         messages.error(request, "You do not have permission to update this document.")

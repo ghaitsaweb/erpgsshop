@@ -84,7 +84,6 @@ def uses_approval_engine(target):
         "gsshop_hr.employeechangerequest",
         "gsshop_hr.attendancechangerequest",
         "gsshop_hr.careertransitionrequest",
-        "gsshop_hr.employmentcontract",
         *GENERIC_HR_TARGETS,
     }
 
@@ -135,10 +134,6 @@ def apply_approval_submit(target, actor):
         from modules.hr.career_transitions import transition_career_request
 
         return transition_career_request(target, "submit", actor)
-    if label == "gsshop_hr.employmentcontract":
-        from modules.hr.contracts import transition_employment_contract
-
-        return transition_employment_contract(target, "submit", actor)
     if label in GENERIC_HR_TARGETS:
         return _generic_transition(target, "submit", actor)
     raise ValidationError("This approval target has no registered submit adapter.")
@@ -166,10 +161,6 @@ def apply_approval_lifecycle(target, action, actor, reason=""):
         from modules.hr.career_transitions import transition_career_request
 
         return transition_career_request(target, action, actor)
-    if label == "gsshop_hr.employmentcontract":
-        from modules.hr.contracts import transition_employment_contract
-
-        return transition_employment_contract(target, action, actor)
     if label in GENERIC_HR_TARGETS:
         return _generic_transition(target, action, actor)
     raise ValidationError("This approval target has no registered lifecycle adapter.")
@@ -198,10 +189,6 @@ def apply_approval_result(target, action, actor, reason=""):
         from modules.hr.career_transitions import transition_career_request
 
         return transition_career_request(target, action, actor)
-    if label == "gsshop_hr.employmentcontract":
-        from modules.hr.contracts import transition_employment_contract
-
-        return transition_employment_contract(target, "activate" if action == "approve" else "reject", actor)
     if label in GENERIC_HR_TARGETS:
         return _generic_transition(target, action, actor)
     raise ValidationError("This approval target has no registered result adapter.")

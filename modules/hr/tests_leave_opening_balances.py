@@ -10,7 +10,7 @@ from core.models import Company, Employee
 
 from .leave_opening_balances import finalize_leave_opening_balance
 from .leave_requests import transition_leave_request
-from .models import EmploymentContract, LeaveAllocation, LeaveBucket, LeaveMovement, LeaveOpeningBalance, LeaveRequest, LeaveType
+from .models import ContractType, EmploymentContract, LeaveAllocation, LeaveBucket, LeaveMovement, LeaveOpeningBalance, LeaveRequest, LeaveType
 
 
 @override_settings(
@@ -27,6 +27,9 @@ class LeaveOpeningBalanceTests(TestCase):
         self.client.force_login(self.manager)
         self.company = Company.objects.create(code="OBA", name="Opening Company")
         self.other_company = Company.objects.create(code="OBB", name="Other Opening Company")
+        self.contract_type = ContractType.objects.create(
+            company=self.company, code="permanent", name="Permanent"
+        )
         self.employee = Employee.objects.create(company=self.company, employee_id="OB-1", name="Opening Employee")
         self.leave_type = LeaveType.objects.create(
             company=self.company, code="AL", name="Annual Leave", day_count_by=LeaveType.DayCountBy.CALENDAR_DAY
@@ -60,7 +63,7 @@ class LeaveOpeningBalanceTests(TestCase):
         EmploymentContract.objects.create(
             employee=self.employee,
             number="OB-CONTRACT",
-            contract_type=EmploymentContract.ContractType.PERMANENT,
+            contract_type=self.contract_type,
             start_date=self.today,
             base_salary=Decimal("5000000"),
             status=EmploymentContract.Status.ACTIVE,

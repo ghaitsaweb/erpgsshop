@@ -7,6 +7,7 @@ Django groups, permissions, and querysets rather than HMX implementation code.
 from functools import lru_cache
 
 from django.db.models import Q
+from django.db.models.expressions import RawSQL
 
 from core.models import Company, Employee
 
@@ -75,7 +76,9 @@ SELF_SERVICE_ENTITIES = {
     "attendance",
     "contracts",
     "leave-requests",
+    "leave-allocation-requests",
     "overtime",
+    "overtime-rules",
     "payslips",
     "employee-change-requests",
     "employee-change-request-lines",
@@ -132,6 +135,7 @@ SELF_SERVICE_ENTITIES = {
 SELF_MUTABLE_ENTITIES = {
     "raw-attendance",
     "leave-requests",
+    "leave-allocation-requests",
     "overtime",
     "employee-change-requests",
     "employee-change-request-lines",
@@ -159,6 +163,7 @@ HR_SCOPED_ENTITIES = {
     "departments",
     "contracts",
     "leave-requests",
+    "leave-allocation-requests",
     "overtime",
     "payslips",
     "candidates",
@@ -240,6 +245,8 @@ HR_SCOPED_ENTITIES = {
     "live-tracking-sessions",
     "attendance-recomputes",
     "leave-structures",
+    "leave-structure-lines",
+    "employee-leave-structure-assignments",
     "leave-opening-balances",
     "leave-movements",
     "leave-buckets",
@@ -328,6 +335,27 @@ def can_hr_entity_action(user, entity, action):
 
 def can_hr_workflow_action(user, entity, action, instance):
     """Separate requester transitions from approval authority."""
+    if entity == "leave-requests" and action == "request_revision":
+        if user.is_superuser or _group_names(user) & FULL_HR_GROUPS:
+            return True
+        if HR_SUPERVISOR in _group_names(user) and hasattr(instance, "employee_id"):
+            return Employee.objects.filter(pk=instance.employee_id, supervisor__user=user).exists()
+        return False
+    if entity == "overtime":
+        if user.is_superuser:
+            return True
+        groups = _group_names(user)
+        if groups & FULL_HR_GROUPS:
+            return True
+        employee_scope = accessible_employees(user, entity=entity)
+        covers_request = not instance.employees.exclude(pk__in=employee_scope.values("pk")).exists()
+        if not covers_request:
+            return False
+        if action in {"approve", "reject", "recompute", "done"}:
+            return HR_SUPERVISOR in groups
+        if action in {"confirm", "cancel"}:
+            return bool(groups & {HR_SUPERVISOR, HR_USER})
+        return False
     if entity == "employee-lifecycle-tasks":
         process = instance.onboarding or instance.offboarding
         if process is None:
@@ -385,7 +413,20 @@ def accessible_employees(user, entity=None):
     if entity in CAREER_ENTITIES and groups & {CAREER_ADMIN, CAREER_MANAGER}:
         return base.filter(company_id__in=company_ids)
     if HR_SUPERVISOR in groups or CAREER_SUPERVISOR in groups:
-        return base.filter(Q(user=user) | Q(supervisor__user=user)).distinct()
+        managed_ids = RawSQL(
+            """
+            WITH RECURSIVE managed(id) AS (
+                SELECT id FROM core_employee WHERE user_id = %s
+                UNION
+                SELECT employee.id
+                FROM core_employee employee
+                JOIN managed manager ON employee.supervisor_id = manager.id
+            )
+            SELECT id FROM managed
+            """,
+            (user.pk,),
+        )
+        return base.filter(pk__in=managed_ids)
     return base.filter(user=user)
 
 

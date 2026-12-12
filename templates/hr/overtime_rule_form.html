@@ -1,0 +1,113 @@
+{% extends "base.html" %}
+{% load static %}
+{% block title %}{{ mode }} Overtime Rule · ERP GSSHOP{% endblock %}
+{% block page_title %}{{ mode }} Overtime Rule{% endblock %}
+{% block content %}
+  <form id="overtime-rule-form" method="post" data-overtime-rule-form>
+    {% csrf_token %}
+    <section class="panel form-panel" data-dev-object data-dev-entity="{{ developer_meta.entity }}" data-dev-model="{{ developer_meta.model }}" data-dev-table="{{ developer_meta.table }}" data-dev-object-id="{{ developer_meta.object_id }}">
+      <header class="form-commandbar" data-record-commandbar>
+        <span>{{ mode }} Overtime Rule</span>
+        <div class="form-command-actions">
+          {% include "core/_record_navigator.html" %}
+          <a class="btn btn-secondary" href="{% url 'entity_list' entity %}">Cancel</a>
+          {% if mode != 'View' %}
+            {% if object %}
+              <button class="btn btn-secondary" type="submit" name="command" value="{% if object.active %}archive{% else %}restore{% endif %}" formnovalidate>{% if object.active %}Archive{% else %}Restore{% endif %}</button>
+            {% endif %}
+            <button class="btn btn-primary" type="submit">Save Overtime Rule</button>
+          {% endif %}
+        </div>
+      </header>
+      {% if form.non_field_errors %}<div class="message error">{{ form.non_field_errors }}</div>{% endif %}
+      <div class="standard-detail-grid overtime-rule-basics">
+        <section class="standard-detail-section">
+          <h3>Basic Information</h3>
+          <div class="form-grid">
+            {% for field in form %}
+              {% if field.name == 'name' or field.name == 'code' or field.name == 'company' or field.name == 'minimum_time' or field.name == 'compensation_method' %}
+                <div class="field {% if field.field.widget.input_type == 'checkbox' %}field-checkbox{% endif %}">
+                  <label for="{{ field.id_for_label }}">{{ field.label }}{% if field.field.required %}<span class="required">*</span>{% endif %}</label>
+                  {{ field }}
+                  {% if field.help_text %}<small>{{ field.help_text }}</small>{% endif %}
+                  {% for error in field.errors %}<p class="field-error">{{ error }}</p>{% endfor %}
+                </div>
+              {% endif %}
+            {% endfor %}
+          </div>
+        </section>
+        <section class="standard-detail-section">
+          <h3>Optional Features</h3>
+          <div class="form-grid">
+            {% for field in form %}
+              {% if field.name == 'use_overtime_rounding' or field.name == 'use_overtime_break' or field.name == 'deduct_break_from_ot' or field.name == 'use_overtime_meal' or field.name == 'use_ot_limitation' %}
+                <div class="field field-checkbox">
+                  <label for="{{ field.id_for_label }}">{{ field.label }}</label>{{ field }}
+                  {% for error in field.errors %}<p class="field-error">{{ error }}</p>{% endfor %}
+                </div>
+              {% endif %}
+            {% endfor %}
+          </div>
+        </section>
+      </div>
+
+      <section class="panel overtime-rule-section" data-policy-kind="limits">
+        <header class="panel-head"><div><p class="eyebrow">Optional feature</p><h2>Overtime Limitation</h2></div></header>
+        <div class="form-grid">
+          {% for field in form %}
+            {% if field.name == 'ot_max_daily' or field.name == 'ot_max_weekly' or field.name == 'ot_max_monthly' %}
+              <div class="field"><label for="{{ field.id_for_label }}">{{ field.label }}</label>{{ field }}{% for error in field.errors %}<p class="field-error">{{ error }}</p>{% endfor %}</div>
+            {% endif %}
+          {% endfor %}
+        </div>
+      </section>
+
+      {% include "hr/_overtime_rule_formset.html" with formset=fixed_formset title="Fixed Compensation" description="Amount paid per configured interval for each day type." policy_kind="fixed_compensation" %}
+      {% include "hr/_overtime_rule_formset.html" with formset=flat_formset title="Flat Rate" description="Amount paid once per overtime line for each day type." policy_kind="flat_rate" %}
+      {% include "hr/_overtime_rule_formset.html" with formset=rate_formset title="Rate Tiers" description="Cumulative upper-hour tiers and multipliers by day type." policy_kind="rate_based" %}
+      {% include "hr/_overtime_rule_formset.html" with formset=rounding_formset title="Overtime Rounding" description="Minute ranges mapped to a rounded fraction of an hour." policy_kind="rounding" %}
+      {% include "hr/_overtime_rule_formset.html" with formset=break_formset title="Overtime Break" description="The highest eligible threshold supplies the policy break." policy_kind="break" %}
+      {% include "hr/_overtime_rule_formset.html" with formset=meal_formset title="Overtime Meal" description="Meal allowance may increase at higher overtime thresholds." policy_kind="meal" %}
+    </section>
+  </form>
+  <script>
+    (() => {
+      const root = document.querySelector('[data-overtime-rule-form]');
+      if (!root) return;
+      const limit = Number('{{ detail_limit|default:100 }}');
+      root.querySelectorAll('[data-formset]').forEach((section) => {
+        const prefix = section.dataset.formsetPrefix;
+        const total = section.querySelector(`#id_${prefix}-TOTAL_FORMS`);
+        const body = section.querySelector('[data-formset-body]');
+        const template = section.querySelector('[data-empty-form]');
+        const button = section.querySelector('[data-add-form]');
+        button?.addEventListener('click', () => {
+          const index = Number(total.value);
+          if (index >= limit) return;
+          body.insertAdjacentHTML('beforeend', template.innerHTML.replaceAll('__prefix__', String(index)));
+          total.value = String(index + 1);
+        });
+      });
+
+      const method = root.querySelector('#id_compensation_method');
+      const toggles = {
+        rounding: root.querySelector('#id_use_overtime_rounding'),
+        break: root.querySelector('#id_use_overtime_break'),
+        meal: root.querySelector('#id_use_overtime_meal'),
+        limits: root.querySelector('#id_use_ot_limitation'),
+      };
+      const refresh = () => {
+        root.querySelectorAll('[data-policy-kind]').forEach((section) => {
+          const kind = section.dataset.policyKind;
+          const visible = ['rate_based', 'fixed_compensation', 'flat_rate'].includes(kind)
+            ? method?.value === kind
+            : Boolean(toggles[kind]?.checked);
+          section.hidden = !visible;
+        });
+      };
+      method?.addEventListener('change', refresh);
+      Object.values(toggles).forEach((toggle) => toggle?.addEventListener('change', refresh));
+      refresh();
+    })();
+  </script>
+{% endblock %}

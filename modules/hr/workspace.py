@@ -1,6 +1,11 @@
 """Module-owned HR workspace contributions."""
 
-from modules.apphub.workspaces import register_workspace_contribution, register_workspace_group
+from modules.apphub.workspaces import (
+    register_workspace_contribution,
+    register_workspace_entities,
+    register_workspace_feature,
+    register_workspace_group,
+)
 
 
 SELF_SERVICE_GROUPS = ["HR User", "HR Supervisor"]
@@ -12,6 +17,7 @@ ATTENDANCE_MANAGEMENT_GROUPS = [
 ]
 ATTENDANCE_CONFIGURATION_GROUPS = ["HR Super User", "HR Administrator", "HR Manager"]
 LIFECYCLE_REPORTING_GROUPS = ["HR Super User", "HR Administrator", "HR Manager"]
+LEAVE_MANAGEMENT_GROUPS = ["HR Super User", "HR Administrator", "HR Manager", "HR Supervisor"]
 
 
 LIFECYCLE_MENU_ITEMS = [
@@ -106,6 +112,36 @@ ATTENDANCE_MENU_ITEMS = [
 ]
 
 
+LEAVE_MENU_ITEMS = [
+    {"label": "My Leave", "children": [
+        {"label": "My Leave Request", "url": "/app/leave-requests/?scope=mine", "permission_entity": "leave-requests"},
+        {"label": "My Allocation Request", "url": "/app/leave-allocation-requests/?scope=mine", "permission_entity": "leave-allocation-requests"},
+        {"label": "My Leave Balance", "feature": "my-leave-balance"},
+    ]},
+    {"label": "Manage Leave", "children": [
+        {"label": "Leave Request", "entity": "leave-requests", "required_groups": LEAVE_MANAGEMENT_GROUPS},
+        {"label": "Bulk Leave", "entity": "leave-bulk-operations", "required_groups": ATTENDANCE_CONFIGURATION_GROUPS},
+        {"label": "Leave Allocation", "entity": "leave-allocation-requests", "required_groups": LEAVE_MANAGEMENT_GROUPS},
+        {"label": "Allocation Ledger", "entity": "leave-allocations", "required_groups": ATTENDANCE_CONFIGURATION_GROUPS},
+        {"label": "Generate Allocations", "feature": "leave-allocation-generation", "required_groups": ATTENDANCE_CONFIGURATION_GROUPS},
+        {"label": "Leave Opening Balance", "entity": "leave-opening-balances", "required_groups": ATTENDANCE_CONFIGURATION_GROUPS},
+        {"label": "Leave Encashment Requests", "entity": "leave-encashments", "required_groups": LEAVE_MANAGEMENT_GROUPS},
+    ]},
+    {"label": "Reporting", "children": [
+        {"label": "Leave Balance", "feature": "leave-balance", "required_groups": LEAVE_MANAGEMENT_GROUPS},
+        {"label": "Leave Count", "feature": "leave-count", "required_groups": LEAVE_MANAGEMENT_GROUPS},
+        {"label": "Leave Movement", "feature": "leave-movement", "required_groups": LEAVE_MANAGEMENT_GROUPS},
+        {"label": "Leave Analysis", "feature": "leave-analysis", "required_groups": LEAVE_MANAGEMENT_GROUPS},
+    ]},
+    {"label": "Configuration", "children": [
+        {"label": "Leave Types", "entity": "leave-types", "required_groups": ATTENDANCE_CONFIGURATION_GROUPS},
+        {"label": "Leave Structure", "entity": "leave-structures", "required_groups": ATTENDANCE_CONFIGURATION_GROUPS},
+        {"label": "Leave Structure Lines", "entity": "leave-structure-lines", "required_groups": ATTENDANCE_CONFIGURATION_GROUPS},
+        {"label": "Employee Leave Structure Assignments", "entity": "employee-leave-structure-assignments", "required_groups": ATTENDANCE_CONFIGURATION_GROUPS},
+    ]},
+]
+
+
 def register_hr_lifecycle_workspace():
     register_workspace_group(
         "hr",
@@ -139,3 +175,39 @@ def register_hr_attendance_workspace():
             {"entity": "attendance-change-request-lines", "label": "Attendance Correction Lines"},
         ],
     )
+
+
+def register_hr_leave_workspace():
+    register_workspace_group(
+        "hr",
+        group_label="Leave",
+        group_icon="L",
+        items=LEAVE_MENU_ITEMS,
+        replace=True,
+        after="Attendance",
+    )
+    register_workspace_entities(
+        "hr",
+        [
+            "leave-requests", "leave-types", "leave-blackout-periods", "leave-allocations",
+            "leave-structures", "leave-structure-lines", "employee-leave-structure-assignments",
+            "leave-opening-balances", "leave-movements", "leave-buckets",
+            "leave-bucket-consumptions", "leave-encashments", "leave-encashment-buckets",
+            "leave-bulk-operations", "leave-allocation-requests",
+        ],
+        labels={"leave-requests": "Leave Request", "leave-types": "Leave Types", "leave-allocations": "Leave Allocation"},
+    )
+    for slug, title in (("leave-dashboard", "Leave Dashboard"), ("leave-reporting", "Leave Reporting")):
+        register_workspace_feature(
+            "hr",
+            slug,
+            {
+                "slug": slug,
+                "title": title,
+                "group": "Leave",
+                "required_groups": (),
+                "allowed_methods": ("GET", "POST"),
+                "description": f"{title} for records in your permitted HR scope.",
+                "group_items": (),
+            },
+        )

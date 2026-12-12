@@ -25,11 +25,6 @@ urlpatterns = [
         name="contract_attachment_download",
     ),
     path(
-        "app/leave-requests/<int:pk>/attachment/",
-        views.leave_request_attachment,
-        name="leave_request_attachment",
-    ),
-    path(
         "app/employee-documents/<int:pk>/attachment/",
         views.employee_document_attachment,
         name="employee_document_attachment",

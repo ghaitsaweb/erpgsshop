@@ -1,0 +1,48 @@
+<section class="panel overtime-rule-section" data-formset data-formset-prefix="{{ formset.prefix }}"{% if policy_kind %} data-policy-kind="{{ policy_kind }}"{% endif %}>
+  <header class="panel-head">
+    <div><p class="eyebrow">Overtime policy</p><h2>{{ title }}</h2>{% if description %}<p>{{ description }}</p>{% endif %}</div>
+    {% if mode != 'View' %}<button class="btn btn-secondary btn-sm" type="button" data-add-form>Add row</button>{% endif %}
+  </header>
+  {% if policy_kind == 'fixed_compensation' %}
+    <div class="form-grid">
+      <div class="field">
+        <label for="{{ form.compensation_interval.id_for_label }}">{{ form.compensation_interval.label }}</label>
+        {{ form.compensation_interval }}
+        {% if form.compensation_interval.help_text %}<small>{{ form.compensation_interval.help_text }}</small>{% endif %}
+        {% for error in form.compensation_interval.errors %}<p class="field-error">{{ error }}</p>{% endfor %}
+      </div>
+    </div>
+  {% endif %}
+  {{ formset.management_form }}
+  {% if formset.non_form_errors %}<div class="message error">{{ formset.non_form_errors }}</div>{% endif %}
+  <div class="table-wrap">
+    <table class="line-table">
+      <thead><tr>{% for field in formset.empty_form.visible_fields %}<th>{% if field.name == 'DELETE' %}Remove{% else %}{{ field.label }}{% endif %}</th>{% endfor %}</tr></thead>
+      <tbody data-formset-body>
+        {% for detail_form in formset.forms %}
+          <tr data-form-row>
+            {% for hidden in detail_form.hidden_fields %}{{ hidden }}{% endfor %}
+            {% for field in detail_form.visible_fields %}
+              <td class="{% if field.name == 'DELETE' %}field-checkbox{% endif %}">
+                {{ field }}
+                {% if field.help_text %}<small>{{ field.help_text }}</small>{% endif %}
+                {% for error in field.errors %}<p class="field-error">{{ error }}</p>{% endfor %}
+              </td>
+            {% endfor %}
+            {% if detail_form.non_field_errors %}<td class="field-error">{{ detail_form.non_field_errors }}</td>{% endif %}
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% if mode != 'View' %}
+    <template data-empty-form>
+      <tr data-form-row>
+        {% for hidden in formset.empty_form.hidden_fields %}{{ hidden }}{% endfor %}
+        {% for field in formset.empty_form.visible_fields %}
+          <td class="{% if field.name == 'DELETE' %}field-checkbox{% endif %}">{{ field }}{% if field.help_text %}<small>{{ field.help_text }}</small>{% endif %}</td>
+        {% endfor %}
+      </tr>
+    </template>
+  {% endif %}
+</section>

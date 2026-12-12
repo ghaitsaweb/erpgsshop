@@ -4,9 +4,34 @@ from core.pivots import register_pivot_definition
 
 
 LIFECYCLE_ANALYSIS_PIVOT = "hr.onboarding_offboarding_analysis"
+ATTENDANCE_ANALYSIS_PIVOT = "hr.attendance_analysis"
 
 
 def register_hr_pivots():
+    register_pivot_definition(
+        ATTENDANCE_ANALYSIS_PIVOT,
+        {
+            "title": "Attendance Analysis",
+            "description": "Analyze employee attendance signals and worked hours by period.",
+            "icon": "A",
+            "dimensions": [
+                {"key": "employee", "label": "Employee"},
+            ],
+            "measures": [
+                {"key": "present", "label": "Present", "format": "integer"},
+                {"key": "absence", "label": "Absence", "format": "integer"},
+                {"key": "late", "label": "Late", "format": "integer"},
+                {"key": "worked_hours", "label": "Work Hour"},
+            ],
+            "defaults": {
+                "rows": ("employee",),
+                "column": "month",
+                "measures": ("present", "absence", "late", "worked_hours"),
+            },
+            "filter_template": "hr/_attendance_analysis_filters.html",
+        },
+        extends="core.periodic",
+    )
     register_pivot_definition(
         LIFECYCLE_ANALYSIS_PIVOT,
         {

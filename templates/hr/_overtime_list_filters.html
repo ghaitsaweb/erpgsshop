@@ -1,0 +1,18 @@
+<div class="list-filter-row">
+  <label>Type
+    <select name="overtime_type" onchange="this.form.submit()">
+      <option value="">All</option>
+      <option value="planned" {% if request.GET.overtime_type == 'planned' %}selected{% endif %}>Planned</option>
+      <option value="direct" {% if request.GET.overtime_type == 'direct' %}selected{% endif %}>Direct</option>
+    </select>
+  </label>
+  <label>Group By
+    <select name="group" onchange="this.form.submit()">
+      <option value="">None</option>
+      <option value="employee" {% if request.GET.group == 'employee' %}selected{% endif %}>Employee</option>
+      <option value="department" {% if request.GET.group == 'department' %}selected{% endif %}>Department</option>
+      <option value="type" {% if request.GET.group == 'type' %}selected{% endif %}>Type</option>
+      <option value="status" {% if request.GET.group == 'status' %}selected{% endif %}>Status</option>
+    </select>
+  </label>
+</div>

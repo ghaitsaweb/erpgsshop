@@ -1,0 +1,138 @@
+{% extends "base.html" %}
+{% block title %}{{ mode }} Overtime · ERP GSSHOP{% endblock %}
+{% block page_title %}{{ mode }} Overtime{% endblock %}
+{% block content %}
+<form method="post" id="overtime-form" data-overtime-form>
+  {% csrf_token %}
+  <section class="panel form-panel" data-dev-object data-dev-entity="{{ developer_meta.entity }}" data-dev-model="{{ developer_meta.model }}" data-dev-table="{{ developer_meta.table }}" data-dev-object-id="{{ developer_meta.object_id }}">
+    <header class="form-commandbar" data-record-commandbar>
+      <div>
+        <strong>{% if object %}{{ object.reference }}{% else %}New Overtime{% endif %}</strong>
+        {% if object %}<span class="status-badge status-{{ object.status }}">{{ object.get_status_display }}</span>{% endif %}
+      </div>
+      <div class="form-command-actions">
+        {% include "core/_record_navigator.html" %}
+        <a class="btn btn-secondary" href="{% url 'entity_list' entity %}">Back</a>
+        {% if mode != 'View' %}<button class="btn btn-secondary" name="command" value="save" type="submit">Save</button>{% endif %}
+        {% for action in workflow_actions %}
+          <button class="btn {% if action.primary %}btn-primary{% else %}btn-secondary{% endif %}" name="command" value="{{ action.key }}" type="submit">{{ action.label }}</button>
+        {% endfor %}
+      </div>
+    </header>
+
+    {% if form.non_field_errors %}<div class="message error">{{ form.non_field_errors }}</div>{% endif %}
+    {% if line_formset.non_form_errors %}<div class="message error">{{ line_formset.non_form_errors }}</div>{% endif %}
+
+    <div class="standard-detail-grid">
+      <section class="standard-detail-section">
+        <h3>Overtime Request</h3>
+        <div class="form-grid">
+          {% for field in form %}
+            {% if field.name == 'employees' or field.name == 'overtime_type' or field.name == 'reason' %}
+              <div class="field">
+                <label for="{{ field.id_for_label }}">{{ field.label }}{% if field.field.required %}<span class="required">*</span>{% endif %}</label>
+                {{ field }}{% if field.help_text %}<small>{{ field.help_text }}</small>{% endif %}
+                {% for error in field.errors %}<p class="field-error">{{ error }}</p>{% endfor %}
+              </div>
+            {% endif %}
+          {% endfor %}
+          {% if object %}
+            <div class="field"><label>Primary Employee</label><input value="{{ object.employee }}" disabled></div>
+            <div class="field"><label>Requested By</label><input value="{{ object.request_by|default:'-' }}" disabled></div>
+            <div class="field"><label>Company</label><input value="{{ object.company }}" disabled></div>
+            <div class="field"><label>Applied To</label><input value="{{ object.get_applied_to_display }}" disabled></div>
+            <div class="field"><label>Overtime Rule</label><input value="{{ object.overtime_rule|default:'-' }}" disabled></div>
+          {% endif %}
+        </div>
+      </section>
+      <section class="standard-detail-section">
+        <h3>Planned</h3>
+        <div class="form-grid">
+          {% for field in form %}
+            {% if field.name == 'date_from' or field.name == 'date_to' or field.name == 'planned_start' or field.name == 'planned_end' %}
+              <div class="field"><label for="{{ field.id_for_label }}">{{ field.label }}{% if field.field.required %}<span class="required">*</span>{% endif %}</label>{{ field }}{% for error in field.errors %}<p class="field-error">{{ error }}</p>{% endfor %}</div>
+            {% endif %}
+          {% endfor %}
+          {% if object %}<div class="field"><label>Planned Hours</label><input value="{{ object.planned_hours }}" disabled></div>{% endif %}
+        </div>
+      </section>
+      {% if object %}
+      <section class="standard-detail-section">
+        <h3>Actual & Summary</h3>
+        <div class="form-grid">
+          {% for field in form %}{% if field.name == 'actual_reason' %}<div class="field"><label for="{{ field.id_for_label }}">{{ field.label }}</label>{{ field }}{% for error in field.errors %}<p class="field-error">{{ error }}</p>{% endfor %}</div>{% endif %}{% endfor %}
+          <div class="field"><label>Actual Hours</label><input value="{{ object.actual_hours }}" disabled></div>
+          <div class="field"><label>Total Coefficient Hours</label><input value="{{ object.total_coefficient_hours }}" disabled></div>
+          <div class="field"><label>Total Overtime Fee</label><input value="{{ object.total_overtime_fee }}" disabled></div>
+        </div>
+      </section>
+      {% endif %}
+    </div>
+
+    {% if object %}
+    <section class="panel">
+      <header class="panel-head"><div><p class="eyebrow">Timeline</p><h2>Overtime Lines</h2></div></header>
+      {{ line_formset.management_form }}
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead><tr><th>Employee</th><th>Date</th><th>Day Type</th><th>Reason</th><th>Planned Start</th><th>Planned End</th><th>Planned Hours</th><th>Actual Start</th><th>Actual End</th><th>Break</th><th>Actual Hours</th><th>Coefficient</th><th>Fee</th>{% if object.status == 'draft' %}<th></th>{% endif %}</tr></thead>
+          <tbody data-overtime-lines>
+          {% for line_form in line_formset %}
+            <tr data-overtime-line>
+              {{ line_form.id }}{{ line_form.employee }}
+              <td data-employee-label>{{ line_form.instance.employee|default:'New split period' }}</td>
+              <td>{{ line_form.date }}{% for error in line_form.date.errors %}<p class="field-error">{{ error }}</p>{% endfor %}</td>
+              <td>{{ line_form.day_type }}</td><td>{{ line_form.overtime_reason }}</td>
+              <td>{{ line_form.planned_start }}</td><td>{{ line_form.planned_end }}</td>
+              <td>{{ line_form.instance.planned_hours }}</td>
+              <td>{{ line_form.actual_start }}</td><td>{{ line_form.actual_end }}</td><td>{{ line_form.break_time }}</td>
+              <td>{{ line_form.instance.actual_hours }}</td><td>{{ line_form.instance.coefficient_hours }}</td><td>{{ line_form.instance.overtime_fee }}</td>
+              {% if object.status == 'draft' %}<td>{{ line_form.DELETE }}<button class="btn btn-secondary" type="button" data-split-line>Split</button></td>{% endif %}
+            </tr>
+            {% if line_form.non_field_errors %}<tr><td colspan="14" class="field-error">{{ line_form.non_field_errors }}</td></tr>{% endif %}
+          {% empty %}<tr><td colspan="14">Save the request to generate employee/date periods.</td></tr>{% endfor %}
+          </tbody>
+        </table>
+      </div>
+      <template data-empty-line>
+        <tr data-overtime-line>
+          {{ line_formset.empty_form.id }}{{ line_formset.empty_form.employee }}
+          <td data-employee-label>Split period</td><td>{{ line_formset.empty_form.date }}</td><td>{{ line_formset.empty_form.day_type }}</td><td>{{ line_formset.empty_form.overtime_reason }}</td><td>{{ line_formset.empty_form.planned_start }}</td><td>{{ line_formset.empty_form.planned_end }}</td><td>0</td><td>{{ line_formset.empty_form.actual_start }}</td><td>{{ line_formset.empty_form.actual_end }}</td><td>{{ line_formset.empty_form.break_time }}</td><td>0</td><td>0</td><td>0</td><td>{{ line_formset.empty_form.DELETE }}</td>
+        </tr>
+      </template>
+    </section>
+    {% endif %}
+
+    {% if workflow_actions %}
+      <section class="standard-detail-section"><h3>Workflow Note</h3><div class="field"><label for="rejection-reason">Reason (used when Rejecting)</label><textarea id="rejection-reason" name="rejection_reason" rows="2"></textarea></div></section>
+    {% endif %}
+    {% if workflow_audits %}
+      <section class="panel"><header class="panel-head"><div><p class="eyebrow">Logger</p><h2>Approval Lines</h2></div></header><div class="table-wrap"><table class="data-table"><thead><tr><th>Time</th><th>Actor</th><th>Action</th><th>From</th><th>To</th></tr></thead><tbody>{% for audit in workflow_audits %}<tr><td>{{ audit.occurred_at }}</td><td>{{ audit.actor }}</td><td>{{ audit.action }}</td><td>{{ audit.previous_status }}</td><td>{{ audit.new_status }}</td></tr>{% endfor %}</tbody></table></div></section>
+    {% endif %}
+  </section>
+</form>
+<script>
+(() => {
+  const root = document.querySelector('[data-overtime-form]');
+  if (!root) return;
+  const body = root.querySelector('[data-overtime-lines]');
+  const template = root.querySelector('[data-empty-line]');
+  const total = root.querySelector('#id_lines-TOTAL_FORMS');
+  body?.addEventListener('click', (event) => {
+    const button = event.target.closest('[data-split-line]');
+    if (!button || !template || !total) return;
+    const source = button.closest('[data-overtime-line]');
+    const index = Number(total.value);
+    body.insertAdjacentHTML('beforeend', template.innerHTML.replaceAll('__prefix__', String(index)));
+    const target = body.lastElementChild;
+    ['employee', 'date', 'day_type', 'overtime_reason'].forEach((name) => {
+      const from = source.querySelector(`[name$="-${name}"]`);
+      const to = target.querySelector(`[name$="-${name}"]`);
+      if (from && to) to.value = from.value;
+    });
+    target.querySelector('[data-employee-label]').textContent = source.querySelector('[data-employee-label]').textContent;
+    total.value = String(index + 1);
+  });
+})();
+</script>
+{% endblock %}

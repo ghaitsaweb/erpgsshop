@@ -148,31 +148,17 @@ from modules.hr.models import (
     ExpenseCycle,
     ExpenseLimitConsumption,
     ExpenseProduct,
-    HRSetting,
     HRWorkflowAudit,
     HRYear,
     JobClassification,
     JobExperienceLevel,
     JobPosition,
-    LeaveAllocation,
-    LeaveBlackoutPeriod,
-    LeaveBucket,
-    LeaveBucketConsumption,
-    LeaveEncashment,
-    LeaveEncashmentBucket,
-    LeaveMovement,
-    LeaveOpeningBalance,
-    LeaveRequest,
-    LeaveStructure,
-    LeaveType,
     LiveTrackingSession,
     LoanEligibilityAssignment,
     LoanInstallment,
     LoanPolicy,
     LoanRepayment,
     LoanType,
-    OvertimeRequest,
-    OvertimeRule,
     PayrollPeriod,
     PayrollReportTemplate,
     PayrollRun,
@@ -196,7 +182,6 @@ from modules.hr.models import (
     TravelRequest,
     WorkLocation,
     WorkingCalendar,
-    WorkPattern,
     WorkSchedule,
 )
 from modules.hr.cash_advances import save_cash_advance_lines, validate_cash_advance_lines
@@ -215,9 +200,6 @@ from modules.hr.change_requests import (
     transition_employee_change_request,
 )
 from modules.hr.career_transitions import transition_career_request
-from modules.hr.leave_requests import transition_leave_request
-from modules.hr.leave_encashments import transition_leave_encashment
-from modules.hr.leave_opening_balances import finalize_leave_opening_balance
 from modules.hr.payroll_runs import (
     check_payroll_run,
     post_generated_payroll_accrual,
@@ -225,13 +207,9 @@ from modules.hr.payroll_runs import (
     start_payroll_preview,
 )
 from modules.hr.payroll_payments import prepare_payroll_disbursement, post_payroll_disbursement
-from modules.hr.leave_buckets import current_allocation_availability
 from modules.hr.forms import (
     CareerTransitionRequestForm,
     EmployeeChangeRequestForm,
-    LeaveAllocationForm,
-    LeaveEncashmentForm,
-    LeaveRequestForm,
 )
 from modules.localization.models import DocumentSequence, LocalizationPack, PayrollParameter, TaxRule
 from modules.operations.models import (
@@ -330,18 +308,6 @@ APPROVAL_WORKFLOW = {
     "reject": {"label": "Reject", "from": ["submitted"], "to": "rejected"},
     "cancel": {"label": "Cancel", "from": ["draft", "submitted"], "to": "cancelled"},
     "reset": {"label": "Reset to Draft", "from": ["rejected", "cancelled"], "to": "draft"},
-}
-
-LEAVE_ENCASHMENT_WORKFLOW = {
-    "submit": {"label": "Submit", "from": ["draft"], "to": "submitted", "primary": True},
-    "approve": {"label": "Approve", "from": ["submitted"], "to": "approved", "primary": True},
-    "reject": {"label": "Refuse", "from": ["submitted"], "to": "rejected"},
-    "cancel": {"label": "Cancel", "from": ["draft", "submitted", "approved", "waiting_for_payroll"], "to": "cancelled"},
-    "assign-payroll": {"label": "Assign to Payroll", "from": ["approved"], "to": "waiting_for_payroll"},
-}
-
-LEAVE_OPENING_BALANCE_WORKFLOW = {
-    "finalize": {"label": "Finalize Opening Balance", "from": ["draft"], "to": "finalized", "primary": True},
 }
 
 PAYROLL_RUN_WORKFLOW = {
@@ -528,31 +494,6 @@ ENTITY_CONFIG = {
         "form_fields": ["company", "code", "name", "manager", "active"],
         "select_related": ["company", "manager"],
     },
-    "leave-requests": {
-        "model": LeaveRequest,
-        "title": "Leave Requests",
-        "singular": "Leave Request",
-        "columns": [("employee", "Employee"), ("leave_type", "Type"), ("start_date", "Start"), ("end_date", "End"), ("days", "Days"), ("attachment_name", "Evidence"), ("status", "Status")],
-        "search": ["employee__employee_id", "employee__name", "leave_type"],
-        "form": LeaveRequestForm,
-        "select_related": ["employee", "leave_type_record", "approver"],
-        "defer": ["attachment_content"],
-        "workflow": {
-            **{key: APPROVAL_WORKFLOW[key] for key in ("submit", "approve", "reject")},
-            "cancel": {"label": "Cancel", "from": ["draft", "submitted", "approved"], "to": "cancelled"},
-        },
-        "workflow_locked_statuses": {"submitted", "approved", "rejected", "cancelled"},
-    },
-    "overtime": {
-        "model": OvertimeRequest,
-        "title": "Overtime Requests",
-        "singular": "Overtime Request",
-        "columns": [("employee", "Employee"), ("overtime_date", "Date"), ("hours", "Hours"), ("status", "Status"), ("approver", "Approver")],
-        "search": ["employee__employee_id", "employee__name", "reason"],
-        "form_fields": ["employee", "overtime_date", "hours", "reason"],
-        "select_related": ["employee", "approver"],
-        "workflow": APPROVAL_WORKFLOW,
-    },
     "payslips": {
         "model": Payslip,
         "title": "Payslips",
@@ -629,7 +570,7 @@ ENTITY_CONFIG = {
         "singular": "Shift",
         "columns": [("code", "Code"), ("name", "Shift"), ("start_time", "Start"), ("end_time", "End"), ("break_minutes", "Break Minutes"), ("active", "Active")],
         "search": ["code", "name"],
-        "form_fields": ["company", "code", "name", "start_time", "end_time", "break_minutes", "active"],
+        "form_fields": ["company", "code", "name", "start_time", "end_time", "break_minutes", "minimum_working_hours", "active"],
         "select_related": ["company"],
     },
     "work-schedules": {
@@ -638,8 +579,8 @@ ENTITY_CONFIG = {
         "singular": "Work Schedule",
         "columns": [("code", "Code"), ("name", "Schedule"), ("shift", "Shift"), ("working_days", "Working Days"), ("hours_per_day", "Hours/Day"), ("active", "Active")],
         "search": ["code", "name", "shift__name", "working_days"],
-        "form_fields": ["company", "code", "name", "shift", "working_days", "hours_per_day", "active"],
-        "select_related": ["company", "shift"],
+        "form_fields": ["company", "code", "name", "shift", "overtime_rule", "working_days", "hours_per_day", "active"],
+        "select_related": ["company", "shift", "overtime_rule"],
     },
     "schedule-assignments": {
         "model": ScheduleAssignment,
@@ -649,45 +590,6 @@ ENTITY_CONFIG = {
         "search": ["employee__employee_id", "employee__name", "schedule__name"],
         "form_fields": ["employee", "schedule", "date_start", "date_end", "active"],
         "select_related": ["employee", "schedule"],
-    },
-    "leave-types": {
-        "model": LeaveType,
-        "title": "Leave Types",
-        "singular": "Leave Type",
-        "columns": [("code", "Code"), ("name", "Leave Type"), ("annual_entitlement", "Annual Entitlement"), ("paid", "Paid"), ("active", "Active")],
-        "search": ["code", "name"],
-        "form_fields": ["company", "code", "name", "annual_entitlement", "day_count_by", "eligible_gender", "min_tenure_value", "min_tenure_unit", "max_days_per_request", "max_consecutive_days", "cooling_period_days", "notice_flat_days", "allow_past_date", "max_past_days", "allow_leave_encashment", "max_encashment_days", "min_retained_balance", "allow_partial_encashment", "encashment_calculation_method", "flat_cash_amount", "paid", "requires_attachment", "attachment_trigger", "attachment_exceed_n_days", "max_file_size_mb", "active"],
-        "select_related": ["company"],
-    },
-    "leave-blackout-periods": {
-        "model": LeaveBlackoutPeriod,
-        "title": "Leave Blackout Periods",
-        "singular": "Leave Blackout Period",
-        "columns": [("leave_type", "Leave Type"), ("date_start", "Start"), ("date_end", "End"), ("reason", "Reason"), ("active", "Active")],
-        "search": ["leave_type__name", "leave_type__code", "reason"],
-        "form_fields": ["leave_type", "date_start", "date_end", "reason", "active"],
-        "select_related": ["leave_type", "leave_type__company"],
-    },
-    "leave-allocations": {
-        "model": LeaveAllocation,
-        "title": "Leave Allocations",
-        "singular": "Leave Allocation",
-        "columns": [("employee", "Employee"), ("leave_type", "Leave Type"), ("year", "Year"), ("allocated_days", "Allocated"), ("used_days", "Used"), ("balance_days", "Unconsumed"), ("available_days", "Available Today"), ("expires_on", "Expires"), ("status", "Status")],
-        "search": ["employee__employee_id", "employee__name", "leave_type__name"],
-        "form": LeaveAllocationForm,
-        "select_related": ["employee", "leave_type"],
-        "workflow": APPROVAL_WORKFLOW,
-        "workflow_locked_statuses": {"submitted", "approved", "rejected", "cancelled"},
-        "deletable": False,
-    },
-    "overtime-rules": {
-        "model": OvertimeRule,
-        "title": "Overtime Rules",
-        "singular": "Overtime Rule",
-        "columns": [("name", "Rule"), ("company", "Company"), ("weekday_multiplier", "Weekday"), ("weekend_multiplier", "Weekend"), ("maximum_hours", "Max Hours"), ("active", "Active")],
-        "search": ["name"],
-        "form_fields": ["company", "name", "weekday_multiplier", "weekend_multiplier", "maximum_hours", "minimum_minutes", "active"],
-        "select_related": ["company"],
     },
     "payroll-periods": {
         "model": PayrollPeriod,
@@ -767,20 +669,6 @@ ENTITY_CONFIG = {
         "columns": [("name", "Skill"), ("category", "Category"), ("company", "Company"), ("active", "Active")],
         "search": ["name", "category", "description"],
         "form_fields": ["company", "name", "category", "description", "active"],
-        "select_related": ["company"],
-    },
-    "hr-settings": {
-        "model": HRSetting,
-        "title": "HR Settings",
-        "singular": "HR Settings",
-        "columns": [("company", "Company"), ("standard_hours_per_day", "Hours/Day"), ("attendance_tolerance_minutes", "Tolerance Minutes"), ("leave_approval_levels", "Leave Levels"), ("payroll_currency", "Currency")],
-        "search": ["company__name", "payroll_currency"],
-        "form_fields": [
-            "company", "standard_hours_per_day", "attendance_tolerance_minutes",
-            "leave_approval_levels", "overtime_approval_required",
-            "use_face_recognition", "face_similarity_threshold",
-            "allow_out_of_radius_attendance", "payroll_currency",
-        ],
         "select_related": ["company"],
     },
     "loan-types": {
@@ -1274,15 +1162,6 @@ ENTITY_CONFIG.update(
             "form_fields": ["company", "code", "name", "timezone", "hours_per_week", "active"],
             "select_related": ["company"],
         },
-        "work-patterns": {
-            "model": WorkPattern,
-            "title": "Work Patterns",
-            "singular": "Work Pattern",
-            "columns": [("code", "Code"), ("name", "Pattern"), ("calendar", "Calendar"), ("cycle_days", "Cycle Days"), ("active", "Active")],
-            "search": ["code", "name", "calendar__name", "pattern"],
-            "form_fields": ["company", "calendar", "code", "name", "pattern", "cycle_days", "active"],
-            "select_related": ["company", "calendar"],
-        },
         "schedule-exchanges": {
             "model": ScheduleExchange,
             "title": "Schedule Exchanges",
@@ -1302,86 +1181,6 @@ ENTITY_CONFIG.update(
             "form_fields": ["employee", "started_at", "stopped_at", "last_latitude", "last_longitude", "notes"],
             "select_related": ["employee"],
             "workflow": LIVE_TRACKING_WORKFLOW,
-        },
-        "leave-structures": {
-            "model": LeaveStructure,
-            "title": "Leave Structures",
-            "singular": "Leave Structure",
-            "columns": [("name", "Structure"), ("leave_type", "Leave Type"), ("entitlement_days", "Entitlement"), ("carry_forward_days", "Carry Forward"), ("active", "Active")],
-            "search": ["name", "leave_type__name"],
-            "form_fields": ["company", "name", "leave_type", "entitlement_days", "carry_forward_days", "minimum_service_months", "active"],
-            "select_related": ["company", "leave_type"],
-        },
-        "leave-opening-balances": {
-            "model": LeaveOpeningBalance,
-            "title": "Leave Opening Balances",
-            "singular": "Leave Opening Balance",
-            "columns": [("employee", "Employee"), ("leave_type", "Leave Type"), ("year", "Year"), ("balance_days", "Available"), ("opening_used", "Previously Used"), ("status", "Status")],
-            "search": ["employee__employee_id", "employee__name", "leave_type__name"],
-            "form_fields": ["employee", "leave_type", "year", "balance_days", "opening_used", "cutoff_date", "expiry_date", "notes"],
-            "select_related": ["employee", "leave_type"],
-            "workflow": LEAVE_OPENING_BALANCE_WORKFLOW,
-            "workflow_locked_statuses": {"finalized", "locked"},
-        },
-        "leave-movements": {
-            "model": LeaveMovement,
-            "title": "Leave Movements",
-            "singular": "Leave Movement",
-            "columns": [("movement_date", "Date"), ("employee", "Employee"), ("leave_type", "Leave Type"), ("movement_type", "Type"), ("days", "Days")],
-            "search": ["employee__employee_id", "employee__name", "leave_type__name", "reference"],
-            "form_fields": ["employee", "leave_type", "movement_date", "movement_type", "days", "reference", "notes"],
-            "select_related": ["employee", "leave_type"],
-            "creatable": False,
-            "editable": False,
-            "deletable": False,
-        },
-        "leave-buckets": {
-            "model": LeaveBucket,
-            "title": "Leave Count Buckets",
-            "singular": "Leave Count Bucket",
-            "columns": [("employee", "Employee"), ("leave_type", "Leave Type"), ("original_days", "Granted"), ("consumed_days", "Consumed"), ("forfeited_days", "Forfeited"), ("remaining_days", "Remaining"), ("expiry_date", "Expires"), ("status", "Status")],
-            "search": ["employee__employee_id", "employee__name", "leave_type__name", "cycle_key"],
-            "form_fields": ["employee", "leave_type", "allocation", "year", "source", "cycle_key", "original_days", "consumed_days", "forfeited_days", "start_valid_date", "expiry_date", "status"],
-            "select_related": ["employee", "leave_type", "allocation"],
-            "creatable": False,
-            "editable": False,
-            "deletable": False,
-        },
-        "leave-bucket-consumptions": {
-            "model": LeaveBucketConsumption,
-            "title": "Leave Bucket Consumption",
-            "singular": "Leave Bucket Consumption",
-            "columns": [("leave_request", "Leave Request"), ("bucket", "Bucket"), ("days", "Days"), ("reversed_at", "Reversed At")],
-            "search": ["leave_request__employee__employee_id", "leave_request__employee__name", "bucket__cycle_key"],
-            "form_fields": ["leave_request", "bucket", "days", "reversed_at"],
-            "select_related": ["leave_request__employee", "bucket__employee", "bucket__leave_type"],
-            "creatable": False,
-            "editable": False,
-            "deletable": False,
-        },
-        "leave-encashments": {
-            "model": LeaveEncashment,
-            "title": "Leave Encashments",
-            "singular": "Leave Encashment",
-            "columns": [("reference", "Reference"), ("request_date", "Date"), ("employee", "Employee"), ("leave_type", "Leave Type"), ("days", "Days"), ("amount", "Amount"), ("status", "Status")],
-            "search": ["reference", "employee__employee_id", "employee__name", "leave_type__name"],
-            "form": LeaveEncashmentForm,
-            "select_related": ["employee", "leave_type", "approver"],
-            "workflow": LEAVE_ENCASHMENT_WORKFLOW,
-            "workflow_locked_statuses": {"submitted", "approved", "waiting_for_payroll", "payroll_generated", "rejected", "cancelled"},
-            "deletable": False,
-        },
-        "leave-encashment-buckets": {
-            "model": LeaveEncashmentBucket,
-            "title": "Encashment Bucket Reservations",
-            "singular": "Encashment Bucket Reservation",
-            "columns": [("encashment", "Encashment"), ("bucket", "Bucket"), ("days", "Days"), ("status", "Status"), ("posted_at", "Posted"), ("reversed_at", "Reversed")],
-            "search": ["encashment__reference", "encashment__employee__employee_id", "encashment__employee__name"],
-            "form_fields": ["encashment", "bucket", "days", "status", "posted_at", "reversed_at"],
-            "select_related": ["encashment__employee", "bucket__employee", "bucket__leave_type"],
-            "creatable": False,
-            "editable": False,
-            "deletable": False,
         },
         "payroll-variables": {
             "model": PayrollVariable,
@@ -2386,10 +2185,6 @@ def _delete_block_reason(entity, config, instance):
         return "Only draft expense claims can be deleted; use the workflow for later states."
     if entity == "sales" and instance.status != SaleOrder.Status.DRAFT:
         return "Only Draft Sales Orders can be deleted; use the workflow for later states."
-    if entity == "leave-requests" and instance.status != LeaveRequest.Status.DRAFT:
-        return "Only draft leave requests can be deleted; use the workflow for later states."
-    if entity == "leave-opening-balances" and instance.status != LeaveOpeningBalance.Status.DRAFT:
-        return "Finalized opening balances cannot be deleted."
     if entity == "payslips" and instance.payroll_run_id:
         return "Generated payslips cannot be deleted; retain their payroll audit history."
     if entity == "attendance" and instance.from_raw_attendance:
@@ -3673,6 +3468,8 @@ def entity_list(request, entity):
                 queryset = queryset.filter(**{f"{parent}_id": int(parent_id)})
     if config.get("select_related"):
         queryset = queryset.select_related(*config["select_related"])
+    if config.get("prefetch_related"):
+        queryset = queryset.prefetch_related(*config["prefetch_related"])
     if config.get("defer"):
         queryset = queryset.defer(*config["defer"])
     query = request.GET.get("q", "").strip()
@@ -3681,9 +3478,17 @@ def entity_list(request, entity):
         for field in config["search"]:
             filters |= Q(**{f"{field}__icontains": query})
         queryset = queryset.filter(filters)
+    column_specs = config["columns"]
+    list_columns_builder = config.get("list_columns_builder")
+    if list_columns_builder is not None:
+        if not callable(list_columns_builder):
+            raise ImproperlyConfigured(
+                f"Entity '{entity}' list_columns_builder must be callable."
+            )
+        column_specs = list_columns_builder(request, column_specs)
     columns = [
         {"label": label, **developer_field_metadata(model, field)}
-        for field, label in config["columns"]
+        for field, label in column_specs
     ]
     columns, list_ordering, current_sort, current_sort_direction = prepare_list_sorting(
         request, model, columns
@@ -3692,12 +3497,13 @@ def entity_list(request, entity):
         queryset = queryset.order_by(*list_ordering)
     elif not queryset.ordered:
         queryset = queryset.order_by("pk")
-    page = Paginator(queryset, 25).get_page(request.GET.get("page"))
+    page = Paginator(queryset, config.get("page_size", 25)).get_page(request.GET.get("page"))
     page_items = list(page.object_list)
-    if entity == "leave-allocations":
-        availability = current_allocation_availability(page_items)
-        for allocation in page_items:
-            allocation.available_days = availability[allocation.pk]
+    list_item_enricher = config.get("list_item_enricher")
+    if list_item_enricher is not None:
+        if not callable(list_item_enricher):
+            raise ImproperlyConfigured(f"Entity '{entity}' list_item_enricher must be callable.")
+        list_item_enricher(page_items, request)
     rows = [
         {
             "object": obj,
@@ -4033,7 +3839,7 @@ def entity_edit(request, entity, pk):
             config,
             scoped_queryset,
             pk,
-            can_change=True,
+            can_change=config.get("editable", True) and _can(request.user, "change", model, entity),
             can_workflow=lambda action, instance: _can_workflow(request.user, entity, action, instance),
             scope_form=lambda form: _scope_form(form, request.user, entity),
         )
@@ -4390,30 +4196,6 @@ def contract_attachment_download(request, pk, attachment_pk):
 
 @require_GET
 @login_required
-def leave_request_attachment(request, pk):
-    if not _can(request.user, "view", LeaveRequest, "leave-requests"):
-        raise Http404("Attachment not found.")
-    queryset = _scope_queryset(
-        request.user,
-        "leave-requests",
-        LeaveRequest.objects.only(
-            "id", "employee_id", "attachment_name", "attachment_content_type", "attachment_content"
-        ),
-    )
-    leave_request = get_object_or_404(queryset, pk=pk)
-    if not leave_request.attachment_name or not leave_request.attachment_content:
-        raise Http404("Attachment not found.")
-    response = HttpResponse(
-        bytes(leave_request.attachment_content),
-        content_type=leave_request.attachment_content_type or "application/octet-stream",
-    )
-    response["Content-Disposition"] = content_disposition_header(True, leave_request.attachment_name)
-    response["X-Content-Type-Options"] = "nosniff"
-    return response
-
-
-@require_GET
-@login_required
 def employee_document_attachment(request, pk):
     if not _can(request.user, "view", EmployeeDocument, "employee-documents"):
         raise Http404("Attachment not found.")
@@ -4590,10 +4372,7 @@ def document_action(request, entity, pk, action):
         # These records need domain transitions that also update balances,
         # checklists, or contract state; the generic approval adapter must not
         # bypass their workflow authorization.
-        local_workflow_entities = {
-            "leave-requests",
-            "career-transition-requests",
-        }
+        local_workflow_entities = {"career-transition-requests"}
         workflow_handler = definition.get("handler")
         if workflow_handler is not None and not callable(workflow_handler):
             raise ImproperlyConfigured(
@@ -4638,31 +4417,13 @@ def document_action(request, entity, pk, action):
         approval_advanced = False
         workflow_audit_details = {}
         with transaction.atomic():
-            if entity == "leave-requests":
+            if workflow_handler is not None:
                 try:
-                    instance = transition_leave_request(
-                        instance, action, request.user, reason=request.POST.get("reason", "")
-                    )
+                    instance = workflow_handler(instance, action, request.user, request)
                 except ValidationError as exc:
                     messages.error(request, "; ".join(exc.messages))
                     return redirect("entity_edit", entity=entity, pk=pk)
-                actual_status = instance.status
-                updated = 1
-            elif entity == "leave-encashments":
-                try:
-                    instance = transition_leave_encashment(instance, action, request.user)
-                except ValidationError as exc:
-                    messages.error(request, "; ".join(exc.messages))
-                    return redirect("entity_edit", entity=entity, pk=pk)
-                actual_status = instance.status
-                updated = 1
-            elif entity == "leave-opening-balances":
-                try:
-                    instance = finalize_leave_opening_balance(instance, request.user)
-                except ValidationError as exc:
-                    messages.error(request, "; ".join(exc.messages))
-                    return redirect("entity_edit", entity=entity, pk=pk)
-                actual_status = instance.status
+                actual_status = getattr(instance, workflow_field)
                 updated = 1
             elif entity == "payroll-runs" and action in {"calculate", "mark-ready", "preview", "generate", "post", "prepare-payment"}:
                 try:

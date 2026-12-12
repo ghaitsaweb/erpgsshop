@@ -137,7 +137,7 @@
           × {{ analytics.period_label }}
         </h2>
       </div>
-      <small>{{ analytics.record_count }} scoped lifecycle rows</small>
+      <small>{{ analytics.record_count }} {{ analytics.record_label|default:"scoped records" }}</small>
     </div>
     {% if analytics.pivot.truncated %}
       <p class="form-error">The pivot reached its interactive aggregate limit. Narrow the filters to see every matching group.</p>

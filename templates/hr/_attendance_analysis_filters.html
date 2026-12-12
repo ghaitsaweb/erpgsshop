@@ -1,0 +1,30 @@
+<label>
+  <span>From</span>
+  <input type="date" name="date_from" value="{{ analytics.date_from|date:'Y-m-d' }}">
+</label>
+<label>
+  <span>To</span>
+  <input type="date" name="date_to" value="{{ analytics.date_to|date:'Y-m-d' }}">
+</label>
+<label>
+  <span>Attendance status</span>
+  <select name="status">
+    <option value="">All statuses</option>
+    {% for value, label in analytics.status_choices %}
+      <option value="{{ value }}" {% if value == analytics.status_value %}selected{% endif %}>{{ label }}</option>
+    {% endfor %}
+  </select>
+</label>
+<label>
+  <span>Employee</span>
+  <input type="text" name="employee" value="{{ analytics.employee_value }}" maxlength="100" placeholder="Name or employee ID">
+</label>
+<label>
+  <span>Company</span>
+  <select name="company">
+    <option value="">All companies in scope</option>
+    {% for company in analytics.company_options %}
+      <option value="{{ company.company_id }}" {% if company.company_id|stringformat:"s" == analytics.company_value %}selected{% endif %}>{{ company.company__code }} — {{ company.company__name }}</option>
+    {% endfor %}
+  </select>
+</label>

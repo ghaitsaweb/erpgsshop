@@ -932,6 +932,29 @@ class Attendance(TimeStampedModel):
     def __str__(self):
         return f"{self.employee.name} - {self.attendance_date}"
 
+    @property
+    def company(self):
+        """Expose the employee's company as an HMX-style attendance list field."""
+        return self.employee.company
+
+    @property
+    def primary_status(self):
+        """Return the configured primary formula status, with legacy fallback."""
+        for line in self.status_lines.all():
+            if line.is_primary:
+                return line.status_definition
+        return self.get_status_display()
+
+    @property
+    def break_check_in(self):
+        calculation = getattr(self, "calculation", None)
+        return calculation.break_out_at if calculation else None
+
+    @property
+    def break_check_out(self):
+        calculation = getattr(self, "calculation", None)
+        return calculation.break_in_at if calculation else None
+
 
 def recalculate_total(parent, relation_name="lines"):
     line_queryset = getattr(parent, relation_name)

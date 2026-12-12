@@ -1,0 +1,49 @@
+<form class="panel attendance-filterbar" method="get" aria-label="Raw attendance filters">
+  {% if query %}<input type="hidden" name="q" value="{{ query }}">{% endif %}
+  {% if request.GET.scope == "mine" %}<input type="hidden" name="scope" value="mine">{% endif %}
+  <input type="hidden" name="layout" value="list">
+  <label>Attendance Time From
+    <input class="form-control" type="date" name="date_from" value="{{ raw_attendance_filter.date_from }}">
+  </label>
+  <label>Attendance Time To
+    <input class="form-control" type="date" name="date_to" value="{{ raw_attendance_filter.date_to }}">
+  </label>
+  <label>Company
+    <select class="form-control" name="company">
+      <option value="">All permitted companies</option>
+      {% for company in raw_attendance_filter.companies %}
+        <option value="{{ company.pk }}" {% if raw_attendance_filter.company == company.pk|stringformat:'s' %}selected{% endif %}>{{ company.code }} — {{ company.name }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <label>Processing State
+    <select class="form-control" name="state">
+      <option value="">All states</option>
+      {% for value, label in raw_attendance_filter.states %}
+        <option value="{{ value }}" {% if raw_attendance_filter.state == value %}selected{% endif %}>{{ label }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <label>Approval Status
+    <select class="form-control" name="approval_status">
+      <option value="">All approval statuses</option>
+      {% for value, label in raw_attendance_filter.approval_statuses %}
+        <option value="{{ value }}" {% if raw_attendance_filter.approval_status == value %}selected{% endif %}>{{ label }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <label>Punch Type
+    <select class="form-control" name="punch_kind">
+      <option value="">All punches</option>
+      <option value="work" {% if raw_attendance_filter.punch_kind == "work" %}selected{% endif %}>Work Punches</option>
+      <option value="break" {% if raw_attendance_filter.punch_kind == "break" %}selected{% endif %}>Break Punches</option>
+    </select>
+  </label>
+  <label>Last Error Code
+    <input class="form-control" type="search" name="error_code" value="{{ raw_attendance_filter.error_code }}" maxlength="80">
+  </label>
+  <div class="attendance-filterbar__actions">
+    <button class="btn btn-secondary" type="submit">Apply Filters</button>
+    <a class="btn btn-secondary" href="{% url 'entity_list' entity %}{% if request.GET.scope == 'mine' %}?scope=mine{% endif %}">Reset</a>
+  </div>
+</form>

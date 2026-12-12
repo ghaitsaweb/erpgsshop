@@ -125,6 +125,7 @@ def transition_attendance_change_request(change_request, action, actor, *, reaso
                         attendance_date=change_request.attendance_date,
                         requested_check_in=change_request.requested_check_in,
                         requested_check_out=change_request.requested_check_out,
+                        line_reason=change_request.reason,
                     )
                 ]
             end_date = change_request.date_end or change_request.attendance_date

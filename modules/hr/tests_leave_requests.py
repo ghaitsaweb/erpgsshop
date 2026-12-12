@@ -6,6 +6,7 @@ from django.contrib.auth.models import Group
 from django.core.exceptions import ValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import connection
+from django.db.models import Sum
 from django.test import TestCase, override_settings
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
@@ -13,14 +14,16 @@ from django.utils import timezone
 from core.models import Company, Employee
 from modules.organization.models import UserOrganizationAccess
 
-from .access import HR_MANAGER
+from .access import HR_MANAGER, HR_USER, can_hr_workflow_action
+from .detail_config import HR_DETAIL_ENTITY_CONFIG
 
 from .leave_requests import transition_leave_request
-from .leave_buckets import expire_leave_buckets
+from .leave_buckets import current_allocation_availability, expire_leave_buckets
 from .models import (
     CompanyHoliday,
     ContractType,
     EmploymentContract,
+    EmployeeLeaveStructureAssignment,
     HRWorkflowAudit,
     LeaveAllocation,
     LeaveBlackoutPeriod,
@@ -28,6 +31,8 @@ from .models import (
     LeaveBucketConsumption,
     LeaveMovement,
     LeaveRequest,
+    LeaveStructure,
+    LeaveStructureLine,
     LeaveType,
     ScheduleAssignment,
     Shift,
@@ -52,10 +57,17 @@ class LeaveRequestWorkflowTests(TestCase):
         self.contract_type = ContractType.objects.create(
             company=self.company, code="permanent", name="Permanent"
         )
+        self.leave_type = LeaveType.objects.create(company=self.company, code="AL", name="Annual Leave")
+        self.structure = LeaveStructure.objects.create(company=self.company, code="STD", name="Standard Leave")
+        LeaveStructureLine.objects.create(
+            company=self.company,
+            leave_structure=self.structure,
+            leave_type=self.leave_type,
+            entitlement_days=Decimal("10"),
+        )
         self.employee = self._employee("LVA-1")
         today = timezone.localdate()
-        self.monday = today + timedelta(days=14 + (7 - today.weekday()) % 7)
-        self.leave_type = LeaveType.objects.create(company=self.company, code="AL", name="Annual Leave")
+        self.monday = today + timedelta(days=35 + (7 - today.weekday()) % 7)
         self.shift = Shift.objects.create(
             company=self.company, code="DAY", name="Day Shift", start_time="09:00", end_time="17:00"
         )
@@ -70,11 +82,18 @@ class LeaveRequestWorkflowTests(TestCase):
         EmploymentContract.objects.create(
             employee=employee,
             number=f"CONTRACT-{code}",
-            contract_type=self.contract_type,
+            contract_type=self.contract_type.code,
+            contract_type_record=self.contract_type,
             start_date=timezone.localdate(),
             base_salary=Decimal("5000000"),
             status=EmploymentContract.Status.ACTIVE,
         )
+        if hasattr(self, "structure"):
+            EmployeeLeaveStructureAssignment.objects.create(
+                company=self.company,
+                employee=employee,
+                leave_structure=self.structure,
+            )
         return employee
 
     def _assignment(self, employee):
@@ -91,13 +110,14 @@ class LeaveRequestWorkflowTests(TestCase):
             status="approved",
         )
 
-    def _request(self, *, employee=None, start=None, end=None, portion="full", leave_type=None):
+    def _request(self, *, employee=None, start=None, end=None, portion="full", leave_type=None, urgent=False):
         return LeaveRequest.objects.create(
             employee=employee or self.employee,
             leave_type_record=leave_type or self.leave_type,
             start_date=start or self.monday,
             end_date=end or (start or self.monday),
             portion=portion,
+            urgent_leave=urgent,
         )
 
     def _action(self, request, action):
@@ -129,6 +149,54 @@ class LeaveRequestWorkflowTests(TestCase):
         self.assertEqual(allocation.used_days, Decimal("0"))
         self.assertEqual(LeaveMovement.objects.filter(leave_request=request, movement_type="reversal").count(), 1)
         self.assertIsNotNone(LeaveBucketConsumption.objects.get(leave_request=request).reversed_at)
+
+    def test_request_revision_reverses_reservation_and_allows_resubmission(self):
+        request = self._request(end=self.monday + timedelta(days=2))
+        transition_leave_request(request, "submit", self.user)
+        request.refresh_from_db()
+        allocation = LeaveAllocation.objects.get(employee=self.employee, leave_type=self.leave_type)
+        self.assertEqual(allocation.used_days, Decimal("3"))
+
+        revision_response = self._action(request, "request_revision")
+        self.assertEqual(revision_response.status_code, 302)
+        request.refresh_from_db()
+        allocation.refresh_from_db()
+        first_consumption = LeaveBucketConsumption.objects.get(leave_request=request, reservation_cycle=0)
+        self.assertEqual(request.status, LeaveRequest.Status.DRAFT)
+        self.assertEqual(request.reservation_cycle, 1)
+        self.assertEqual(allocation.used_days, Decimal("0"))
+        self.assertIsNotNone(first_consumption.reversed_at)
+
+        request.end_date = self.monday + timedelta(days=1)
+        request.save(update_fields=["end_date", "updated_at"])
+        transition_leave_request(request, "submit", self.user)
+        request.refresh_from_db()
+        allocation.refresh_from_db()
+        self.assertEqual(request.days, Decimal("2"))
+        self.assertEqual(request.status, LeaveRequest.Status.SUBMITTED)
+        self.assertEqual(allocation.used_days, Decimal("2"))
+        self.assertEqual(
+            list(
+                LeaveMovement.objects.filter(
+                    leave_request=request,
+                    movement_type=LeaveMovement.MovementType.USAGE,
+                )
+                .order_by("reservation_cycle")
+                .values_list("reservation_cycle", flat=True)
+            ),
+            [0, 1],
+        )
+
+    def test_revision_action_is_registered_and_restricted_to_hr_reviewers(self):
+        self.assertIn("request_revision", HR_DETAIL_ENTITY_CONFIG["leave-requests"]["workflow"])
+        request = self._request()
+        manager = get_user_model().objects.create_user(username="revision-manager", password="test-password-123")
+        manager.groups.add(Group.objects.get(name=HR_MANAGER))
+        employee_user = get_user_model().objects.create_user(username="revision-employee", password="test-password-123")
+        employee_user.groups.add(Group.objects.get(name=HR_USER))
+
+        self.assertTrue(can_hr_workflow_action(manager, "leave-requests", "request_revision", request))
+        self.assertFalse(can_hr_workflow_action(employee_user, "leave-requests", "request_revision", request))
 
     def test_earliest_expiring_bucket_is_consumed_first_and_reversed_exactly(self):
         prior = self._allocation(self.employee, self.monday.year - 1, days="2")
@@ -337,6 +405,96 @@ class LeaveRequestWorkflowTests(TestCase):
         self._action(no_schedule, "submit")
         no_schedule.refresh_from_db()
         self.assertEqual(no_schedule.status, "draft")
+
+    def test_urgent_leave_bypasses_type_policies_and_records_reversible_negative_balance(self):
+        allocation = LeaveAllocation.objects.get(employee=self.employee)
+        allocation.allocated_days = Decimal("1")
+        allocation.save(update_fields=["allocated_days", "updated_at"])
+        self.leave_type.allow_urgent_leave = True
+        self.leave_type.max_days_per_request = 1
+        self.leave_type.requires_attachment = True
+        self.leave_type.save(update_fields=[
+            "allow_urgent_leave", "max_days_per_request", "requires_attachment", "updated_at"
+        ])
+        request = self._request(end=self.monday + timedelta(days=2), urgent=True)
+
+        transition_leave_request(request, "submit", self.user)
+
+        request.refresh_from_db()
+        allocation.refresh_from_db()
+        self.assertEqual(request.status, LeaveRequest.Status.SUBMITTED)
+        self.assertEqual(request.days, Decimal("3"))
+        self.assertEqual(allocation.used_days, Decimal("1"))
+        self.assertEqual(
+            LeaveMovement.objects.filter(leave_request=request, movement_type=LeaveMovement.MovementType.USAGE)
+            .aggregate(total=Sum("days"))["total"],
+            Decimal("-3"),
+        )
+        negative = LeaveMovement.objects.get(
+            leave_request=request,
+            movement_type=LeaveMovement.MovementType.USAGE,
+            allocation__isnull=True,
+        )
+        self.assertEqual(negative.days, Decimal("-2"))
+        self.assertEqual(LeaveBucketConsumption.objects.get(leave_request=request).days, Decimal("1"))
+
+        transition_leave_request(request, "cancel", self.user)
+        request.refresh_from_db()
+        allocation.refresh_from_db()
+        self.assertEqual(request.status, LeaveRequest.Status.CANCELLED)
+        self.assertEqual(allocation.used_days, Decimal("0"))
+        self.assertEqual(
+            LeaveMovement.objects.filter(leave_request=request, movement_type=LeaveMovement.MovementType.REVERSAL)
+            .aggregate(total=Sum("days"))["total"],
+            Decimal("3"),
+        )
+
+    def test_urgent_leave_requires_type_permission_and_future_requests_account_for_overdraft(self):
+        disabled_request = self._request(urgent=True)
+        with self.assertRaisesMessage(ValidationError, "not enabled"):
+            transition_leave_request(disabled_request, "submit", self.user)
+        self.assertFalse(LeaveMovement.objects.filter(leave_request=disabled_request).exists())
+
+        allocation = LeaveAllocation.objects.get(employee=self.employee)
+        allocation.allocated_days = Decimal("1")
+        allocation.save(update_fields=["allocated_days", "updated_at"])
+        self.leave_type.allow_urgent_leave = True
+        self.leave_type.save(update_fields=["allow_urgent_leave", "updated_at"])
+        urgent = self._request(end=self.monday + timedelta(days=2), urgent=True)
+        transition_leave_request(urgent, "submit", self.user)
+
+        future_allocation = self._allocation(self.employee, self.monday.year + 1, days="5")
+        future_allocation.status = "approved"
+        future_allocation.save(update_fields=["status", "updated_at"])
+        future_date = date(self.monday.year + 1, 1, 4)
+        self.assertEqual(
+            current_allocation_availability([future_allocation], today=future_date)[future_allocation.pk],
+            Decimal("3"),
+        )
+        ordinary = self._request(start=future_date, end=future_date + timedelta(days=3))
+        with self.assertRaisesMessage(ValidationError, "Insufficient date-valid leave balance"):
+            transition_leave_request(ordinary, "submit", self.user)
+        ordinary.refresh_from_db()
+        future_allocation.refresh_from_db()
+        self.assertEqual(ordinary.status, LeaveRequest.Status.DRAFT)
+        self.assertEqual(future_allocation.used_days, Decimal("0"))
+
+    def test_urgent_hourly_request_bypasses_leave_type_unit_switch(self):
+        self.leave_type.allow_urgent_leave = True
+        self.leave_type.allow_hourly_leave = False
+        self.leave_type.day_count_by = LeaveType.DayCountBy.CALENDAR_DAY
+        self.leave_type.save(update_fields=[
+            "allow_urgent_leave", "allow_hourly_leave", "day_count_by", "updated_at"
+        ])
+        request = self._request(portion=LeaveRequest.Portion.HOURS, urgent=True)
+        request.hour_from = Decimal("10")
+        request.hour_to = Decimal("12")
+        request.save(update_fields=["hour_from", "hour_to", "updated_at"])
+
+        transition_leave_request(request, "submit", self.user)
+
+        request.refresh_from_db()
+        self.assertEqual(request.days, Decimal("0.25"))
 
     def test_cross_company_and_workflow_immutability(self):
         foreign_type = LeaveType.objects.create(company=self.other_company, code="AL", name="Other Leave")
@@ -576,3 +734,71 @@ class LeaveRequestWorkflowTests(TestCase):
             transition_leave_request(request, "cancel", self.user)
         request.refresh_from_db()
         self.assertEqual(request.status, "approved")
+
+    def test_hourly_leave_reserves_fractional_balance_and_allows_disjoint_time_ranges(self):
+        self.leave_type.allow_hourly_leave = True
+        self.leave_type.save(update_fields=["allow_hourly_leave", "updated_at"])
+        first = self._request(portion=LeaveRequest.Portion.HOURS)
+        first.hour_from = Decimal("10")
+        first.hour_to = Decimal("12")
+        first.save(update_fields=["hour_from", "hour_to", "updated_at"])
+
+        transition_leave_request(first, "submit", self.user)
+
+        first.refresh_from_db()
+        allocation = LeaveAllocation.objects.get(employee=self.employee, leave_type=self.leave_type)
+        self.assertEqual(first.days, Decimal("0.25"))
+        self.assertEqual(allocation.used_days, Decimal("0.25"))
+        self.assertEqual(
+            LeaveMovement.objects.get(leave_request=first, movement_type="usage").days,
+            Decimal("-0.25"),
+        )
+
+        second = self._request(portion=LeaveRequest.Portion.HOURS)
+        second.hour_from = Decimal("14")
+        second.hour_to = Decimal("16")
+        second.save(update_fields=["hour_from", "hour_to", "updated_at"])
+        transition_leave_request(second, "submit", self.user)
+
+        overlapping = self._request(portion=LeaveRequest.Portion.HOURS)
+        overlapping.hour_from = Decimal("11")
+        overlapping.hour_to = Decimal("13")
+        overlapping.save(update_fields=["hour_from", "hour_to", "updated_at"])
+        with self.assertRaisesMessage(ValidationError, "overlaps"):
+            transition_leave_request(overlapping, "submit", self.user)
+
+    def test_hourly_leave_rejects_off_shift_and_calendar_day_policies(self):
+        self.leave_type.allow_hourly_leave = True
+        self.leave_type.save(update_fields=["allow_hourly_leave", "updated_at"])
+        request = self._request(portion=LeaveRequest.Portion.HOURS)
+        request.hour_from = Decimal("7")
+        request.hour_to = Decimal("8")
+        request.save(update_fields=["hour_from", "hour_to", "updated_at"])
+        with self.assertRaisesMessage(ValidationError, "within the assigned shift"):
+            transition_leave_request(request, "submit", self.user)
+
+        request.hour_from = Decimal("10")
+        request.hour_to = Decimal("11")
+        request.save(update_fields=["hour_from", "hour_to", "updated_at"])
+        self.leave_type.day_count_by = LeaveType.DayCountBy.CALENDAR_DAY
+        self.leave_type.save(update_fields=["day_count_by", "updated_at"])
+        with self.assertRaisesMessage(ValidationError, "Work Day"):
+            transition_leave_request(request, "submit", self.user)
+
+    def test_leave_request_requires_assigned_structure_and_included_leave_type(self):
+        assignment = EmployeeLeaveStructureAssignment.objects.get(employee=self.employee)
+        assignment.delete()
+        request = self._request()
+        with self.assertRaisesMessage(ValidationError, "Assign an active Leave Structure"):
+            transition_leave_request(request, "submit", self.user)
+
+        other_type = LeaveType.objects.create(company=self.company, code="SICK", name="Sick Leave")
+        request.leave_type_record = other_type
+        request.save(update_fields=["leave_type_record", "updated_at"])
+        EmployeeLeaveStructureAssignment.objects.create(
+            company=self.company,
+            employee=self.employee,
+            leave_structure=self.structure,
+        )
+        with self.assertRaisesMessage(ValidationError, "not included"):
+            transition_leave_request(request, "submit", self.user)

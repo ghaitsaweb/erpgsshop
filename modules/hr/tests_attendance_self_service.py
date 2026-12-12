@@ -159,6 +159,7 @@ class AttendanceSelfServiceTests(TestCase):
         self.assertContains(response, "Re-enroll Face")
         self.assertContains(response, ">Check In<")
         self.assertContains(response, ">Check Out<")
+        self.assertNotIn("approval_status", [column["name"] for column in response.context["columns"]])
         self.assertNotContains(response, 'data-layout-switch="kanban"')
         self.assertNotContains(response, "data-select-all")
         self.assertNotContains(response, "data-bulk-delete-form")

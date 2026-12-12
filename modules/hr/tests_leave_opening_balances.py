@@ -10,7 +10,19 @@ from core.models import Company, Employee
 
 from .leave_opening_balances import finalize_leave_opening_balance
 from .leave_requests import transition_leave_request
-from .models import ContractType, EmploymentContract, LeaveAllocation, LeaveBucket, LeaveMovement, LeaveOpeningBalance, LeaveRequest, LeaveType
+from .models import (
+    ContractType,
+    EmployeeLeaveStructureAssignment,
+    EmploymentContract,
+    LeaveAllocation,
+    LeaveBucket,
+    LeaveMovement,
+    LeaveOpeningBalance,
+    LeaveRequest,
+    LeaveStructure,
+    LeaveStructureLine,
+    LeaveType,
+)
 
 
 @override_settings(
@@ -33,6 +45,18 @@ class LeaveOpeningBalanceTests(TestCase):
         self.employee = Employee.objects.create(company=self.company, employee_id="OB-1", name="Opening Employee")
         self.leave_type = LeaveType.objects.create(
             company=self.company, code="AL", name="Annual Leave", day_count_by=LeaveType.DayCountBy.CALENDAR_DAY
+        )
+        self.structure = LeaveStructure.objects.create(company=self.company, code="STD", name="Standard Leave")
+        LeaveStructureLine.objects.create(
+            company=self.company,
+            leave_structure=self.structure,
+            leave_type=self.leave_type,
+            entitlement_days=Decimal("10"),
+        )
+        EmployeeLeaveStructureAssignment.objects.create(
+            company=self.company,
+            employee=self.employee,
+            leave_structure=self.structure,
         )
         self.today = timezone.localdate()
         self.opening = LeaveOpeningBalance.objects.create(
@@ -63,7 +87,8 @@ class LeaveOpeningBalanceTests(TestCase):
         EmploymentContract.objects.create(
             employee=self.employee,
             number="OB-CONTRACT",
-            contract_type=self.contract_type,
+            contract_type=self.contract_type.code,
+            contract_type_record=self.contract_type,
             start_date=self.today,
             base_salary=Decimal("5000000"),
             status=EmploymentContract.Status.ACTIVE,

@@ -12,6 +12,7 @@ from django.db.models import (
     Count,
     DecimalField,
     DurationField,
+    Exists,
     ExpressionWrapper,
     F,
     FloatField,
@@ -24,6 +25,8 @@ from django.db.models import (
     Sum,
     Value,
     When,
+    Window,
+    RowRange,
 )
 from django.db.models.functions import (
     Cast,
@@ -34,6 +37,7 @@ from django.db.models.functions import (
 )
 from django.urls import reverse
 from django.utils import timezone
+from django.utils.dateparse import parse_date
 
 from core.models import Attendance, Employee
 from core.pivots import build_pivot_context, resolve_pivot_selection
@@ -58,12 +62,16 @@ from .models import (
     EmployeeOnboarding,
     EmploymentContract,
     LeaveRequest,
+    LeaveBucket,
+    LeaveMovement,
+    LeaveType,
     OvertimeRequest,
     Payslip,
     TravelRequest,
     LifecycleStatus,
+    AttendanceStatusLine,
 )
-from .pivots import LIFECYCLE_ANALYSIS_PIVOT
+from .pivots import ATTENDANCE_ANALYSIS_PIVOT, LIFECYCLE_ANALYSIS_PIVOT
 
 
 ANALYTIC_FEATURES = {
@@ -85,6 +93,10 @@ ANALYTIC_FEATURES = {
     "employee-analysis",
     "attendance-analysis",
     "leave-analysis",
+    "leave-balance",
+    "leave-count",
+    "leave-movement",
+    "my-leave-balance",
     "payroll-analysis",
 }
 
@@ -387,11 +399,15 @@ def _lifecycle_progress_expression(flow):
     )
 
 
-def _lifecycle_period_expression(period):
+def _period_expression(field, period):
     return {
-        "quarter": TruncQuarter("start_date"),
-        "year": TruncYear("start_date"),
-    }.get(period, TruncMonth("start_date"))
+        "quarter": TruncQuarter(field),
+        "year": TruncYear(field),
+    }.get(period, TruncMonth(field))
+
+
+def _lifecycle_period_expression(period):
+    return _period_expression("start_date", period)
 
 
 def _lifecycle_task_count(parent_field, filters=None):
@@ -853,6 +869,256 @@ def _onboarding_offboarding_analysis(user, params=None):
     }
 
 
+def _attendance_analysis(user, params=None):
+    """Build the HMX Employee × Working Month attendance pivot."""
+    params = params or {}
+    queryset = _scoped(user, "attendance", Attendance).select_related("employee")
+    filter_error = ""
+    date_from_value = str(params.get("date_from", "")).strip()
+    date_to_value = str(params.get("date_to", "")).strip()
+    date_from = parse_date(date_from_value) if date_from_value else None
+    date_to = parse_date(date_to_value) if date_to_value else None
+    if (date_from_value and date_from is None) or (date_to_value and date_to is None):
+        filter_error = "Enter valid start and end dates."
+        queryset = queryset.none()
+    elif date_from and date_to and date_from > date_to:
+        filter_error = "The start date must be on or before the end date."
+        queryset = queryset.none()
+    else:
+        if date_from:
+            queryset = queryset.filter(attendance_date__gte=date_from)
+        if date_to:
+            queryset = queryset.filter(attendance_date__lte=date_to)
+
+    status_value = str(params.get("status", "")).strip()
+    allowed_statuses = {value for value, _label in Attendance.Status.choices}
+    if status_value and status_value not in allowed_statuses:
+        filter_error = filter_error or "Choose a valid attendance status."
+        queryset = queryset.none()
+    elif status_value:
+        queryset = queryset.filter(status=status_value)
+
+    employee_scope = _scoped(user, "employees", Employee)
+    employee_value = str(params.get("employee", "")).strip()
+    if employee_value:
+        employee_filter = Q(employee_id__iexact=employee_value) | Q(name__icontains=employee_value)
+        if len(employee_value) > 100 or not employee_scope.filter(employee_filter).exists():
+            filter_error = filter_error or "Choose an employee in your access scope."
+            queryset = queryset.none()
+        else:
+            queryset = queryset.filter(employee__in=employee_scope.filter(employee_filter))
+
+    company_options = list(
+        employee_scope.values("company_id", "company__code", "company__name")
+        .distinct()
+        .order_by("company__name", "company__code")[:100]
+    )
+    company_value = str(params.get("company", "")).strip()
+    if company_value:
+        if not company_value.isdigit() or not employee_scope.filter(
+            company_id=company_value
+        ).exists():
+            filter_error = filter_error or "Choose a company in your access scope."
+            queryset = queryset.none()
+        else:
+            queryset = queryset.filter(employee__company_id=company_value)
+
+    selection = resolve_pivot_selection(ATTENDANCE_ANALYSIS_PIVOT, params)
+    work_status_lines = AttendanceStatusLine.objects.filter(
+        attendance_id=OuterRef("pk"),
+        status_definition__analysis_category="work",
+    )
+    late_status_lines = AttendanceStatusLine.objects.filter(
+        attendance_id=OuterRef("pk"),
+    ).filter(Q(status_definition__code__iexact="LAT") | Q(status_definition__name__iexact="Late"))
+    raw_work_duration = ExpressionWrapper(
+        F("check_out_at") - F("check_in_at"),
+        output_field=DurationField(),
+    )
+    time_work_duration = ExpressionWrapper(
+        F("check_out") - F("check_in"),
+        output_field=DurationField(),
+    )
+    calculated_work_duration = ExpressionWrapper(
+        (
+            F("calculation__worked_minutes")
+            + F("calculation__break_minutes")
+        )
+        * Value(timedelta(minutes=1)),
+        output_field=DurationField(),
+    )
+    worked_duration = Case(
+        When(
+            check_in_at__isnull=False,
+            check_out_at__isnull=False,
+            then=raw_work_duration,
+        ),
+        When(calculation__isnull=False, then=calculated_work_duration),
+        When(
+            check_in__isnull=False,
+            check_out__isnull=False,
+            then=time_work_duration,
+        ),
+        default=Value(timedelta(0)),
+        output_field=DurationField(),
+    )
+    grouped = (
+        queryset.annotate(
+            analysis_period=_period_expression("attendance_date", selection["column"]),
+            has_work_status=Exists(work_status_lines),
+            has_late_status=Exists(late_status_lines),
+        )
+        .values("analysis_period", "employee_id", "employee__employee_id", "employee__name")
+        .annotate(
+            records=Count("pk"),
+            present_sum=Sum(
+                Case(
+                    When(Q(status=Attendance.Status.PRESENT) | Q(has_work_status=True), then=Value(1)),
+                    default=Value(0),
+                    output_field=IntegerField(),
+                )
+            ),
+            present_min=Min(
+                Case(
+                    When(Q(status=Attendance.Status.PRESENT) | Q(has_work_status=True), then=Value(1)),
+                    default=Value(0),
+                    output_field=IntegerField(),
+                )
+            ),
+            present_max=Max(
+                Case(
+                    When(Q(status=Attendance.Status.PRESENT) | Q(has_work_status=True), then=Value(1)),
+                    default=Value(0),
+                    output_field=IntegerField(),
+                )
+            ),
+            present_distinct=Count(
+                Case(
+                    When(Q(status=Attendance.Status.PRESENT) | Q(has_work_status=True), then=Value(1)),
+                    default=Value(0),
+                    output_field=IntegerField(),
+                ),
+                distinct=True,
+            ),
+            absence_sum=Sum(
+                Case(
+                    When(status=Attendance.Status.ABSENT, then=Value(1)),
+                    default=Value(0),
+                    output_field=IntegerField(),
+                )
+            ),
+            absence_min=Min(
+                Case(
+                    When(status=Attendance.Status.ABSENT, then=Value(1)),
+                    default=Value(0),
+                    output_field=IntegerField(),
+                )
+            ),
+            absence_max=Max(
+                Case(
+                    When(status=Attendance.Status.ABSENT, then=Value(1)),
+                    default=Value(0),
+                    output_field=IntegerField(),
+                )
+            ),
+            absence_distinct=Count(
+                Case(
+                    When(status=Attendance.Status.ABSENT, then=Value(1)),
+                    default=Value(0),
+                    output_field=IntegerField(),
+                ),
+                distinct=True,
+            ),
+            late_sum=Sum(
+                Case(
+                    When(has_late_status=True, then=Value(1)),
+                    default=Value(0),
+                    output_field=IntegerField(),
+                )
+            ),
+            late_min=Min(
+                Case(
+                    When(has_late_status=True, then=Value(1)),
+                    default=Value(0),
+                    output_field=IntegerField(),
+                )
+            ),
+            late_max=Max(
+                Case(
+                    When(has_late_status=True, then=Value(1)),
+                    default=Value(0),
+                    output_field=IntegerField(),
+                )
+            ),
+            late_distinct=Count(
+                Case(
+                    When(has_late_status=True, then=Value(1)),
+                    default=Value(0),
+                    output_field=IntegerField(),
+                ),
+                distinct=True,
+            ),
+            worked_hours_sum=Sum(worked_duration),
+            worked_hours_min=Min(worked_duration),
+            worked_hours_max=Max(worked_duration),
+            worked_hours_distinct=Count(worked_duration, distinct=True),
+        )
+        .order_by("analysis_period", "employee__name", "employee__employee_id")
+    )
+    rows = list(grouped[: LIFECYCLE_PIVOT_FACT_LIMIT + 1])
+    truncated = len(rows) > LIFECYCLE_PIVOT_FACT_LIMIT
+    facts = []
+    for row in rows[:LIFECYCLE_PIVOT_FACT_LIMIT]:
+        measures = {}
+        for measure in ("present", "absence", "late", "worked_hours"):
+            value_sum = row[f"{measure}_sum"]
+            value_min = row[f"{measure}_min"]
+            value_max = row[f"{measure}_max"]
+            if measure == "worked_hours":
+                value_sum = value_sum.total_seconds() / 3600 if value_sum else 0.0
+                value_min = value_min.total_seconds() / 3600 if value_min else 0.0
+                value_max = value_max.total_seconds() / 3600 if value_max else 0.0
+            measures[measure] = {
+                "sum": value_sum or 0,
+                "count": row["records"],
+                "min": value_min or 0,
+                "max": value_max or 0,
+                "distinct": row[f"{measure}_distinct"],
+            }
+        facts.append(
+            {
+                "dimensions": {
+                    "employee": {
+                        "key": row["employee_id"],
+                        "label": f"{row['employee__name']} · {row['employee__employee_id']}",
+                    }
+                },
+                "period": row["analysis_period"],
+                "measures": measures,
+            }
+        )
+
+    pivot = build_pivot_context(
+        ATTENDANCE_ANALYSIS_PIVOT, facts, selection, truncated=truncated
+    )
+    return {
+        "template_name": "core/pivot_report.html",
+        "view_type": "attendance_analysis",
+        "pivot": pivot,
+        "record_count": queryset.count(),
+        "record_label": "scoped attendance records",
+        "period_label": selection["column"].title(),
+        "filter_error": filter_error,
+        "date_from": date_from,
+        "date_to": date_to,
+        "status_value": status_value,
+        "employee_value": employee_value,
+        "company_value": company_value,
+        "company_options": company_options,
+        "status_choices": Attendance.Status.choices,
+    }
+
+
 def _hr_dashboard(user, params=None):
     start, end, error = parse_dashboard_period(params)
     employees = _scoped(user, "employees", Employee)
@@ -970,11 +1236,20 @@ def build_hr_analytics(feature_slug, user, params=None):
     if feature_slug == "onboarding-offboarding-analysis":
         return _onboarding_offboarding_analysis(user, params)
 
+    if feature_slug == "attendance-analysis":
+        return _attendance_analysis(user, params)
+
     if feature_slug in {"onboarding-dashboard", "offboarding-dashboard"}:
         return _lifecycle_dashboard(feature_slug, user, params)
 
     if feature_slug in {"my-dashboard", "director-dashboard", "hr-operational", "organization-chart"}:
         return _people_dashboard(user)
+
+    if feature_slug in {"leave-balance", "leave-count", "leave-movement", "my-leave-balance"}:
+        return _leave_report(feature_slug, user, params)
+
+    if feature_slug == "leave-analysis":
+        return _leave_analysis(user, params)
 
     definitions = {
         "leave-dashboard": ("leave-requests", LeaveRequest, "Leave requests by status", "days"),
@@ -987,23 +1262,6 @@ def build_hr_analytics(feature_slug, user, params=None):
         "expense-analysis": ("expenses", ExpenseClaim, "Expense claims by status", "amount"),
         "payroll-analysis": ("payslips", Payslip, "Payslips by status", "net_salary"),
     }
-
-    if feature_slug == "attendance-analysis":
-        queryset = _scoped(user, "attendance", Attendance).filter(
-            attendance_date__gte=timezone.localdate() - timedelta(days=30)
-        )
-        return {
-            "metrics": [
-                _metric("Attendance Entries", queryset.count(), "Last 30 days", "blue"),
-                _metric("Present", queryset.filter(status=Attendance.Status.PRESENT).count(), "Last 30 days", "violet"),
-                _metric("Absent", queryset.filter(status=Attendance.Status.ABSENT).count(), "Last 30 days", "amber"),
-                _metric("Leave / Sick", queryset.filter(status__in=[Attendance.Status.LEAVE, Attendance.Status.SICK]).count(), "Last 30 days", "amber"),
-            ],
-            "breakdown_title": "Attendance by status",
-            "breakdown": _status_rows(queryset),
-            "recent_title": "Latest attendance",
-            "recent": list(queryset.select_related("employee").order_by("-attendance_date", "employee__name")[:8]),
-        }
 
     entity, model, breakdown_title, amount_field = definitions[feature_slug]
     queryset = _scoped(user, entity, model)
@@ -1021,4 +1279,174 @@ def build_hr_analytics(feature_slug, user, params=None):
         "breakdown": _status_rows(queryset),
         "recent_title": "Recently updated records",
         "recent": list(queryset.order_by("-updated_at")[:8]),
+    }
+
+
+def _leave_report(feature_slug, user, params=None):
+    """Build the dedicated, row-scoped Leave Balance, Count, and Movement reports."""
+    params = params or {}
+    if feature_slug in {"leave-balance", "my-leave-balance"}:
+        buckets = _scoped(user, "leave-buckets", LeaveBucket).select_related("employee", "leave_type")
+        if feature_slug == "my-leave-balance":
+            buckets = buckets.filter(employee__user=user)
+        employee_query = (params.get("employee") or "").strip()
+        leave_type_id = (params.get("leave_type") or "").strip()
+        if employee_query:
+            buckets = buckets.filter(
+                Q(employee__name__icontains=employee_query)
+                | Q(employee__employee_id__icontains=employee_query)
+            )
+        if leave_type_id.isdigit():
+            buckets = buckets.filter(leave_type_id=int(leave_type_id))
+        today = timezone.localdate()
+        buckets = buckets.filter(
+            status__in=[LeaveBucket.Status.ACTIVE, LeaveBucket.Status.EXHAUSTED],
+            start_valid_date__lte=today,
+            expiry_date__gte=today,
+        )
+        remaining = F("original_days") - F("consumed_days") - F("forfeited_days")
+        totals = buckets.aggregate(
+            granted=Coalesce(Sum("original_days"), Value(Decimal("0"))),
+            consumed=Coalesce(Sum("consumed_days"), Value(Decimal("0"))),
+            remaining=Coalesce(Sum(remaining), Value(Decimal("0"))),
+        )
+        balance_rows = list(
+            buckets.values(
+                "employee__employee_id", "employee__name", "employee__department",
+                "leave_type__name", "year",
+            )
+            .annotate(
+                granted=Coalesce(Sum("original_days"), Value(Decimal("0"))),
+                taken=Coalesce(Sum("consumed_days"), Value(Decimal("0"))),
+                available=Coalesce(Sum(remaining), Value(Decimal("0"))),
+            )
+            .order_by("employee__name", "leave_type__name", "year")[:2000]
+        )
+        table_rows = [
+            [
+                row["employee__employee_id"], row["employee__name"], row["employee__department"] or "—",
+                row["leave_type__name"], row["year"], row["granted"], row["taken"], row["available"],
+            ]
+            for row in balance_rows
+        ]
+        return {
+            "view_type": "leave_report",
+            "metrics": [
+                _metric("Granted Days", totals["granted"], "All leave buckets in your permitted scope"),
+                _metric("Consumed Days", totals["consumed"], "Days reserved from leave buckets", "amber"),
+                _metric("Available Days", totals["remaining"], "After consumption and forfeiture", "green"),
+            ],
+            "breakdown_title": "Leave Balance",
+            "table_headers": ["Employee ID", "Employee", "Department", "Leave Type", "Year", "Allocated", "Taken", "Remaining"],
+            "table_rows": table_rows,
+            "filter_employee": employee_query,
+            "filter_leave_type": leave_type_id,
+            "leave_types": list(
+                _scoped(user, "leave-types", LeaveType).order_by("name").values_list("pk", "name")[:500]
+            ),
+        }
+
+    if feature_slug == "leave-count":
+        requests = _scoped(user, "leave-requests", LeaveRequest).filter(status=LeaveRequest.Status.APPROVED).defer("attachment_content")
+        totals = requests.aggregate(requests=Count("id"), days=Coalesce(Sum("days"), Value(Decimal("0"))))
+        breakdown = list(
+            requests.values("employee__employee_id", "employee__name", "leave_type")
+            .annotate(total=Coalesce(Sum("days"), Value(Decimal("0"))), count=Count("pk"))
+            .order_by("employee__name", "leave_type")[:2000]
+        )
+        return {
+            "view_type": "leave_report",
+            "metrics": [
+                _metric("Approved Requests", totals["requests"], "Approved leave requests in your permitted scope"),
+                _metric("Approved Days", totals["days"], "Total approved leave days", "green"),
+            ],
+            "breakdown_title": "Leave Count",
+            "table_headers": ["Employee ID", "Employee", "Leave Type", "Requests", "Days"],
+            "table_rows": [
+                [row["employee__employee_id"], row["employee__name"], row["leave_type"], row["count"], row["total"]]
+                for row in breakdown
+            ],
+        }
+
+    movements = _scoped(user, "leave-movements", LeaveMovement).select_related("employee", "leave_type")
+    totals = movements.aggregate(rows=Count("id"), days=Coalesce(Sum("days"), Value(Decimal("0"))))
+    breakdown = list(
+        movements.values("movement_type")
+        .annotate(total=Count("id"))
+        .order_by("movement_type")
+    )
+    movement_labels = dict(LeaveMovement.MovementType.choices)
+    movement_rows = list(
+        movements.annotate(balance_after=Window(
+            expression=Sum("days"),
+            partition_by=[F("employee_id"), F("leave_type_id")],
+            order_by=["movement_date", "pk"],
+            frame=RowRange(start=None, end=0),
+        ))
+        .order_by("-movement_date", "-pk")[:2000]
+    )
+    return {
+        "view_type": "leave_report",
+        "metrics": [
+            _metric("Leave Movements", totals["rows"], "Ledger entries in your permitted scope"),
+            _metric("Net Movement Days", totals["days"], "Sum of signed leave ledger days", "green"),
+        ],
+        "breakdown_title": "Leave Movement",
+        "table_headers": ["Date", "Employee", "Department", "Leave Type", "Movement", "Direction", "Days", "Balance After", "Reference", "Notes"],
+        "table_rows": [
+            [
+                row.movement_date, row.employee.name, row.employee.department or "—", row.leave_type.name,
+                movement_labels.get(row.movement_type, row.movement_type),
+                "Credit" if row.days >= 0 else "Debit", abs(row.days), row.balance_after,
+                row.reference, row.notes,
+            ]
+            for row in movement_rows
+        ],
+    }
+
+
+def _leave_analysis(user, params=None):
+    """Aggregate Leave Analysis by employee, type, and request month."""
+    params = params or {}
+    requests = _scoped(user, "leave-requests", LeaveRequest).defer("attachment_content")
+    employee_query = (params.get("employee") or "").strip()
+    if employee_query:
+        requests = requests.filter(
+            Q(employee__name__icontains=employee_query)
+            | Q(employee__employee_id__icontains=employee_query)
+        )
+    leave_type_id = (params.get("leave_type") or "").strip()
+    if leave_type_id.isdigit():
+        requests = requests.filter(leave_type_record_id=int(leave_type_id))
+    date_from = parse_date(params.get("date_from", "")) if params.get("date_from") else None
+    date_to = parse_date(params.get("date_to", "")) if params.get("date_to") else None
+    if date_from:
+        requests = requests.filter(start_date__gte=date_from)
+    if date_to:
+        requests = requests.filter(start_date__lte=date_to)
+    rows = list(
+        requests.annotate(month=TruncMonth("start_date"))
+        .values("employee__employee_id", "employee__name", "leave_type", "month")
+        .annotate(request_count=Count("pk"), days=Coalesce(Sum("days"), Value(Decimal("0"))))
+        .order_by("employee__name", "leave_type", "month")[:2000]
+    )
+    return {
+        "view_type": "leave_report",
+        "breakdown_title": "Leave Analysis",
+        "metrics": [
+            _metric("Leave Requests", sum(row["request_count"] for row in rows), "Grouped by employee, leave type, and month"),
+            _metric("Leave Days", sum((row["days"] for row in rows), Decimal("0")), "Requested day total", "green"),
+        ],
+        "table_headers": ["Employee ID", "Employee", "Leave Type", "Month", "Requests", "Days"],
+        "table_rows": [
+            [row["employee__employee_id"], row["employee__name"], row["leave_type"], row["month"], row["request_count"], row["days"]]
+            for row in rows
+        ],
+        "filter_employee": employee_query,
+        "filter_leave_type": leave_type_id,
+        "filter_date_from": date_from,
+        "filter_date_to": date_to,
+        "leave_types": list(
+            _scoped(user, "leave-types", LeaveType).order_by("name").values_list("pk", "name")[:500]
+        ),
     }

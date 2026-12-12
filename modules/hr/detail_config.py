@@ -37,9 +37,25 @@ from .attendance_changes import (
 from .attendance_integrity import transition_attendance_integrity_case
 from .raw_attendance import (
     edit_raw_attendance,
+    filter_raw_attendance_list,
     raw_attendance_deletable,
+    raw_attendance_list_columns,
     raw_attendance_list_context,
+    reset_raw_attendance_to_pending,
     transition_raw_attendance,
+)
+from .overtime_rule_forms import OvertimeRuleForm
+from .overtime_rule_views import (
+    filter_overtime_rule_list,
+    overtime_rule_create,
+    overtime_rule_workspace,
+)
+from .overtime_forms import OvertimeRequestForm
+from .overtime_views import (
+    filter_overtime_list,
+    overtime_create,
+    overtime_list_metrics,
+    overtime_workspace,
 )
 from .contract_views import (
     contract_attachment_download,
@@ -74,6 +90,10 @@ from .forms import (
     EmployeeDocumentBulkUploadForm,
     EmployeeDocumentForm,
     EmployeeDisciplinaryForm,
+    LeaveEncashmentForm,
+    LeaveAllocationRequestForm,
+    LeaveAllocationForm,
+    LeaveRequestForm,
     EmployeeOffboardingForm,
     EmployeeOnboardingForm,
     EmploymentContractForm,
@@ -81,9 +101,15 @@ from .forms import (
     OnboardingChecklistForm,
     RawAttendanceForm,
 )
+from .leave_buckets import current_allocation_availability
+from .leave_encashments import transition_leave_encashment
+from .leave_opening_balances import finalize_leave_opening_balance
+from .leave_requests import transition_leave_request
+from .leave_allocation_requests import transition_leave_allocation_request
 
 
 ENTITY_MODELS = {
+    "overtime": hr_models.OvertimeRequest,
     "attendance": Attendance,
     "raw-attendance": hr_models.RawAttendance,
     "attendance-change-requests": hr_models.AttendanceChangeRequest,
@@ -125,6 +151,7 @@ ENTITY_MODELS = {
     "employee-document-bulk-uploads": hr_models.EmployeeDocumentBulkUpload,
     "employee-document-bulk-upload-lines": hr_models.EmployeeDocumentBulkUploadLine,
     "employee-document-history": hr_models.EmployeeDocumentHistory,
+    "hr-settings": hr_models.HRSetting,
     "attendance-recompute-transactions": hr_models.AttendanceRecomputeTransaction,
     "attendance-change-request-lines": hr_models.AttendanceChangeRequestLine,
     "attendance-calculations": hr_models.AttendanceCalculation,
@@ -133,11 +160,27 @@ ENTITY_MODELS = {
     "attendance-status-lines": hr_models.AttendanceStatusLine,
     "attendance-integrity-cases": hr_models.AttendanceIntegrityCase,
     "leave-bulk-operations": hr_models.LeaveBulkOperation,
+    "leave-requests": hr_models.LeaveRequest,
+    "leave-types": hr_models.LeaveType,
+    "leave-blackout-periods": hr_models.LeaveBlackoutPeriod,
+    "leave-allocations": hr_models.LeaveAllocation,
+    "leave-allocation-requests": hr_models.LeaveAllocationRequest,
+    "leave-structures": hr_models.LeaveStructure,
+    "leave-structure-lines": hr_models.LeaveStructureLine,
+    "leave-opening-balances": hr_models.LeaveOpeningBalance,
+    "leave-movements": hr_models.LeaveMovement,
+    "leave-buckets": hr_models.LeaveBucket,
+    "leave-bucket-consumptions": hr_models.LeaveBucketConsumption,
+    "leave-encashments": hr_models.LeaveEncashment,
+    "leave-encashment-buckets": hr_models.LeaveEncashmentBucket,
+    "employee-leave-structure-assignments": hr_models.EmployeeLeaveStructureAssignment,
     "payroll-disbursements": hr_models.PayrollDisbursement,
     "payroll-disbursement-lines": hr_models.PayrollDisbursementLine,
     "payroll-accounting-events": hr_models.PayrollAccountingEvent,
     "employee-loan-offers": hr_models.EmployeeLoanOffer,
     "career-transition-change-history": hr_models.CareerTransitionChangeHistory,
+    "overtime-rules": hr_models.OvertimeRule,
+    "work-patterns": hr_models.WorkPattern,
     "training-categories": hr_models.TrainingCategory,
     "face-recognition-profiles": hr_models.FaceRecognitionProfile,
     "expense-product-categories": hr_models.ExpenseProductCategory,
@@ -259,15 +302,370 @@ def _offboarding_checklist_list(_request, queryset):
 
 HR_DETAIL_ENTITY_CONFIG = {entity: _build_config(entity, model) for entity, model in ENTITY_MODELS.items()}
 
+
+def _leave_request_handler(instance, action, actor, request):
+    return transition_leave_request(instance, action, actor, reason=request.POST.get("reason", ""))
+
+
+def _leave_encashment_handler(instance, action, actor, _request):
+    return transition_leave_encashment(instance, action, actor)
+
+
+def _leave_opening_balance_handler(instance, _action, actor, _request):
+    return finalize_leave_opening_balance(instance, actor)
+
+
+def _leave_allocation_request_handler(instance, action, actor, request):
+    return transition_leave_allocation_request(
+        instance, action, actor, decision_note=request.POST.get("decision_note", "")
+    )
+
+
+def _create_leave_allocation_request(form, actor):
+    instance = form.save(commit=False)
+    instance.requested_by = actor
+    if instance.employee_id and not instance.company_id:
+        instance.company_id = instance.employee.company_id
+    instance.full_clean()
+    instance.save()
+    form.save_m2m()
+
+
+def _leave_allocation_list_enricher(page_items, _request):
+    availability = current_allocation_availability(page_items)
+    for allocation in page_items:
+        allocation.available_days = availability[allocation.pk]
+
+
+def _leave_request_delete_blocker(instance):
+    if instance.status != hr_models.LeaveRequest.Status.DRAFT:
+        return "Only draft leave requests can be deleted; use the workflow for later states."
+    return ""
+
+
+def _leave_opening_balance_delete_blocker(instance):
+    if instance.status != hr_models.LeaveOpeningBalance.Status.DRAFT:
+        return "Finalized opening balances cannot be deleted."
+    return ""
+
+HR_DETAIL_ENTITY_CONFIG["leave-requests"].update({
+    "title": "Leave Requests",
+    "singular": "Leave Request",
+    "columns": [
+        ("employee", "Employee"), ("leave_type", "Type"), ("start_date", "Start"),
+        ("end_date", "End"), ("portion", "Portion"), ("urgent_leave", "Urgent"),
+        ("hour_from", "From Hour"), ("hour_to", "To Hour"), ("days", "Days"),
+        ("attachment_name", "Evidence"), ("status", "Status"),
+    ],
+    "search": ["employee__employee_id", "employee__name", "leave_type"],
+    "form": LeaveRequestForm,
+    "select_related": ["employee", "leave_type_record", "approver"],
+    "defer": ["attachment_content"],
+    "workflow": {
+        **{
+            key: {**APPROVAL_WORKFLOW[key], "approval_action": key}
+            for key in ("submit", "approve", "reject")
+        },
+        "request_revision": {
+            "label": "Request Revision",
+            "from": ["submitted"],
+            "to": "draft",
+            "optional_reason_label": "Revision note",
+            "handler": _leave_request_handler,
+        },
+        "cancel": {"label": "Cancel", "from": ["draft", "submitted", "approved"], "to": "cancelled", "handler": _leave_request_handler},
+    },
+    "workflow_locked_statuses": {"submitted", "approved", "rejected", "cancelled"},
+    "delete_blocker": _leave_request_delete_blocker,
+})
+
+HR_DETAIL_ENTITY_CONFIG["hr-settings"].update({
+    "title": "HR Settings",
+    "singular": "HR Settings",
+    "columns": [("company", "Company"), ("standard_hours_per_day", "Hours/Day"), ("attendance_tolerance_minutes", "Tolerance Minutes"), ("leave_approval_levels", "Leave Levels"), ("payroll_currency", "Currency")],
+    "search": ["company__name", "payroll_currency"],
+    "form_fields": [
+        "company", "standard_hours_per_day", "attendance_tolerance_minutes",
+        "leave_approval_levels", "overtime_approval_required",
+        "overtime_applied_to", "overtime_extra_leave_type",
+        "combine_split_overtime_periods", "actual_overtime_from_attendance",
+        "actual_overtime_allow_exceed_planned", "employee_change_request_attachment",
+        "attendance_change_past_date_limit", "attendance_change_attachment",
+        "use_face_recognition", "face_similarity_threshold",
+        "allow_out_of_radius_attendance", "payroll_currency",
+    ],
+    "select_related": ["company", "overtime_extra_leave_type"],
+})
+HR_DETAIL_ENTITY_CONFIG["leave-types"].update({
+    "title": "Leave Types",
+    "singular": "Leave Type",
+    "columns": [
+        ("code", "Code"), ("name", "Leave Type"), ("annual_entitlement", "Annual Entitlement"),
+        ("allow_hourly_leave", "Hourly"), ("allow_urgent_leave", "Urgent"), ("paid", "Paid"),
+        ("active", "Active"),
+    ],
+    "search": ["code", "name"],
+    "form_fields": [
+        "company", "code", "name", "annual_entitlement", "day_count_by", "allow_hourly_leave",
+        "allow_urgent_leave", "allow_additional_request_from_employee", "eligible_gender", "min_tenure_value", "min_tenure_unit",
+        "max_days_per_request", "max_consecutive_days", "cooling_period_days", "notice_flat_days",
+        "allow_past_date", "max_past_days", "allow_leave_encashment", "max_encashment_days",
+        "min_retained_balance", "allow_partial_encashment", "encashment_calculation_method",
+        "flat_cash_amount", "paid", "requires_attachment", "attachment_trigger",
+        "attachment_exceed_n_days", "max_file_size_mb", "active",
+    ],
+    "select_related": ["company"],
+})
+
+HR_DETAIL_ENTITY_CONFIG["leave-blackout-periods"].update({
+    "title": "Leave Blackout Periods",
+    "singular": "Leave Blackout Period",
+    "columns": [
+        ("leave_type", "Leave Type"), ("date_start", "Start"), ("date_end", "End"),
+        ("reason", "Reason"), ("active", "Active"),
+    ],
+    "search": ["leave_type__name", "leave_type__code", "reason"],
+    "form_fields": ["leave_type", "date_start", "date_end", "reason", "active"],
+    "select_related": ["leave_type", "leave_type__company"],
+})
+
+HR_DETAIL_ENTITY_CONFIG["leave-allocations"].update({
+    "title": "Leave Allocations",
+    "singular": "Leave Allocation",
+    "columns": [
+        ("employee", "Employee"), ("leave_type", "Leave Type"), ("year", "Year"),
+        ("allocated_days", "Allocated"), ("used_days", "Used"), ("balance_days", "Unconsumed"),
+        ("available_days", "Available Today"), ("expires_on", "Expires"), ("status", "Status"),
+    ],
+    "search": ["employee__employee_id", "employee__name", "leave_type__name"],
+    "form": LeaveAllocationForm,
+    "select_related": ["employee", "leave_type"],
+    "workflow": APPROVAL_WORKFLOW,
+    "workflow_locked_statuses": {"submitted", "approved", "rejected", "cancelled"},
+    "deletable": False,
+    "list_item_enricher": _leave_allocation_list_enricher,
+})
+
+HR_DETAIL_ENTITY_CONFIG["leave-allocation-requests"].update({
+    "title": "Leave Allocation Requests",
+    "singular": "Leave Allocation Request",
+    "columns": [
+        ("reference", "Reference"), ("employee", "Employee"), ("request_type", "Allocation Type"),
+        ("leave_type", "Leave Type"), ("start_date", "Start Date"), ("end_date", "End Date"),
+        ("days", "Days"), ("status", "Status"),
+    ],
+    "search": ["reference", "employee__employee_id", "employee__name", "leave_type__name", "reason"],
+    "form": LeaveAllocationRequestForm,
+    "select_related": ["employee", "leave_type", "requested_by", "approver"],
+    "self_scope_lookup": "employee__user",
+    "workflow": {
+        "submit": {"label": "Submit", "from": ["draft"], "to": "submitted", "primary": True, "approval_action": "submit"},
+        "approve": {"label": "Approve", "from": ["submitted"], "to": "approved", "primary": True, "approval_action": "approve"},
+        "reject": {"label": "Refuse", "from": ["submitted"], "to": "rejected", "approval_action": "reject"},
+        "cancel": {"label": "Cancel", "from": ["draft", "submitted"], "to": "cancelled", "handler": _leave_allocation_request_handler},
+    },
+    "workflow_locked_statuses": {"submitted", "approved", "rejected", "cancelled"},
+    "create_form_handler": _create_leave_allocation_request,
+    "create_success_message": "Leave Allocation Request created successfully.",
+    "deletable": False,
+})
+
+HR_DETAIL_ENTITY_CONFIG.update({
+    "leave-opening-balances": {
+        "model": hr_models.LeaveOpeningBalance,
+        "title": "Leave Opening Balances",
+        "singular": "Leave Opening Balance",
+        "columns": [("employee", "Employee"), ("leave_type", "Leave Type"), ("year", "Year"), ("balance_days", "Available"), ("opening_used", "Previously Used"), ("status", "Status")],
+        "search": ["employee__employee_id", "employee__name", "leave_type__name"],
+        "form_fields": ["employee", "leave_type", "year", "balance_days", "opening_used", "cutoff_date", "expiry_date", "notes"],
+        "select_related": ["employee", "leave_type"],
+        "workflow": {"finalize": {"label": "Finalize Opening Balance", "from": ["draft"], "to": "finalized", "primary": True, "handler": _leave_opening_balance_handler}},
+        "workflow_locked_statuses": {"finalized", "locked"},
+        "delete_blocker": _leave_opening_balance_delete_blocker,
+    },
+    "leave-movements": {
+        "model": hr_models.LeaveMovement,
+        "title": "Leave Movements",
+        "singular": "Leave Movement",
+        "columns": [("movement_date", "Date"), ("employee", "Employee"), ("leave_type", "Leave Type"), ("movement_type", "Type"), ("days", "Days")],
+        "search": ["employee__employee_id", "employee__name", "leave_type__name", "reference"],
+        "form_fields": ["employee", "leave_type", "movement_date", "movement_type", "days", "reference", "notes"],
+        "select_related": ["employee", "leave_type"],
+        "creatable": False, "editable": False, "deletable": False,
+    },
+    "leave-buckets": {
+        "model": hr_models.LeaveBucket,
+        "title": "Leave Count Buckets",
+        "singular": "Leave Count Bucket",
+        "columns": [("employee", "Employee"), ("leave_type", "Leave Type"), ("original_days", "Granted"), ("consumed_days", "Consumed"), ("forfeited_days", "Forfeited"), ("remaining_days", "Remaining"), ("expiry_date", "Expires"), ("status", "Status")],
+        "search": ["employee__employee_id", "employee__name", "leave_type__name", "cycle_key"],
+        "form_fields": ["employee", "leave_type", "allocation", "year", "source", "cycle_key", "original_days", "consumed_days", "forfeited_days", "start_valid_date", "expiry_date", "status"],
+        "select_related": ["employee", "leave_type", "allocation"],
+        "creatable": False, "editable": False, "deletable": False,
+    },
+    "leave-bucket-consumptions": {
+        "model": hr_models.LeaveBucketConsumption,
+        "title": "Leave Bucket Consumption",
+        "singular": "Leave Bucket Consumption",
+        "columns": [("leave_request", "Leave Request"), ("bucket", "Bucket"), ("days", "Days"), ("reversed_at", "Reversed At")],
+        "search": ["leave_request__employee__employee_id", "leave_request__employee__name", "bucket__cycle_key"],
+        "form_fields": ["leave_request", "bucket", "days", "reversed_at"],
+        "select_related": ["leave_request__employee", "bucket__employee", "bucket__leave_type"],
+        "creatable": False, "editable": False, "deletable": False,
+    },
+    "leave-encashments": {
+        "model": hr_models.LeaveEncashment,
+        "title": "Leave Encashments",
+        "singular": "Leave Encashment",
+        "columns": [("reference", "Reference"), ("request_date", "Date"), ("employee", "Employee"), ("leave_type", "Leave Type"), ("days", "Days"), ("amount", "Amount"), ("status", "Status")],
+        "search": ["reference", "employee__employee_id", "employee__name", "leave_type__name"],
+        "form": LeaveEncashmentForm,
+        "select_related": ["employee", "leave_type", "approver"],
+        "workflow": {
+            "submit": {"label": "Submit", "from": ["draft"], "to": "submitted", "primary": True, "handler": _leave_encashment_handler},
+            "approve": {"label": "Approve", "from": ["submitted"], "to": "approved", "primary": True, "handler": _leave_encashment_handler},
+            "reject": {"label": "Refuse", "from": ["submitted"], "to": "rejected", "handler": _leave_encashment_handler},
+            "cancel": {"label": "Cancel", "from": ["draft", "submitted", "approved", "waiting_for_payroll"], "to": "cancelled", "handler": _leave_encashment_handler},
+            "assign-payroll": {"label": "Assign to Payroll", "from": ["approved"], "to": "waiting_for_payroll", "handler": _leave_encashment_handler},
+        },
+        "workflow_locked_statuses": {"submitted", "approved", "waiting_for_payroll", "payroll_generated", "rejected", "cancelled"},
+        "deletable": False,
+    },
+    "leave-encashment-buckets": {
+        "model": hr_models.LeaveEncashmentBucket,
+        "title": "Encashment Bucket Reservations",
+        "singular": "Encashment Bucket Reservation",
+        "columns": [("encashment", "Encashment"), ("bucket", "Bucket"), ("days", "Days"), ("status", "Status"), ("posted_at", "Posted"), ("reversed_at", "Reversed")],
+        "search": ["encashment__reference", "encashment__employee__employee_id", "encashment__employee__name"],
+        "form_fields": ["encashment", "bucket", "days", "status", "posted_at", "reversed_at"],
+        "select_related": ["encashment__employee", "bucket__employee", "bucket__leave_type"],
+        "creatable": False, "editable": False, "deletable": False,
+    },
+})
+
+HR_DETAIL_ENTITY_CONFIG["leave-structures"].update({
+    "title": "Leave Structures",
+    "singular": "Leave Structure",
+    "columns": [("code", "Code"), ("name", "Structure"), ("company", "Company"), ("active", "Active")],
+    "search": ["code", "name"],
+    "form_fields": ["company", "code", "name", "active"],
+    "select_related": ["company"],
+})
+
+HR_DETAIL_ENTITY_CONFIG["leave-structure-lines"].update({
+    "title": "Leave Structure Lines",
+    "singular": "Leave Structure Line",
+    "columns": [
+        ("leave_structure", "Structure"), ("leave_type", "Leave Type"),
+        ("entitlement_days", "Entitlement"), ("carry_forward_days", "Carry Forward"),
+        ("minimum_service_months", "Minimum Service (Months)"),
+    ],
+    "search": ["leave_structure__code", "leave_structure__name", "leave_type__code", "leave_type__name"],
+    "form_fields": ["leave_structure", "leave_type", "entitlement_days", "carry_forward_days", "minimum_service_months"],
+    "select_related": ["company", "leave_structure", "leave_type"],
+})
+
+HR_DETAIL_ENTITY_CONFIG["employee-leave-structure-assignments"].update({
+    "title": "Employee Leave Structure Assignments",
+    "singular": "Employee Leave Structure Assignment",
+    "columns": [("employee", "Employee"), ("leave_structure", "Structure"), ("active", "Active")],
+    "search": ["employee__employee_id", "employee__name", "leave_structure__code", "leave_structure__name"],
+    "form_fields": ["employee", "leave_structure", "active"],
+    "select_related": ["company", "employee", "leave_structure"],
+    "deletable": False,
+})
+
+HR_DETAIL_ENTITY_CONFIG["overtime"].update({
+    "title": "Manage Overtimes",
+    "singular": "Overtime",
+    "columns": [
+        ("reference", "Reference"),
+        ("employee", "Employee"),
+        ("department", "Department"),
+        ("overtime_type", "Overtime Type"),
+        ("date_from", "Date From"),
+        ("date_to", "Date To"),
+        ("planned_hours", "Planned Hours"),
+        ("actual_hours", "Actual Hours"),
+        ("total_overtime_fee", "Total Overtime Fee"),
+        ("status", "Status"),
+    ],
+    "search": [
+        "reference", "employee__employee_id", "employee__name", "employee__department",
+    ],
+    "form": OvertimeRequestForm,
+    "select_related": ["employee", "company", "overtime_rule", "request_by", "approver"],
+    "create_handler": overtime_create,
+    "edit_handler": overtime_workspace,
+    "allow_readonly_detail": True,
+    "list_filter_builder": filter_overtime_list,
+    "list_filter_template": "hr/_overtime_list_filters.html",
+    "list_metrics_builder": overtime_list_metrics,
+    "view_modes": ("list", "form"),
+    "page_size": 80,
+})
+
+HR_DETAIL_ENTITY_CONFIG["overtime-rules"].update({
+    "title": "Overtime Rules",
+    "singular": "Overtime Rule",
+    "columns": [
+        ("name", "Rule Name"),
+        ("code", "Code"),
+        ("company", "Company"),
+        ("compensation_method", "Compensation Method"),
+        ("minimum_time", "Minimum Time (Minutes)"),
+        ("use_ot_limitation", "With Limitation"),
+    ],
+    "search": ["name", "code", "company__name", "company__code"],
+    "form": OvertimeRuleForm,
+    "form_fields": OvertimeRuleForm.Meta.fields,
+    "select_related": ["company"],
+    "create_handler": overtime_rule_create,
+    "edit_handler": overtime_rule_workspace,
+    "allow_readonly_detail": True,
+    "list_filter_builder": filter_overtime_rule_list,
+    "list_filter_template": "hr/_overtime_rule_list_filters.html",
+    "view_modes": ("list", "form"),
+    "page_size": 80,
+})
+
+HR_DETAIL_ENTITY_CONFIG["work-patterns"].update({
+    "title": "Work Patterns",
+    "singular": "Work Pattern",
+    "columns": [
+        ("code", "Code"),
+        ("name", "Pattern"),
+        ("calendar", "Calendar"),
+        ("overtime_rule", "Overtime Rule"),
+        ("cycle_days", "Cycle Days"),
+        ("active", "Active"),
+    ],
+    "search": ["code", "name", "calendar__name", "overtime_rule__name", "pattern"],
+    "form_fields": [
+        "company",
+        "calendar",
+        "overtime_rule",
+        "code",
+        "name",
+        "pattern",
+        "cycle_days",
+        "active",
+    ],
+    "select_related": ["company", "calendar", "overtime_rule"],
+})
+
 HR_DETAIL_ENTITY_CONFIG["attendance"].update({
     "title": "Employee Attendance",
     "singular": "Employee Attendance",
     "columns": [
         ("employee", "Employee"),
+        ("company", "Company"),
         ("attendance_date", "Working Date"),
         ("check_in_at", "Check In"),
         ("check_out_at", "Check Out"),
-        ("status", "Primary Status"),
+        ("break_check_in", "Break Check In"),
+        ("break_check_out", "Break Check Out"),
+        ("primary_status", "Primary Status"),
     ],
     "search": [
         "employee__employee_id",
@@ -307,24 +705,39 @@ HR_DETAIL_ENTITY_CONFIG["raw-attendance"].update({
     "title": "Raw Attendance",
     "singular": "Raw Attendance Event",
     "columns": [
-        ("captured_at", "Captured At"),
         ("employee", "Employee"),
+        ("company", "Company"),
+        ("attendance_time", "Attendance Time"),
+        ("attendance_source", "Attendance Source"),
+        ("attendance_break", "Attendance Break"),
+        ("attendance_address", "Attendance Address"),
         ("event_type", "Event"),
         ("source", "Source"),
         ("approval_status", "Approval"),
-        ("processed", "Processed"),
+        ("state", "State"),
+        ("retry_count", "Retry Count"),
+        ("last_processed_at", "Last Processed At"),
+        ("last_error_code", "Last Error Code"),
     ],
     "search": [
         "employee__employee_id",
         "employee__name",
+        "employee__company__code",
+        "employee__company__name",
         "source",
         "device_identifier",
         "source_event_key",
+        "work_location__name",
+        "last_error_code",
+        "processing_error",
     ],
     "form": RawAttendanceForm,
     "form_fields": RawAttendanceForm.Meta.fields,
-    "select_related": ["employee", "work_location", "approval_by"],
+    "select_related": ["employee__company", "work_location", "approval_by"],
     "defer": ["face_image_content"],
+    "list_columns_builder": raw_attendance_list_columns,
+    "list_filter_builder": filter_raw_attendance_list,
+    "list_filter_template": "hr/_raw_attendance_filters.html",
     "view_modes": ("list", "form"),
     "post_edit_handler": edit_raw_attendance,
     "list_context_builder": raw_attendance_list_context,
@@ -355,7 +768,10 @@ HR_DETAIL_ENTITY_CONFIG["raw-attendance"].update({
         },
         "process": {
             "label": "Process Day",
-            "from": [hr_models.RawAttendance.ApprovalStatus.APPROVED],
+            "from": [
+                hr_models.RawAttendance.ApprovalStatus.APPROVED,
+                hr_models.RawAttendance.ApprovalStatus.NOT_REQUIRED,
+            ],
             "to": hr_models.RawAttendance.ApprovalStatus.APPROVED,
             "primary": True,
             "available": lambda instance: not instance.processed,
@@ -363,6 +779,20 @@ HR_DETAIL_ENTITY_CONFIG["raw-attendance"].update({
             "handler": lambda instance, actor: transition_raw_attendance(
                 instance, "process", actor
             ),
+        },
+        "reset-to-pending": {
+            "label": "Reset to Pending",
+            "from": [
+                hr_models.RawAttendance.ApprovalStatus.APPROVED,
+                hr_models.RawAttendance.ApprovalStatus.NOT_REQUIRED,
+            ],
+            "to": hr_models.RawAttendance.ApprovalStatus.APPROVED,
+            "preserve_status": True,
+            "available": lambda instance: instance.state in {
+                hr_models.RawAttendance.State.FAILED,
+                hr_models.RawAttendance.State.PROCESSED,
+            },
+            "handler": reset_raw_attendance_to_pending,
         },
     },
 })
@@ -1257,6 +1687,7 @@ HR_DETAIL_ENTITY_CONFIG["attendance-status-definitions"].update({
     "singular": "Attendance Status",
     "columns": [
         ("code", "Code"), ("name", "Status"), ("category", "Category"),
+        ("analysis_category", "Attendance Category"),
         ("sequence", "Sequence"), ("active", "Active"),
     ],
     "select_related": ["company"],

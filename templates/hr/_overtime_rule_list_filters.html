@@ -1,0 +1,16 @@
+<form method="get" class="panel compact-form" aria-label="Overtime Rule filters">
+  {% if query %}<input type="hidden" name="q" value="{{ query }}">{% endif %}
+  <div class="form-grid">
+    <div class="field">
+      <label for="overtime-rule-state-filter">Status</label>
+      <select id="overtime-rule-state-filter" name="state">
+        <option value="active" {% if not request.GET.state or request.GET.state == 'active' %}selected{% endif %}>Active</option>
+        <option value="archived" {% if request.GET.state == 'archived' %}selected{% endif %}>Archived</option>
+        <option value="all" {% if request.GET.state == 'all' %}selected{% endif %}>All</option>
+      </select>
+    </div>
+    <label class="field field-checkbox"><span>With Limitation</span><input type="checkbox" name="limitation" value="1" {% if request.GET.limitation == '1' %}checked{% endif %}></label>
+    <label class="field field-checkbox"><span>Localization Preset</span><input type="checkbox" name="localization" value="1" {% if request.GET.localization == '1' %}checked{% endif %}></label>
+  </div>
+  <button class="btn btn-secondary" type="submit">Apply filters</button>
+</form>

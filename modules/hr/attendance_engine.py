@@ -263,6 +263,13 @@ def formula_matches(conditions, values):
 
 
 def _default_status_map(company_id):
+    analysis_categories = {
+        "PRESENT": AttendanceStatusDefinition.AnalysisCategory.WORK,
+        "ABSENT": AttendanceStatusDefinition.AnalysisCategory.ABSENCE,
+        "LATE": AttendanceStatusDefinition.AnalysisCategory.WORK,
+        "OVERTIME": AttendanceStatusDefinition.AnalysisCategory.WORK,
+        "MISSING_CHECKOUT": AttendanceStatusDefinition.AnalysisCategory.WORK,
+    }
     existing = {
         item.code: item
         for item in AttendanceStatusDefinition.objects.filter(company_id=company_id, code__in=[row[0] for row in DEFAULT_STATUSES])
@@ -273,6 +280,7 @@ def _default_status_map(company_id):
             code=code,
             name=name,
             category=category,
+            analysis_category=analysis_categories[code],
             sequence=sequence,
         )
         for code, name, category, sequence in DEFAULT_STATUSES
@@ -495,7 +503,10 @@ def process_employee_day(employee_id, work_date, *, expected_company_id=None):
         RawAttendance.objects.select_for_update(of=("self",))
         .filter(
             employee_id=employee.pk,
-            approval_status=RawAttendance.ApprovalStatus.APPROVED,
+            approval_status__in=[
+                RawAttendance.ApprovalStatus.APPROVED,
+                RawAttendance.ApprovalStatus.NOT_REQUIRED,
+            ],
             captured_at__gte=window_start,
             captured_at__lt=window_end,
         )
@@ -552,7 +563,16 @@ def process_employee_day(employee_id, work_date, *, expected_company_id=None):
         attendance.save(update_fields=[*attendance_values, "updated_at"])
 
     persist_calculation(attendance, employee, schedule, shift, proposal)
-    raw_queryset.update(processed=True, processing_error="", updated_at=timezone.now())
+    processed_at = timezone.now()
+    raw_queryset.update(
+        processed=True,
+        state=RawAttendance.State.PROCESSED,
+        processing_started_at=None,
+        last_processed_at=processed_at,
+        last_error_code="",
+        processing_error="",
+        updated_at=processed_at,
+    )
     return attendance, proposal, [event.pk for event in raw_events]
 
 
@@ -563,7 +583,10 @@ def process_raw_event(raw_id, *, expected_company_id=None):
         .defer("face_image_content")
         .get(pk=raw_id)
     )
-    if raw.approval_status != RawAttendance.ApprovalStatus.APPROVED:
+    if raw.approval_status not in {
+        RawAttendance.ApprovalStatus.APPROVED,
+        RawAttendance.ApprovalStatus.NOT_REQUIRED,
+    }:
         raise ValidationError("Only approved raw attendance can be processed.")
     work_date = work_date_for_raw(raw.employee, raw)
     return process_employee_day(

@@ -7,6 +7,7 @@ from django.conf import settings
 from django import forms
 from django.contrib import messages
 from django.db import transaction
+from django.db.models import Q
 from django.http import Http404, HttpResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
@@ -91,11 +92,13 @@ def filter_attendance_list(request, queryset):
     supported_statuses = {value for value, _label in queryset.model.Status.choices}
     if status in supported_statuses:
         queryset = queryset.filter(status=status)
-    primary_status = request.GET.get("primary_status", "").strip()[:40]
+    primary_status = request.GET.get("primary_status", "").strip()[:120]
     if primary_status:
         queryset = queryset.filter(
             status_lines__is_primary=True,
-            status_lines__status_definition__code__iexact=primary_status,
+        ).filter(
+            Q(status_lines__status_definition__code__iexact=primary_status)
+            | Q(status_lines__status_definition__name__iexact=primary_status)
         ).distinct()
     return queryset
 
@@ -113,7 +116,7 @@ def attendance_list_context(request, _queryset):
             "date_to": date_to.isoformat(),
             "company": request.GET.get("company", "").strip(),
             "status": request.GET.get("status", "").strip(),
-            "primary_status": request.GET.get("primary_status", "").strip()[:40],
+            "primary_status": request.GET.get("primary_status", "").strip()[:120],
             "companies": companies,
             "status_choices": Attendance.Status.choices,
         }

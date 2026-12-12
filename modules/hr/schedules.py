@@ -24,6 +24,10 @@ HR_CELERY_BEAT_SCHEDULE = {
         "task": "hr.refresh_employee_document_compliance",
         "schedule": 86400.0,
     },
+    "hr-process-raw-attendance": {
+        "task": "hr.process_raw_attendance",
+        "schedule": 180.0,
+    },
 }
 
 

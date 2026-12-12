@@ -25,10 +25,12 @@ from .payroll_runs import (
     process_payroll_preview_batch,
 )
 from .payroll_payments import mark_payroll_disbursement_failed, prepare_payroll_disbursement_batch
+from .attendance_raw_queue import process_raw_attendance_batch
 
 
 EXPIRY_BATCH_SIZE = 500
 EXPIRY_MAX_BATCHES = 20
+RAW_ATTENDANCE_BATCH_SIZE = 250
 
 
 @shared_task(name="hr.expire_leave_buckets", ignore_result=True)
@@ -39,6 +41,14 @@ def expire_leave_buckets_task():
     ).exists():
         expire_leave_buckets_task.apply_async(countdown=10)
     return touched
+
+
+@shared_task(name="hr.process_raw_attendance", ignore_result=True)
+def process_raw_attendance_task():
+    result = process_raw_attendance_batch(batch_size=RAW_ATTENDANCE_BATCH_SIZE)
+    if result["claimed"] >= RAW_ATTENDANCE_BATCH_SIZE:
+        process_raw_attendance_task.apply_async(countdown=5)
+    return result
 
 
 @shared_task(name="hr.expire_employee_documents", ignore_result=True)

@@ -138,8 +138,8 @@ APP_WORKSPACES = {
     },
     "hr": {
         "tagline": "Manage the employee lifecycle in one workspace",
-        "entities": ["employees", "departments", "contracts", "attendance", "leave-requests", "overtime"],
-        "workflow": ["Set up departments", "Onboard employees", "Run attendance and leave operations"],
+        "entities": ["employees", "departments", "contracts", "attendance", "overtime"],
+        "workflow": ["Set up departments", "Onboard employees", "Run workforce operations"],
     },
     "payroll": {
         "tagline": "Prepare and track employee compensation",
@@ -301,7 +301,7 @@ APP_WORKSPACES["hr"]["entities"].extend(
         "employee-emergency-contacts", "employee-bank-accounts", "employee-dependents", "employee-education",
         "employee-disciplinary", "employee-checklists", "onboarding-checklists", "offboarding-checklists",
         "employee-onboarding", "employee-offboarding", "employee-lifecycle-tasks",
-        "raw-attendance", "shifts", "work-schedules", "schedule-assignments", "leave-types", "leave-allocations", "leave-blackout-periods",
+        "raw-attendance", "shifts", "work-schedules", "schedule-assignments",
         "overtime-rules", "payroll-periods", "salary-components", "travel-requests", "training-programs",
         "cash-advances", "hr-years", "company-holidays", "employee-grades", "skills", "document-types",
         "hr-settings", "loan-types", "loan-policies", "career-transition-types", "career-transition-letters",
@@ -310,15 +310,13 @@ APP_WORKSPACES["hr"]["entities"].extend(
         "job-experience-levels", "employee-categories", "employee-addresses", "employee-relations",
         "working-calendars", "work-patterns", "schedule-exchanges", "contract-types", "contract-allowances",
         "contract-letter-templates", "contract-letters", "disciplinary-stages", "attendance-change-requests", "live-tracking-sessions",
-        "attendance-recomputes", "leave-structures", "leave-opening-balances", "leave-movements",
-        "leave-buckets", "leave-bucket-consumptions",
-        "leave-encashments", "leave-encashment-buckets", "payroll-variables", "salary-packages", "payroll-report-templates",
+        "attendance-recomputes", "payroll-variables", "salary-packages", "payroll-report-templates",
         "employee-loan-requests", "loan-installments", "loan-repayments", "loan-eligibility",
         "training-requests", "training-progress", "advance-cycles", "expense-cycles",
         "advance-limit-consumptions", "expense-limit-consumptions", "employee-id-card-templates",
         "employee-id-cards", "multiple-job-assignments", "organization-configurations", "hr-announcements",
         "contract-allowance-history", "employee-document-bulk-uploads", "employee-document-history",
-        "attendance-recompute-transactions", "leave-bulk-operations", "payroll-disbursements", "payroll-disbursement-lines",
+        "attendance-recompute-transactions", "payroll-disbursements", "payroll-disbursement-lines",
         "payroll-accounting-events", "employee-loan-offers", "career-transition-change-history",
         "training-categories", "face-recognition-profiles", "expense-product-categories", "hr-workflow-audits",
     ]
@@ -465,8 +463,6 @@ for entity in (
     "shifts",
     "work-schedules",
     "schedule-assignments",
-    "leave-types",
-    "leave-allocations",
     "overtime-rules",
     "payroll-periods",
     "salary-components",
@@ -508,11 +504,6 @@ for entity in (
     "attendance-change-requests",
     "live-tracking-sessions",
     "attendance-recomputes",
-    "leave-structures",
-    "leave-opening-balances",
-    "leave-movements",
-    "leave-encashments",
-    "leave-encashment-buckets",
     "payroll-variables",
     "salary-packages",
     "payroll-report-templates",
@@ -550,7 +541,6 @@ ENTITY_MENU_LABELS = {
     "departments": "Departments",
     "contracts": "Employment Contracts",
     "attendance": "Attendance",
-    "leave-requests": "Leave Requests",
     "overtime": "Overtime Requests",
     "payslips": "Payslips",
     "candidates": "Candidates",
@@ -583,8 +573,6 @@ ENTITY_MENU_LABELS = {
     "shifts": "Shift Master",
     "work-schedules": "Work Schedules",
     "schedule-assignments": "Schedule Assignments",
-    "leave-types": "Leave Types",
-    "leave-allocations": "Leave Allocations",
     "overtime-rules": "Overtime Rules",
     "payroll-periods": "Payslip Periods",
     "salary-components": "Salary Components",
@@ -627,11 +615,6 @@ ENTITY_MENU_LABELS = {
     "attendance-change-requests": "Attendance Change Requests",
     "live-tracking-sessions": "Live Tracking Sessions",
     "attendance-recomputes": "Attendance Recompute",
-    "leave-structures": "Leave Structures",
-    "leave-opening-balances": "Leave Opening Balances",
-    "leave-movements": "Leave Movements",
-    "leave-encashments": "Leave Encashments",
-    "leave-encashment-buckets": "Encashment Bucket Reservations",
     "payroll-variables": "Payroll Variables",
     "salary-packages": "Salary Packages",
     "payroll-report-templates": "Payroll Report Templates",
@@ -931,7 +914,6 @@ ENTITY_MENU_LABELS.update(
         "employee-document-bulk-uploads": "Document Bulk Uploads",
         "employee-document-history": "Employee Document History",
         "attendance-recompute-transactions": "Attendance Recompute Transactions",
-        "leave-bulk-operations": "Leave Bulk Operations",
         "payroll-disbursements": "Payroll Disbursements",
         "payroll-disbursement-lines": "Payroll Payment Lines",
         "payroll-accounting-events": "Payroll Accounting Events",
@@ -1574,26 +1556,6 @@ APP_MENU_GROUPS = {
             ],
         },
         {
-            "label": "Leave",
-            "icon": "L",
-            "items": [
-                {"label": "Leave Requests", "entity": "leave-requests"},
-                {"label": "Leave Types", "entity": "leave-types"},
-                {"label": "Leave Blackout Periods", "entity": "leave-blackout-periods"},
-                {"label": "Leave Allocations", "entity": "leave-allocations"},
-                {"label": "Leave Structures", "entity": "leave-structures"},
-                {"label": "Leave Opening Balances", "entity": "leave-opening-balances"},
-                {"label": "Leave Movements", "entity": "leave-movements"},
-                {"label": "Leave Count Buckets", "entity": "leave-buckets"},
-                {"label": "Bucket Consumption", "entity": "leave-bucket-consumptions"},
-                {"label": "Leave Encashments", "entity": "leave-encashments"},
-                {"label": "Encashment Reservations", "entity": "leave-encashment-buckets"},
-                {"label": "Leave Bulk Operations", "entity": "leave-bulk-operations"},
-                {"label": "Leave Dashboard", "feature": "leave-dashboard"},
-                {"label": "Leave Reporting", "feature": "leave-reporting"},
-            ],
-        },
-        {
             "label": "Overtimes",
             "icon": "V",
             "items": [
@@ -1712,7 +1674,6 @@ APP_MENU_GROUPS = {
                     "feature": "employee-analysis",
                     "required_groups": ["HR Super User", "HR Manager", "HR Administrator"],
                 },
-                {"label": "Leave Analysis", "feature": "leave-analysis"},
                 {"label": "Payroll Analysis", "feature": "payroll-analysis"},
             ],
         },
@@ -2049,6 +2010,28 @@ def register_workspace_group(
         ENTITY_MENU_LABELS.setdefault(entity, item["label"])
 
 
+def register_workspace_entities(app_slug, entities, *, labels=None):
+    """Register module-owned entity routes with the generic application workspace."""
+    workspace = APP_WORKSPACES.setdefault(
+        app_slug,
+        {"tagline": "", "entities": [], "workflow": [], "hide_unlisted_menu_entities": True},
+    )
+    for entity in entities:
+        if entity not in workspace["entities"]:
+            workspace["entities"].append(entity)
+        ENTITY_APP_MAP[entity] = app_slug
+        if labels and entity in labels:
+            ENTITY_MENU_LABELS.setdefault(entity, labels[entity])
+
+
+APP_WORKSPACE_FEATURES = {}
+
+
+def register_workspace_feature(app_slug, feature_slug, definition):
+    """Register a module-owned feature route outside its visible menu, if needed."""
+    APP_WORKSPACE_FEATURES.setdefault(app_slug, {})[feature_slug] = dict(definition)
+
+
 def register_workspace_contribution(app_slug, *, group_label, group_icon, items):
     """Backward-compatible registration for flat module-owned entity leaves."""
     register_workspace_group(
@@ -2172,7 +2155,7 @@ def hr_feature_definition(feature_slug):
                     ),
                     "group_items": group["items"],
                 }
-    return None
+    return APP_WORKSPACE_FEATURES.get("hr", {}).get(feature_slug)
 
 
 APP_DEPENDENCIES = {

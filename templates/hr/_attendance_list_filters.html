@@ -15,8 +15,8 @@
       {% endfor %}
     </select>
   </label>
-  <label>Primary Status Code
-    <input class="form-control" type="search" name="primary_status" value="{{ attendance_filter.primary_status }}" maxlength="40" placeholder="e.g. PRESENT">
+  <label>Primary Status
+    <input class="form-control" type="search" name="primary_status" value="{{ attendance_filter.primary_status }}" maxlength="120" placeholder="Status code or name">
   </label>
   <label>Legacy Status
     <select class="form-control" name="status">

@@ -60,7 +60,8 @@ class LeaveEncashmentWorkflowTests(TestCase):
         EmploymentContract.objects.create(
             employee=self.employee,
             number="LEC-CONTRACT",
-            contract_type=self.contract_type,
+            contract_type=self.contract_type.code,
+            contract_type_record=self.contract_type,
             start_date=self.today - timedelta(days=1),
             base_salary=Decimal("2200"),
             status=EmploymentContract.Status.ACTIVE,
@@ -256,7 +257,8 @@ class LeaveEncashmentWorkflowTests(TestCase):
             )
             EmploymentContract.objects.create(
                 employee=employee, number=f"LEC-CONTRACT-{bucket_count}",
-                contract_type=self.contract_type,
+                contract_type=self.contract_type.code,
+                contract_type_record=self.contract_type,
                 start_date=self.today - timedelta(days=1), base_salary=Decimal("2200"),
                 status=EmploymentContract.Status.ACTIVE,
             )

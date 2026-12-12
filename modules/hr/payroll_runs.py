@@ -24,6 +24,7 @@ from .models import (
     LeaveRequest,
     LeaveEncashment,
     OvertimeRequest,
+    OvertimeRequestLine,
     PayrollPeriod,
     PayrollAccountingEvent,
     PayrollRun,
@@ -91,11 +92,13 @@ def _check_counts(run):
         attendance_date__range=(period.date_start, period.date_end),
         status=ApprovalStatus.SUBMITTED,
     ).order_by().count()
-    pending_overtime = OvertimeRequest.objects.filter(
+    overtime_scope = OvertimeRequestLine.objects.filter(
         employee_id__in=cohort_ids,
-        overtime_date__range=(period.date_start, period.date_end),
-        status=LeaveRequest.Status.SUBMITTED,
-    ).order_by().count()
+        date__range=(period.date_start, period.date_end),
+    )
+    pending_overtime = overtime_scope.filter(
+        request__status=OvertimeRequest.Status.WAITING_APPROVAL,
+    ).order_by().values("request_id").distinct().count()
     pending_leave = LeaveRequest.objects.filter(
         employee_id__in=cohort_ids,
         start_date__lte=period.date_end,
@@ -108,11 +111,12 @@ def _check_counts(run):
         end_date__gte=period.date_start,
         status=LeaveRequest.Status.APPROVED,
     ).filter(Q(leave_type_record__isnull=True) | Q(leave_type_record__paid=False)).order_by().count()
-    approved_overtime = OvertimeRequest.objects.filter(
-        employee_id__in=cohort_ids,
-        overtime_date__range=(period.date_start, period.date_end),
-        status=LeaveRequest.Status.APPROVED,
-    ).order_by().count()
+    approved_overtime = overtime_scope.filter(
+        request__status__in={
+            OvertimeRequest.Status.APPROVED,
+            OvertimeRequest.Status.ACTUAL_RECORDED,
+        },
+    ).order_by().values("request_id").distinct().count()
     attendance_exceptions = Attendance.objects.filter(
         employee_id__in=cohort_ids,
         attendance_date__range=(period.date_start, period.date_end),
@@ -155,8 +159,8 @@ def _check_counts(run):
          f"{pending_leave} leave request(s) are awaiting approval."),
         ("unpaid_leave", "Unpaid or Unclassified Leave", "blocking", approved_unpaid_or_unknown_leave,
          f"{approved_unpaid_or_unknown_leave} approved leave request(s) need a payroll deduction or classification."),
-        ("approved_overtime", "Approved Overtime", "blocking", approved_overtime,
-         f"{approved_overtime} approved overtime request(s) need payroll valuation."),
+        ("approved_overtime", "Overtime Ready to Recompute/Close", "blocking", approved_overtime,
+         f"{approved_overtime} overtime request(s) still need recompute or closing."),
         ("absence", "Attendance Exceptions", "blocking", attendance_exceptions,
          f"{attendance_exceptions} non-present attendance day(s) need payroll valuation."),
         ("encashment_assignment", "Unassigned Encashments", "blocking", unassigned_encashments,
@@ -249,6 +253,18 @@ def _waiting_encashments(employee_ids, period):
     }
 
 
+def _payable_overtime(employee_ids, period):
+    return {
+        row["employee_id"]: row["total"]
+        for row in OvertimeRequestLine.objects.filter(
+            employee_id__in=employee_ids,
+            date__range=(period.date_start, period.date_end),
+            request__status=OvertimeRequest.Status.DONE,
+            request__applied_to=OvertimeRequest.AppliedTo.PAYSLIP,
+        ).order_by().values("employee_id").annotate(total=Sum("overtime_fee"))
+    }
+
+
 @transaction.atomic
 def start_payroll_preview(record, actor, *, schedule=True):
     run = PayrollRun.objects.select_for_update().select_related("period").get(pk=record.pk)
@@ -293,6 +309,7 @@ def process_payroll_preview_batch(run_id, *, batch_size=200, schedule_next=True)
         return False
     snapshots = _effective_compensations(employee_ids, run.period)
     encashments = _waiting_encashments(employee_ids, run.period)
+    overtime = _payable_overtime(employee_ids, run.period)
     lines = []
     gross_total = deduction_total = net_total = Decimal("0.00")
     blocked = 0
@@ -302,7 +319,8 @@ def process_payroll_preview_batch(run_id, *, batch_size=200, schedule_next=True)
         allowance = snapshot.allowance_amount if snapshot else Decimal("0.00")
         deduction = snapshot.deduction_amount if snapshot else Decimal("0.00")
         encashment = encashments.get(employee_id, Decimal("0.00"))
-        gross = basic + allowance + encashment
+        overtime_amount = overtime.get(employee_id, Decimal("0.00"))
+        gross = basic + allowance + encashment + overtime_amount
         net = gross - deduction
         issue = "" if snapshot and net >= 0 else (
             "No approved effective compensation snapshot." if snapshot is None else "Net pay cannot be negative."
@@ -320,6 +338,7 @@ def process_payroll_preview_batch(run_id, *, batch_size=200, schedule_next=True)
             basic_salary=basic,
             allowance_amount=allowance,
             encashment_amount=encashment,
+            overtime_amount=overtime_amount,
             deduction_amount=deduction,
             gross_amount=gross,
             net_amount=net,
@@ -430,10 +449,14 @@ def process_payroll_generation_batch(run_id, *, batch_size=200, schedule_next=Tr
         employee_id__in=employee_ids,
         attendance_date__range=(run.period.date_start, run.period.date_end),
         status=ApprovalStatus.SUBMITTED,
-    ).exists() or OvertimeRequest.objects.filter(
+    ).exists() or OvertimeRequestLine.objects.filter(
         employee_id__in=employee_ids,
-        overtime_date__range=(run.period.date_start, run.period.date_end),
-        status__in=[LeaveRequest.Status.SUBMITTED, LeaveRequest.Status.APPROVED],
+        date__range=(run.period.date_start, run.period.date_end),
+        request__status__in={
+            OvertimeRequest.Status.WAITING_APPROVAL,
+            OvertimeRequest.Status.APPROVED,
+            OvertimeRequest.Status.ACTUAL_RECORDED,
+        },
     ).exists() or LeaveRequest.objects.filter(
         employee_id__in=employee_ids,
         start_date__lte=run.period.date_end,
@@ -471,6 +494,9 @@ def process_payroll_generation_batch(run_id, *, batch_size=200, schedule_next=Tr
         by_employee[encashment.employee_id] += encashment.amount
     if any(by_employee[line.employee_id] != line.encashment_amount for line in lines):
         raise ValidationError("Leave encashments changed after the payroll preview.")
+    overtime = _payable_overtime(employee_ids, run.period)
+    if any(overtime.get(line.employee_id, Decimal("0.00")) != line.overtime_amount for line in lines):
+        raise ValidationError("Completed Overtime changed after the payroll preview.")
     Payslip.objects.bulk_create([
         Payslip(
             employee_id=line.employee_id,
@@ -479,7 +505,7 @@ def process_payroll_generation_batch(run_id, *, batch_size=200, schedule_next=Tr
             period_start=run.period.date_start,
             period_end=run.period.date_end,
             basic_salary=line.basic_salary,
-            allowances=line.allowance_amount + line.encashment_amount,
+            allowances=line.allowance_amount + line.encashment_amount + line.overtime_amount,
             deductions=line.deduction_amount,
             net_salary=line.net_amount,
             status=Payslip.Status.DRAFT,

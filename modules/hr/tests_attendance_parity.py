@@ -5,7 +5,7 @@ from zoneinfo import ZoneInfo
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
 from django.db import connection
-from django.test import TestCase
+from django.test import RequestFactory, TestCase
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 
@@ -15,6 +15,7 @@ from modules.apphub.workspaces import app_menu_groups
 from .attendance_changes import transition_attendance_change_request
 from .attendance_engine import create_scheduled_absences, process_employee_day
 from .attendance_integrity import scan_attendance_integrity, transition_attendance_integrity_case
+from .attendance_views import filter_attendance_list
 from .detail_config import HR_DETAIL_ENTITY_CONFIG
 from .forms import RawAttendanceForm
 from .models import (
@@ -24,6 +25,7 @@ from .models import (
     AttendanceFormulaRule,
     AttendanceIntegrityCase,
     AttendanceStatusDefinition,
+    AttendanceStatusLine,
     EmployeeDisciplinary,
     HRSetting,
     RawAttendance,
@@ -113,6 +115,66 @@ class AttendanceParityTests(TestCase):
         process_employee_day(self.employee.pk, self.work_date)
         self.assertEqual(AttendanceCalculation.objects.filter(attendance=attendance).count(), 1)
         self.assertEqual(attendance.status_lines.count(), 3)
+
+    def test_attendance_list_aliases_match_hmx_company_break_and_primary_status_fields(self):
+        attendance = Attendance.objects.create(
+            employee=self.employee,
+            attendance_date=self.work_date,
+        )
+        status, _created = AttendanceStatusDefinition.objects.get_or_create(
+            company=self.company,
+            code="PRESENT",
+            defaults={
+                "name": "Present",
+                "category": AttendanceStatusDefinition.Category.PRIMARY,
+                "analysis_category": AttendanceStatusDefinition.AnalysisCategory.WORK,
+            },
+        )
+        AttendanceStatusLine.objects.create(
+            attendance=attendance,
+            status_definition=status,
+            is_primary=True,
+        )
+        break_out = timezone.make_aware(datetime.combine(self.work_date, time(12)))
+        break_in = timezone.make_aware(datetime.combine(self.work_date, time(13)))
+        AttendanceCalculation.objects.create(
+            attendance=attendance,
+            break_out_at=break_out,
+            break_in_at=break_in,
+        )
+
+        listed = Attendance.objects.select_related(
+            "employee__company", "calculation"
+        ).prefetch_related("status_lines__status_definition").get(pk=attendance.pk)
+
+        self.assertEqual(listed.company, self.company)
+        self.assertEqual(listed.primary_status, status)
+        self.assertEqual(listed.break_check_in, break_out)
+        self.assertEqual(listed.break_check_out, break_in)
+        self.assertIn(("break_check_in", "Break Check In"), HR_DETAIL_ENTITY_CONFIG["attendance"]["columns"])
+
+    def test_attendance_primary_status_filter_accepts_status_name(self):
+        attendance = Attendance.objects.create(
+            employee=self.employee,
+            attendance_date=self.work_date,
+        )
+        status = AttendanceStatusDefinition.objects.create(
+            company=self.company,
+            code="FIELD",
+            name="Field Work",
+            category=AttendanceStatusDefinition.Category.PRIMARY,
+            analysis_category=AttendanceStatusDefinition.AnalysisCategory.WORK,
+        )
+        AttendanceStatusLine.objects.create(
+            attendance=attendance,
+            status_definition=status,
+            is_primary=True,
+        )
+        request = RequestFactory().get("/", {"primary_status": "Field Work"})
+
+        filtered = filter_attendance_list(request, Attendance.objects.all())
+
+        self.assertEqual(list(filtered.values_list("pk", flat=True)), [attendance.pk])
 
     def test_open_attendance_becomes_closed_when_checkout_arrives(self):
         self._punch(8, 0, RawAttendance.EventType.CHECK_IN)

@@ -41,6 +41,7 @@ from .models import (
     EmploymentContract,
     HRSetting,
     LeaveAllocation,
+    LeaveAllocationRequest,
     LeaveEncashment,
     LeaveRequest,
     LifecycleStatus,
@@ -645,7 +646,10 @@ class LeaveRequestForm(StyledModelForm):
 
     class Meta:
         model = LeaveRequest
-        fields = ["employee", "leave_type_record", "start_date", "end_date", "portion", "reason"]
+        fields = [
+            "employee", "leave_type_record", "start_date", "end_date", "portion", "urgent_leave",
+            "hour_from", "hour_to", "reason",
+        ]
 
     def clean_leave_type_record(self):
         leave_type = self.cleaned_data["leave_type_record"]
@@ -663,19 +667,34 @@ class LeaveRequestForm(StyledModelForm):
             ".pdf", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".doc", ".docx", ".xls", ".xlsx"
         }:
             raise forms.ValidationError("Attachment type is not allowed.")
-        leave_type = self.cleaned_data.get("leave_type_record")
-        maximum_mb = leave_type.max_file_size_mb if leave_type else 5
-        if attachment.size == 0 or attachment.size > maximum_mb * 1024 * 1024:
-            raise forms.ValidationError(f"Attachment must be between 1 byte and {maximum_mb} MB.")
+        if attachment.size == 0:
+            raise forms.ValidationError("Attachment must not be empty.")
         return attachment
 
     def clean(self):
         cleaned = super().clean()
         leave_type = cleaned.get("leave_type_record")
-        if leave_type and leave_type.requires_attachment and leave_type.attachment_trigger == "always" and not (
-            cleaned.get("attachment") or self.instance.attachment_content
+        urgent_leave = cleaned.get("urgent_leave", False)
+        if urgent_leave and leave_type and not leave_type.allow_urgent_leave:
+            self.add_error("urgent_leave", "Urgent leave is not enabled for this leave type.")
+        attachment = cleaned.get("attachment")
+        if attachment and leave_type and attachment.size > leave_type.max_file_size_mb * 1024 * 1024 and not urgent_leave:
+            self.add_error("attachment", f"Attachment must not exceed {leave_type.max_file_size_mb} MB.")
+        if (
+            not urgent_leave and leave_type and leave_type.requires_attachment
+            and leave_type.attachment_trigger == "always"
+            and not (attachment or self.instance.attachment_content)
         ):
             self.add_error("attachment", "Evidence is required for this leave type.")
+        if cleaned.get("portion") == LeaveRequest.Portion.HOURS:
+            if not leave_type or (
+                not cleaned.get("urgent_leave") and not leave_type.allow_hourly_leave
+            ):
+                self.add_error("portion", "Hourly leave is not enabled for this leave type.")
+            if cleaned.get("start_date") != cleaned.get("end_date"):
+                self.add_error("end_date", "An hourly leave request must cover one date.")
+            if cleaned.get("hour_from") is None or cleaned.get("hour_to") is None:
+                self.add_error("hour_from", "Enter the start and end time for hourly leave.")
         return cleaned
 
     def save(self, commit=True):
@@ -697,6 +716,45 @@ class LeaveAllocationForm(StyledModelForm):
     class Meta:
         model = LeaveAllocation
         fields = ["employee", "leave_type", "year", "allocated_days", "valid_from", "expires_on"]
+
+
+class LeaveAllocationRequestForm(StyledModelForm):
+    attachment = forms.FileField(required=False)
+
+    class Meta:
+        model = LeaveAllocationRequest
+        fields = [
+            "employee", "request_type", "leave_type", "overtime_request", "reason",
+            "start_date", "end_date", "half_day",
+        ]
+
+    def clean(self):
+        cleaned = super().clean()
+        attachment = self.cleaned_data.get("attachment")
+        leave_type = cleaned.get("leave_type")
+        if attachment and leave_type and attachment.size > leave_type.max_file_size_mb * 1024 * 1024:
+            self.add_error("attachment", f"Attachment must not exceed {leave_type.max_file_size_mb} MB.")
+        required = bool(
+            leave_type
+            and leave_type.requires_attachment
+            and leave_type.attachment_trigger == "always"
+        )
+        if required and not attachment and not getattr(self.instance, "attachment_content", None):
+            self.add_error("attachment", "Evidence is required for this leave type.")
+        return cleaned
+
+    def save(self, commit=True):
+        instance = super().save(commit=False)
+        attachment = self.cleaned_data.get("attachment")
+        if attachment:
+            instance.attachment_name = Path(attachment.name).name[:255]
+            instance.attachment_content_type = (attachment.content_type or "application/octet-stream")[:120]
+            attachment.seek(0)
+            instance.attachment_content = attachment.read()
+        if commit:
+            instance.save()
+            self.save_m2m()
+        return instance
 
 
 class LeaveEncashmentForm(StyledModelForm):
@@ -727,7 +785,27 @@ class RawAttendanceForm(StyledModelForm):
             "mock_location",
             "face_similarity",
             "note",
+            "approval_status",
+            "state",
+            "processing_started_at",
+            "retry_count",
+            "last_processed_at",
+            "last_error_code",
+            "processing_error",
         ]
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        for field_name in (
+            "approval_status",
+            "state",
+            "processing_started_at",
+            "retry_count",
+            "last_processed_at",
+            "last_error_code",
+            "processing_error",
+        ):
+            self.fields[field_name].disabled = True
 
     def clean(self):
         cleaned = super().clean()

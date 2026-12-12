@@ -303,6 +303,8 @@ class ERPIntegrityTests(TestCase):
             "live-tracking-sessions",
             "attendance-recomputes",
             "leave-structures",
+            "leave-structure-lines",
+            "employee-leave-structure-assignments",
             "leave-opening-balances",
             "leave-movements",
             "leave-encashments",
@@ -640,6 +642,7 @@ class ERPIntegrityTests(TestCase):
         self.assertContains(hr_response, "Loan Management")
         self.assertContains(hr_response, "Career Transition")
         self.assertContains(hr_response, "Employee Expenses")
+        self.assertContains(hr_response, "Leave Management")
         self.assertContains(hr_response, "Human Resources Dashboard")
         self.assertContains(hr_response, 'href="/app/business-units/"')
         self.assertContains(hr_response, 'href="/app/employee-onboarding/"')
@@ -653,6 +656,9 @@ class ERPIntegrityTests(TestCase):
         self.assertContains(hr_response, "#icon-users")
         self.assertContains(hr_response, 'href="/app/departments/"')
         self.assertContains(hr_response, 'href="/app/leave-requests/"')
+        self.assertContains(hr_response, 'href="/app/leave-structures/"')
+        self.assertContains(hr_response, 'href="/app/leave-structure-lines/"')
+        self.assertContains(hr_response, 'href="/app/employee-leave-structure-assignments/"')
         self.assertContains(
             hr_response,
             f'href="{application_launch_url(self.user, "pos")}"',
@@ -743,10 +749,23 @@ class ERPIntegrityTests(TestCase):
             "expense-analysis",
             "employee-analysis",
             "attendance-analysis",
+            "leave-balance",
+            "leave-count",
+            "leave-movement",
+            "my-leave-balance",
             "leave-analysis",
             "payroll-analysis",
         ]
         for feature in analytic_features:
+            with self.subTest(feature=feature):
+                response = self.client.get(f"/apps/hr/feature/{feature}/")
+                self.assertEqual(response.status_code, 200)
+                self.assertNotContains(response, "Navigation is ready")
+
+    def test_leave_report_pages_render(self):
+        call_command("sync_apps", verbosity=0)
+        self.client.force_login(self.user)
+        for feature in ("leave-balance", "leave-count", "leave-movement", "leave-analysis", "my-leave-balance"):
             with self.subTest(feature=feature):
                 response = self.client.get(f"/apps/hr/feature/{feature}/")
                 self.assertEqual(response.status_code, 200)
@@ -1322,7 +1341,7 @@ class HRRecordRuleTests(TestCase):
         self.client.force_login(self.employee_user)
         response = self.client.get("/apps/hr/", follow=True)
         self.assertEqual(response.status_code, 200)
-        self.assertContains(response, 'href="/app/leave-requests/"')
+        self.assertContains(response, 'href="/app/leave-requests/?scope=mine"')
         self.assertNotContains(response, 'href="/app/hr-settings/"')
         dashboard_response = self.client.get("/dashboard/")
         self.assertNotContains(dashboard_response, 'href="/app/hr-settings/"')

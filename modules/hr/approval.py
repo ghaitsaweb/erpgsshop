@@ -1,10 +1,12 @@
-"""HR-owned Approval Workflow adapters for employment contracts."""
+"""HR-owned adapters that connect domain transitions to Approval Workflow."""
 
 from django.urls import reverse
 
 from modules.approval_workflow.adapters import register_approval_adapter
 
 from .contracts import transition_employment_contract
+from .leave_allocation_requests import transition_leave_allocation_request
+from .leave_requests import transition_leave_request
 
 
 def submit_contract_for_approval(contract, actor):
@@ -30,6 +32,80 @@ def contract_decision_url(contract):
     return reverse("entity_edit", kwargs={"entity": "contracts", "pk": contract.pk})
 
 
+def _apply_leave_transition(request, action, actor, transition, reason=""):
+    updated = transition(request, action, actor, reason=reason)
+    details = dict(getattr(updated, "_workflow_audit_details", {}) or {})
+    if reason:
+        details.setdefault("reason", reason)
+    request._workflow_audit_details = details
+    return updated
+
+
+def _leave_request_submit(request, actor):
+    return _apply_leave_transition(
+        request,
+        "submit",
+        actor,
+        transition_leave_request,
+    )
+
+
+def _leave_request_lifecycle(request, action, actor, reason=""):
+    return _apply_leave_transition(
+        request,
+        action,
+        actor,
+        transition_leave_request,
+        reason=reason,
+    )
+
+
+def _leave_request_result(request, action, actor, reason=""):
+    return _apply_leave_transition(
+        request,
+        action,
+        actor,
+        transition_leave_request,
+        reason=reason,
+    )
+
+
+def _leave_allocation_request_submit(request, actor):
+    return _apply_leave_allocation_transition(request, "submit", actor)
+
+
+def _leave_allocation_request_lifecycle(request, action, actor, reason=""):
+    return _apply_leave_allocation_transition(
+        request,
+        action,
+        actor,
+        reason=reason,
+    )
+
+
+def _leave_allocation_request_result(request, action, actor, reason=""):
+    return _apply_leave_allocation_transition(
+        request,
+        action,
+        actor,
+        reason=reason,
+    )
+
+
+def _apply_leave_allocation_transition(request, action, actor, *, reason=""):
+    updated = transition_leave_allocation_request(
+        request,
+        action,
+        actor,
+        decision_note=reason,
+    )
+    details = {"days": str(updated.days)}
+    if reason:
+        details["reason"] = reason
+    request._workflow_audit_details = details
+    return updated
+
+
 def register_hr_approval_adapters():
     register_approval_adapter(
         "gsshop_hr.employmentcontract",
@@ -38,4 +114,22 @@ def register_hr_approval_adapters():
         result=apply_contract_approval_result,
         company_id=contract_company_id,
         decision_url=contract_decision_url,
+    )
+    register_approval_adapter(
+        "gsshop_hr.leaverequest",
+        submit=_leave_request_submit,
+        lifecycle=_leave_request_lifecycle,
+        result=_leave_request_result,
+        company_id=lambda request: request.employee.company_id,
+        decision_url=lambda request: reverse("entity_edit", kwargs={"entity": "leave-requests", "pk": request.pk}),
+    )
+    register_approval_adapter(
+        "gsshop_hr.leaveallocationrequest",
+        submit=_leave_allocation_request_submit,
+        lifecycle=_leave_allocation_request_lifecycle,
+        result=_leave_allocation_request_result,
+        company_id=lambda request: request.employee.company_id,
+        decision_url=lambda request: reverse(
+            "entity_edit", kwargs={"entity": "leave-allocation-requests", "pk": request.pk}
+        ),
     )

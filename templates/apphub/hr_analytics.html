@@ -138,6 +138,46 @@
         </div>
       </aside>
     </div>
+  {% elif analytics.view_type == "leave_report" %}
+    <section class="panel accounting-report-filters">
+      <form method="get" class="accounting-filter-grid">
+        <label>
+          <span>Employee</span>
+          <input type="search" name="employee" value="{{ analytics.filter_employee }}" placeholder="Name or employee ID">
+        </label>
+        <label>
+          <span>Leave Type</span>
+          <select name="leave_type">
+            <option value="">All leave types</option>
+            {% for leave_type_id, leave_type_name in analytics.leave_types %}
+              <option value="{{ leave_type_id }}" {% if analytics.filter_leave_type == leave_type_id|stringformat:"s" %}selected{% endif %}>{{ leave_type_name }}</option>
+            {% endfor %}
+          </select>
+        </label>
+        {% if analytics.filter_date_from != None or analytics.filter_date_to != None or analytics.view_type == "leave_report" %}
+          {% if analytics.breakdown_title == "Leave Analysis" %}
+            <label><span>From</span><input type="date" name="date_from" value="{{ analytics.filter_date_from|date:'Y-m-d' }}"></label>
+            <label><span>To</span><input type="date" name="date_to" value="{{ analytics.filter_date_to|date:'Y-m-d' }}"></label>
+          {% endif %}
+        {% endif %}
+        <div class="accounting-filter-actions"><button class="btn btn-primary" type="submit">Apply</button></div>
+      </form>
+    </section>
+    <section class="panel">
+      <div class="panel-head"><h2>{{ analytics.breakdown_title }}</h2></div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr>{% for header in analytics.table_headers %}<th>{{ header }}</th>{% endfor %}</tr></thead>
+          <tbody>
+            {% for row in analytics.table_rows %}
+              <tr>{% for cell in row %}<td>{{ cell|default:"—" }}</td>{% endfor %}</tr>
+            {% empty %}
+              <tr><td colspan="{{ analytics.table_headers|length }}" class="empty">No data in your access scope.</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </section>
   {% else %}
   <div class="dashboard-grid">
     <section class="panel">

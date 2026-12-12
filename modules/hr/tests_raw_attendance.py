@@ -4,14 +4,14 @@ from zoneinfo import ZoneInfo
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
 from django.db import connection
-from django.test import TestCase
+from django.test import RequestFactory, TestCase
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 
 from core.models import Attendance, Company, Employee
 
 from .models import AttendanceChangeRequest, HRWorkflowAudit, RawAttendance, ScheduleAssignment, Shift, WorkSchedule
-from .raw_attendance import process_raw_attendance
+from .raw_attendance import filter_raw_attendance_list, process_raw_attendance
 
 
 class RawAttendanceProcessingTests(TestCase):
@@ -58,6 +58,9 @@ class RawAttendanceProcessingTests(TestCase):
         self.assertEqual(attendance.status, Attendance.Status.PRESENT)
         self.assertTrue(first.processed)
         self.assertTrue(second.processed)
+        self.assertEqual(first.state, RawAttendance.State.PROCESSED)
+        self.assertIsNotNone(first.last_processed_at)
+        self.assertEqual(first.retry_count, 0)
         audit = HRWorkflowAudit.objects.get(entity="raw-attendance", action="process")
         self.assertEqual((audit.previous_status, audit.new_status), ("unprocessed", "processed"))
         self.assertEqual(audit.details["raw_ids"], [first.pk, second.pk])
@@ -65,6 +68,82 @@ class RawAttendanceProcessingTests(TestCase):
         self._action(second)
         self.assertEqual(Attendance.objects.filter(employee=self.employee, attendance_date=self.work_date).count(), 1)
         self.assertEqual(HRWorkflowAudit.objects.filter(entity="raw-attendance", action="process").count(), 1)
+
+    def test_failed_raw_processing_is_visible_and_retryable(self):
+        break_only = self._punch(12, RawAttendance.EventType.BREAK_OUT)
+
+        with self.assertRaisesMessage(ValidationError, "At least one approved work punch"):
+            process_raw_attendance(break_only)
+
+        break_only.refresh_from_db()
+        self.assertEqual(break_only.state, RawAttendance.State.FAILED)
+        self.assertEqual(break_only.retry_count, 1)
+        self.assertEqual(break_only.last_error_code, "PROCESSING_ERROR")
+        self.assertIn("work punch", break_only.last_error_message)
+
+        self._punch(8, RawAttendance.EventType.CHECK_IN)
+        self._punch(17, RawAttendance.EventType.CHECK_OUT)
+        process_raw_attendance(break_only)
+
+        break_only.refresh_from_db()
+        self.assertEqual(break_only.state, RawAttendance.State.PROCESSED)
+        self.assertEqual(break_only.retry_count, 1)
+        self.assertEqual(break_only.last_error_code, "")
+
+    def test_not_required_approval_status_can_process_raw_punches(self):
+        first = self._punch(8, RawAttendance.EventType.CHECK_IN)
+        second = self._punch(17, RawAttendance.EventType.CHECK_OUT)
+        RawAttendance.objects.filter(pk__in=[first.pk, second.pk]).update(
+            approval_status=RawAttendance.ApprovalStatus.NOT_REQUIRED
+        )
+
+        process_raw_attendance(first)
+
+        first.refresh_from_db()
+        second.refresh_from_db()
+        self.assertEqual(first.state, RawAttendance.State.PROCESSED)
+        self.assertEqual(second.state, RawAttendance.State.PROCESSED)
+
+    def test_raw_attendance_list_exposes_hmx_processing_columns(self):
+        raw = self._punch(8, RawAttendance.EventType.CHECK_IN)
+        raw.state = RawAttendance.State.FAILED
+        raw.retry_count = 2
+        raw.last_error_code = "PROCESSING_ERROR"
+        raw.processing_error = "The source punch needs review."
+        raw.save(update_fields=["state", "retry_count", "last_error_code", "processing_error"])
+
+        response = self.client.get("/app/raw-attendance/")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTemplateUsed(response, "core/entity_list.html")
+        for label in (
+            "Attendance Time",
+            "Attendance Source",
+            "Attendance Break",
+            "Approval",
+            "State",
+            "Retry Count",
+            "Last Processed At",
+            "Last Error Code",
+        ):
+            self.assertContains(response, label)
+        self.assertContains(response, "PROCESSING_ERROR")
+
+    def test_raw_attendance_filters_match_processing_state_break_and_error(self):
+        work = self._punch(8, RawAttendance.EventType.CHECK_IN)
+        break_event = self._punch(12, RawAttendance.EventType.BREAK_OUT)
+        break_event.state = RawAttendance.State.FAILED
+        break_event.last_error_code = "PROCESSING_ERROR"
+        break_event.save(update_fields=["state", "last_error_code"])
+        request = RequestFactory().get(
+            "/",
+            {"state": "failed", "punch_kind": "break", "error_code": "processing_error"},
+        )
+
+        matched = filter_raw_attendance_list(request, RawAttendance.objects.all())
+
+        self.assertEqual(list(matched.values_list("pk", flat=True)), [break_event.pk])
+        self.assertNotEqual(work.pk, break_event.pk)
 
     def test_repeated_punches_use_first_check_in_and_last_valid_check_out(self):
         first = self._punch(8, RawAttendance.EventType.CHECK_IN)
@@ -399,6 +478,6 @@ class RawAttendanceProcessingTests(TestCase):
                 response = self.client.get("/app/attendance/")
             self.assertEqual(response.status_code, 200)
             self.assertEqual(len(response.context["rows"]), end)
-            self.assertContains(response, "Raw Check Out At")
+            self.assertContains(response, "Check Out")
             counts.append(len(queries))
         self.assertEqual(counts[0], counts[1])

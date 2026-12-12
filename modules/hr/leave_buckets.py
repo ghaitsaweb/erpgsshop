@@ -7,7 +7,7 @@ from django.db import transaction
 from django.db.models import F, Q, Sum
 from django.utils import timezone
 
-from .models import LeaveAllocation, LeaveBucket, LeaveEncashmentBucket
+from .models import LeaveAllocation, LeaveBucket, LeaveEncashmentBucket, LeaveMovement
 
 
 def locked_leave_buckets(employee_id, leave_type_id, start_date, end_date, years):
@@ -102,6 +102,34 @@ def current_allocation_availability(allocations, *, today=None):
                 if allocation.status == "approved" and valid_from <= today <= expires_on
                 else Decimal("0")
             )
+    pairs = {}
+    pair_filter = Q()
+    for allocation in allocations:
+        key = (allocation.employee_id, allocation.leave_type_id)
+        pairs.setdefault(key, []).append(allocation)
+        pair_filter |= Q(employee_id=key[0], leave_type_id=key[1])
+    if pairs:
+        # `allocations` is one bounded table page; aggregate output has at most one row per pair.
+        overdraft_by_pair = {}
+        overdraft_rows = (
+            LeaveMovement.objects.filter(
+                pair_filter,
+                leave_request__isnull=False,
+                allocation__isnull=True,
+            )
+            .values("employee_id", "leave_type_id")
+            .annotate(total=Sum("days"))
+        )
+        for row in overdraft_rows.iterator(chunk_size=100):
+            overdraft_by_pair[(row["employee_id"], row["leave_type_id"])] = max(
+                -row["total"], Decimal("0")
+            )
+        for key, pair_allocations in pairs.items():
+            overdraft = overdraft_by_pair.get(key, Decimal("0"))
+            for allocation in sorted(pair_allocations, key=lambda row: (row.year, row.pk)):
+                reduction = min(available.get(allocation.pk, Decimal("0")), overdraft)
+                available[allocation.pk] = max(available.get(allocation.pk, Decimal("0")) - reduction, Decimal("0"))
+                overdraft -= reduction
     return available
 
 

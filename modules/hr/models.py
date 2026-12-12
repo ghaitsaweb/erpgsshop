@@ -291,6 +291,7 @@ class LeaveRequest(TimeStampedModel):
     class Portion(models.TextChoices):
         FULL = "full", "Full day"
         HALF = "half", "Half day"
+        HOURS = "hours", "Hourly"
 
     class Status(models.TextChoices):
         DRAFT = "draft", "Draft"
@@ -307,6 +308,10 @@ class LeaveRequest(TimeStampedModel):
     start_date = models.DateField()
     end_date = models.DateField()
     portion = models.CharField(max_length=8, choices=Portion.choices, default=Portion.FULL)
+    urgent_leave = models.BooleanField(default=False)
+    hour_from = models.DecimalField(max_digits=4, decimal_places=2, blank=True, null=True)
+    hour_to = models.DecimalField(max_digits=4, decimal_places=2, blank=True, null=True)
+    reservation_cycle = models.PositiveIntegerField(default=0, editable=False)
     days = models.DecimalField(max_digits=6, decimal_places=2, default=0, editable=False)
     reason = models.TextField(blank=True)
     attachment_name = models.CharField(max_length=255, blank=True)
@@ -326,6 +331,19 @@ class LeaveRequest(TimeStampedModel):
             errors["end_date"] = "End date must be on or after start date."
         if self.portion == self.Portion.HALF and self.start_date and self.end_date != self.start_date:
             errors["portion"] = "A half-day request must cover one date."
+        if self.portion == self.Portion.HOURS:
+            if self.start_date and self.end_date != self.start_date:
+                errors["portion"] = "An hourly leave request must cover one date."
+            if self.hour_from is None or self.hour_to is None:
+                errors["hour_from"] = "Start and end times are required for hourly leave."
+            elif self.hour_from < 0 or self.hour_from >= 24 or self.hour_to <= 0 or self.hour_to > 24 or self.hour_to <= self.hour_from:
+                errors["hour_to"] = "Enter a valid hourly leave range within one day."
+            if (
+                self.leave_type_record_id
+                and not self.urgent_leave
+                and not self.leave_type_record.allow_hourly_leave
+            ):
+                errors["portion"] = "Hourly leave is not enabled for this leave type."
         if self.employee_id and self.leave_type_record_id:
             if self.employee.company_id != self.leave_type_record.company_id:
                 errors["leave_type_record"] = "Leave type must belong to the employee company."
@@ -337,18 +355,302 @@ class LeaveRequest(TimeStampedModel):
 
 
 class OvertimeRequest(TimeStampedModel):
+    class Status(models.TextChoices):
+        DRAFT = "draft", "Draft"
+        WAITING_APPROVAL = "waiting_approval", "Waiting Approval"
+        APPROVED = "approved", "Approved"
+        ACTUAL_RECORDED = "actual_recorded", "Recompute Overtime"
+        DONE = "done", "Done"
+        REJECTED = "rejected", "Rejected"
+        CANCELLED = "cancelled", "Cancelled"
+
+    class OvertimeType(models.TextChoices):
+        PLANNED = "planned", "Planned (With Request)"
+        DIRECT = "direct", "Direct (Without Planned)"
+
+    class AppliedTo(models.TextChoices):
+        PAYSLIP = "payslip", "Payslip"
+        EXTRA_LEAVE = "extra_leave", "Extra Leave"
+
+    reference = models.CharField(max_length=64, default="New", db_index=True)
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.DRAFT, db_index=True)
+    overtime_type = models.CharField(
+        max_length=20,
+        choices=OvertimeType.choices,
+        default=OvertimeType.PLANNED,
+        db_index=True,
+    )
+    applied_to = models.CharField(max_length=20, choices=AppliedTo.choices, default=AppliedTo.PAYSLIP)
+    extra_leave_type = models.ForeignKey(
+        "LeaveType",
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="overtime_conversion_requests",
+    )
+    extra_leave_tier_snapshot = models.JSONField(default=list, blank=True)
+    combine_split_overtime_periods = models.BooleanField(default=False)
+    actual_recompute_needed = models.BooleanField(default=False, db_index=True)
+
+    company = models.ForeignKey(
+        Company,
+        on_delete=models.PROTECT,
+        related_name="overtime_requests",
+        blank=True,
+        null=True,
+    )
     employee = models.ForeignKey(Employee, on_delete=models.PROTECT, related_name="overtime_requests")
-    overtime_date = models.DateField(default=timezone.localdate)
-    hours = models.DecimalField(max_digits=5, decimal_places=2, validators=[MinValueValidator(Decimal("0.25"))])
+    employees = models.ManyToManyField(Employee, related_name="managed_overtime_requests", blank=True)
+    request_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="overtime_requests_made",
+    )
+    approver = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="overtime_approvals",
+    )
+
+    date_from = models.DateField(blank=True, null=True, db_index=True)
+    date_to = models.DateField(blank=True, null=True)
+    planned_start = models.DecimalField(max_digits=6, decimal_places=2, blank=True, null=True)
+    planned_end = models.DecimalField(max_digits=6, decimal_places=2, blank=True, null=True)
+    planned_hours = models.DecimalField(max_digits=8, decimal_places=2, default=0, editable=False)
     reason = models.TextField(blank=True)
-    status = models.CharField(max_length=16, choices=LeaveRequest.Status.choices, default=LeaveRequest.Status.DRAFT)
-    approver = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, blank=True, null=True, related_name="overtime_approvals")
+
+    actual_date_from = models.DateField(blank=True, null=True)
+    actual_date_to = models.DateField(blank=True, null=True)
+    actual_start = models.DecimalField(max_digits=6, decimal_places=2, blank=True, null=True)
+    actual_end = models.DecimalField(max_digits=6, decimal_places=2, blank=True, null=True)
+    actual_hours = models.DecimalField(max_digits=8, decimal_places=2, default=0, editable=False)
+    actual_reason = models.TextField(blank=True)
+
+    overtime_rule = models.ForeignKey(
+        "OvertimeRule",
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="overtime_requests",
+    )
+    overtime_rule_policy_snapshot = models.JSONField(default=dict, blank=True)
+    total_coefficient_hours = models.DecimalField(max_digits=12, decimal_places=4, default=0)
+    total_overtime_fee = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+
+    # Retained as hidden migration aliases for pre-parity records and integrations.
+    overtime_date = models.DateField(default=timezone.localdate, editable=False)
+    hours = models.DecimalField(max_digits=8, decimal_places=2, default=0, editable=False)
 
     class Meta:
-        ordering = ["-overtime_date", "employee__name"]
+        ordering = ["-pk"]
+        indexes = [
+            models.Index(fields=["company", "status", "-id"], name="hr_ot_company_status_idx"),
+            models.Index(fields=["employee", "date_from", "status"], name="hr_ot_employee_date_idx"),
+        ]
+
+    @staticmethod
+    def _duration(start, end):
+        if start is None or end is None or end <= start:
+            return Decimal("0")
+        return Decimal(end) - Decimal(start)
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.employee_id:
+            employee_company_id = self.employee.company_id
+            if self.company_id and self.company_id != employee_company_id:
+                errors["employee"] = "Every overtime employee must belong to the request company."
+            elif not self.company_id:
+                self.company_id = employee_company_id
+        if self.overtime_rule_id and self.company_id and self.overtime_rule.company_id != self.company_id:
+            errors["overtime_rule"] = "The schedule Overtime Rule must belong to the same company as the request."
+        for start_name, end_name, message in (
+            ("date_from", "date_to", "Date To must be on or after Date From."),
+            ("actual_date_from", "actual_date_to", "Actual Date To must be on or after Actual Date From."),
+        ):
+            start, end = getattr(self, start_name), getattr(self, end_name)
+            if start and end and end < start:
+                errors[end_name] = message
+        for field_name in ("planned_start", "actual_start"):
+            value = getattr(self, field_name)
+            if value is not None and not Decimal("0") <= value < Decimal("24"):
+                errors[field_name] = "Start time must be between 0:00 and 23:59."
+        for field_name in ("planned_end", "actual_end"):
+            value = getattr(self, field_name)
+            if value is not None and not Decimal("0") <= value <= Decimal("24"):
+                errors[field_name] = "End time must be between 0:00 and 24:00."
+        if errors:
+            raise ValidationError(errors)
+
+    def save(self, *args, **kwargs):
+        if self.date_from and not self.date_to:
+            self.date_to = self.date_from
+        if self.actual_date_from and not self.actual_date_to:
+            self.actual_date_to = self.actual_date_from
+        if not self.company_id and self.employee_id:
+            self.company_id = self.employee.company_id
+        # Header totals are aggregates of all employees/periods after creation.
+        # Do not overwrite service-computed totals when a workflow update saves.
+        if self._state.adding:
+            self.planned_hours = self._duration(self.planned_start, self.planned_end)
+            self.actual_hours = self._duration(self.actual_start, self.actual_end)
+        self.overtime_date = self.actual_date_from or self.date_from or self.overtime_date
+        if self._state.adding:
+            self.hours = self.actual_hours or self.planned_hours
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        if self.status != self.Status.DRAFT:
+            raise ValidationError("Cannot delete an Overtime that is not in Draft status.")
+        return super().delete(*args, **kwargs)
 
     def __str__(self):
-        return f"{self.employee} · {self.overtime_date}"
+        return self.reference or "New Overtime"
+
+    @property
+    def department(self):
+        return self.employee.department if self.employee_id else ""
+
+
+class OvertimeRequestSequence(TimeStampedModel):
+    company = models.OneToOneField(Company, on_delete=models.CASCADE, related_name="overtime_request_sequence")
+    next_number = models.PositiveBigIntegerField(default=1)
+
+    def __str__(self):
+        return f"{self.company.code} OT → {self.next_number}"
+
+
+class OvertimeRequestLine(TimeStampedModel):
+    class DayType(models.TextChoices):
+        WORKDAY = "workday", "Workday"
+        REST_DAY = "rest_day", "Rest Day"
+        REST_DAY_5 = "rest_day_5_working", "Rest Day (5 Days working)"
+        REST_DAY_6 = "rest_day_6_working", "Rest Day (6 Days working)"
+        PUBLIC_HOLIDAY = "public_holiday", "Public Holiday"
+
+    request = models.ForeignKey(OvertimeRequest, on_delete=models.CASCADE, related_name="lines")
+    employee = models.ForeignKey(Employee, on_delete=models.PROTECT, related_name="overtime_request_lines")
+    date = models.DateField(db_index=True)
+    day_type = models.CharField(
+        max_length=24,
+        choices=DayType.choices,
+        default=DayType.WORKDAY,
+    )
+    planned_start = models.DecimalField(max_digits=6, decimal_places=2, blank=True, null=True)
+    planned_end = models.DecimalField(max_digits=6, decimal_places=2, blank=True, null=True)
+    planned_hours = models.DecimalField(max_digits=8, decimal_places=2, default=0, editable=False)
+    overtime_reason = models.TextField(blank=True)
+    actual_start = models.DecimalField(max_digits=6, decimal_places=2, blank=True, null=True)
+    actual_end = models.DecimalField(max_digits=6, decimal_places=2, blank=True, null=True)
+    break_time = models.DecimalField(max_digits=6, decimal_places=2, default=0)
+    actual_hours = models.DecimalField(max_digits=8, decimal_places=2, default=0, editable=False)
+    coefficient_hours = models.DecimalField(max_digits=12, decimal_places=4, default=0)
+    overtime_fee = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+    meal_allowance = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+
+    class Meta:
+        ordering = ["employee_id", "date", "actual_start", "pk"]
+        indexes = [
+            models.Index(fields=["employee", "date"], name="hr_ot_line_employee_date_idx"),
+            models.Index(fields=["request", "employee", "date"], name="hr_ot_line_scope_idx"),
+        ]
+
+    @staticmethod
+    def _duration(start, end, break_time=0):
+        if start is None or end is None or end <= start:
+            return Decimal("0")
+        return max(Decimal(end) - Decimal(start) - Decimal(break_time or 0), Decimal("0"))
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.request_id and self.employee_id:
+            if self.request.company_id and self.employee.company_id != self.request.company_id:
+                errors["employee"] = "Overtime period employee must belong to the request company."
+            if self.request.pk and not self.request.employees.filter(pk=self.employee_id).exists():
+                errors["employee"] = "Overtime period employee must belong to the request selection."
+        if self.break_time is not None and self.break_time < 0:
+            errors["break_time"] = "Recorded Break must be greater than or equal to 0."
+        gross = self._duration(self.actual_start, self.actual_end)
+        if self.break_time and self.break_time > gross:
+            errors["break_time"] = "Recorded Break cannot exceed the gross actual overtime duration."
+        if errors:
+            raise ValidationError(errors)
+
+    def save(self, *args, **kwargs):
+        self.planned_hours = self._duration(self.planned_start, self.planned_end)
+        self.actual_hours = self._duration(self.actual_start, self.actual_end, self.break_time)
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        if self.request.status != OvertimeRequest.Status.DRAFT:
+            raise ValidationError("Confirmed Overtime lines cannot be deleted.")
+        if self.request.lines.exclude(pk=self.pk).count() == 0:
+            raise ValidationError("At least one overtime period is required.")
+        return super().delete(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.request} · {self.employee} · {self.date}"
+
+
+class OvertimeAttendanceSnapshot(TimeStampedModel):
+    request = models.ForeignKey(OvertimeRequest, on_delete=models.CASCADE, related_name="attendance_snapshots")
+    line = models.ForeignKey(OvertimeRequestLine, on_delete=models.CASCADE, related_name="attendance_snapshots")
+    employee = models.ForeignKey(Employee, on_delete=models.SET_NULL, blank=True, null=True)
+    check_in = models.DateTimeField(blank=True, null=True)
+    check_out = models.DateTimeField(blank=True, null=True)
+    worked_hours = models.DecimalField(max_digits=8, decimal_places=2, default=0)
+    attendance_status = models.CharField(max_length=20, blank=True)
+
+    class Meta:
+        ordering = ["check_in", "pk"]
+        constraints = [
+            models.UniqueConstraint(fields=["request", "line"], name="hr_ot_unique_attendance_snapshot"),
+        ]
+
+    def clean(self):
+        super().clean()
+        if self.line_id and self.request_id and self.line.request_id != self.request_id:
+            raise ValidationError({"line": "Overtime attendance snapshots must use a line from the same request."})
+        if self.line_id and self.employee_id and self.line.employee_id != self.employee_id:
+            raise ValidationError({"employee": "Overtime attendance snapshots must use the Overtime Line employee."})
+
+
+class OvertimeExtraLeaveTier(TimeStampedModel):
+    leave_type = models.ForeignKey("LeaveType", on_delete=models.CASCADE, related_name="overtime_extra_leave_tiers")
+    min_ot_hours = models.DecimalField(max_digits=8, decimal_places=2)
+    leave_days_earned = models.DecimalField(max_digits=8, decimal_places=2)
+
+    class Meta:
+        ordering = ["min_ot_hours", "pk"]
+        constraints = [
+            models.UniqueConstraint(fields=["leave_type", "min_ot_hours"], name="hr_ot_leave_unique_threshold"),
+            models.CheckConstraint(condition=models.Q(min_ot_hours__gt=0), name="hr_ot_leave_threshold_positive"),
+            models.CheckConstraint(condition=models.Q(leave_days_earned__gt=0), name="hr_ot_leave_days_positive"),
+        ]
+
+
+class OvertimeLeaveEntitlement(TimeStampedModel):
+    request = models.ForeignKey(OvertimeRequest, on_delete=models.PROTECT, related_name="leave_entitlements")
+    employee = models.ForeignKey(Employee, on_delete=models.PROTECT, related_name="overtime_leave_entitlements")
+    leave_type = models.ForeignKey("LeaveType", on_delete=models.PROTECT, related_name="overtime_entitlements")
+    allocation = models.ForeignKey(
+        "LeaveAllocation",
+        on_delete=models.PROTECT,
+        related_name="overtime_entitlements",
+    )
+    days = models.DecimalField(max_digits=8, decimal_places=2)
+    posted_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["request", "employee"], name="hr_ot_unique_leave_entitlement"),
+        ]
 
 
 class Payslip(TimeStampedModel):
@@ -2005,9 +2307,16 @@ class RawAttendance(TimeStampedModel):
         BREAK_IN = "break_in", "Break In"
 
     class ApprovalStatus(models.TextChoices):
+        NOT_REQUIRED = "not_required", "Not Required"
         APPROVED = "approved", "Approved"
         PENDING = "pending", "Pending Approval"
         REJECTED = "rejected", "Rejected"
+
+    class State(models.TextChoices):
+        PENDING = "pending", "Pending"
+        PROCESSING = "processing", "Processing"
+        PROCESSED = "processed", "Processed"
+        FAILED = "failed", "Failed"
 
     employee = models.ForeignKey(Employee, on_delete=models.PROTECT, related_name="raw_attendance_events")
     captured_at = models.DateTimeField(default=timezone.now)
@@ -2046,6 +2355,11 @@ class RawAttendance(TimeStampedModel):
     )
     approval_at = models.DateTimeField(blank=True, null=True, editable=False)
     rejection_reason = models.TextField(blank=True, editable=False)
+    state = models.CharField(max_length=16, choices=State.choices, default=State.PENDING, db_index=True)
+    processing_started_at = models.DateTimeField(blank=True, null=True)
+    retry_count = models.PositiveIntegerField(default=0)
+    last_processed_at = models.DateTimeField(blank=True, null=True)
+    last_error_code = models.CharField(max_length=80, blank=True)
     processed = models.BooleanField(default=False)
     processing_error = models.TextField(blank=True)
     note = models.CharField(max_length=200, blank=True)
@@ -2069,6 +2383,54 @@ class RawAttendance(TimeStampedModel):
 
     def __str__(self):
         return f"{self.employee} - {self.captured_at}"
+
+    @property
+    def company(self):
+        return self.employee.company
+
+    @property
+    def attendance_time(self):
+        return self.captured_at
+
+    @property
+    def attendance_source(self):
+        return self.source
+
+    @property
+    def attendance_break(self):
+        return self.event_type in {self.EventType.BREAK_OUT, self.EventType.BREAK_IN}
+
+    @property
+    def active_location(self):
+        return self.work_location.name if self.work_location_id else ""
+
+    @property
+    def attendance_address(self):
+        return self.work_location.address if self.work_location_id else ""
+
+    @property
+    def attendance_latitude(self):
+        return self.latitude
+
+    @property
+    def attendance_longitude(self):
+        return self.longitude
+
+    @property
+    def attendance_reason(self):
+        return self.note
+
+    @property
+    def attendance_notes(self):
+        return self.note
+
+    @property
+    def raw_record_notes(self):
+        return self.note
+
+    @property
+    def last_error_message(self):
+        return self.processing_error
 
     def clean(self):
         super().clean()
@@ -2095,11 +2457,17 @@ class Shift(TimeStampedModel):
     start_time = models.TimeField()
     end_time = models.TimeField()
     break_minutes = models.PositiveIntegerField(default=60)
+    minimum_working_hours = models.DecimalField(max_digits=4, decimal_places=2, default=8)
     active = models.BooleanField(default=True)
 
     class Meta:
         ordering = ["name"]
         constraints = [models.UniqueConstraint(fields=["company", "code"], name="unique_shift_code_per_company")]
+
+    def clean(self):
+        super().clean()
+        if self.minimum_working_hours is not None and self.minimum_working_hours <= 0:
+            raise ValidationError({"minimum_working_hours": "Minimum working hours must be greater than zero."})
 
     def __str__(self):
         return f"{self.code} - {self.name}"
@@ -2110,6 +2478,14 @@ class WorkSchedule(TimeStampedModel):
     code = models.CharField(max_length=30)
     name = models.CharField(max_length=100)
     shift = models.ForeignKey(Shift, on_delete=models.PROTECT, related_name="work_schedules")
+    overtime_rule = models.ForeignKey(
+        "OvertimeRule",
+        on_delete=models.PROTECT,
+        related_name="work_schedules",
+        blank=True,
+        null=True,
+        help_text="Overtime policy resolved for effective employee schedule assignments.",
+    )
     working_days = models.CharField(max_length=80, default="Mon,Tue,Wed,Thu,Fri")
     hours_per_day = models.DecimalField(max_digits=4, decimal_places=2, default=8)
     active = models.BooleanField(default=True)
@@ -2167,10 +2543,18 @@ class AttendanceStatusDefinition(TimeStampedModel):
         PRIMARY = "primary", "Primary"
         SECONDARY = "secondary", "Secondary"
 
+    class AnalysisCategory(models.TextChoices):
+        WORK = "work", "Work"
+        LEAVE = "leave", "Leave"
+        ABSENCE = "absence", "Absence"
+        DAY_OFF = "day_off", "Day Off"
+        TRAVEL = "travel", "Travel"
+
     company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="attendance_status_definitions")
     code = models.CharField(max_length=40)
     name = models.CharField(max_length=120)
     category = models.CharField(max_length=16, choices=Category.choices)
+    analysis_category = models.CharField(max_length=16, choices=AnalysisCategory.choices, blank=True)
     sequence = models.PositiveSmallIntegerField(default=10)
     active = models.BooleanField(default=True)
 
@@ -2470,6 +2854,9 @@ class LeaveType(TimeStampedModel):
     name = models.CharField(max_length=100)
     annual_entitlement = models.DecimalField(max_digits=6, decimal_places=2, default=0)
     day_count_by = models.CharField(max_length=16, choices=DayCountBy.choices, default=DayCountBy.WORK_DAY)
+    allow_hourly_leave = models.BooleanField(default=False)
+    allow_urgent_leave = models.BooleanField(default=False)
+    allow_additional_request_from_employee = models.BooleanField(default=False)
     eligible_gender = models.CharField(max_length=8, choices=EligibleGender.choices, default=EligibleGender.ALL)
     min_tenure_value = models.PositiveIntegerField(default=0)
     min_tenure_unit = models.CharField(max_length=8, choices=TenureUnit.choices, default=TenureUnit.DAYS)
@@ -2533,8 +2920,30 @@ class LeaveBlackoutPeriod(TimeStampedModel):
 
 
 class LeaveAllocation(TimeStampedModel):
+    class RequestType(models.TextChoices):
+        BY_DATE = "by_date", "By Date"
+        BY_OVERTIME = "by_overtime", "By Overtime"
+
     employee = models.ForeignKey(Employee, on_delete=models.PROTECT, related_name="leave_allocations")
     leave_type = models.ForeignKey(LeaveType, on_delete=models.PROTECT, related_name="allocations")
+    reference = models.CharField(max_length=80, blank=True, db_index=True)
+    request_type = models.CharField(max_length=20, choices=RequestType.choices, blank=True, default="")
+    overtime_request = models.ForeignKey(
+        "OvertimeRequest", on_delete=models.PROTECT, blank=True, null=True, related_name="leave_allocations"
+    )
+    reason = models.TextField(blank=True)
+    start_date = models.DateField(blank=True, null=True)
+    end_date = models.DateField(blank=True, null=True)
+    half_day = models.BooleanField(default=False)
+    attachment_name = models.CharField(max_length=255, blank=True)
+    attachment_content_type = models.CharField(max_length=120, blank=True)
+    attachment_content = models.BinaryField(blank=True, null=True, editable=False)
+    requested_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.PROTECT, blank=True, null=True, related_name="leave_allocations_requested"
+    )
+    approver = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, blank=True, null=True, related_name="leave_allocation_approvals"
+    )
     year = models.PositiveIntegerField(default=current_year)
     allocated_days = models.DecimalField(max_digits=6, decimal_places=2, default=0)
     used_days = models.DecimalField(max_digits=6, decimal_places=2, default=0)
@@ -2544,10 +2953,24 @@ class LeaveAllocation(TimeStampedModel):
         "LeaveOpeningBalance", on_delete=models.PROTECT, blank=True, null=True, related_name="allocation"
     )
     status = models.CharField(max_length=16, choices=ApprovalStatus.choices, default=ApprovalStatus.DRAFT)
+    submitted_at = models.DateTimeField(blank=True, null=True, editable=False)
+    decided_at = models.DateTimeField(blank=True, null=True, editable=False)
+    decision_note = models.TextField(blank=True)
 
     class Meta:
         ordering = ["-year", "employee__name"]
-        constraints = [models.UniqueConstraint(fields=["employee", "leave_type", "year"], name="unique_leave_allocation_per_year")]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["employee", "leave_type", "year"],
+                condition=models.Q(request_type=""),
+                name="unique_leave_allocation_per_year",
+            ),
+        ]
+
+    def save(self, *args, **kwargs):
+        if self.request_type and not self.reference:
+            self.reference = f"ALLOCREQ-{uuid.uuid4().hex[:12].upper()}"
+        return super().save(*args, **kwargs)
 
     @property
     def balance_days(self):
@@ -2558,7 +2981,7 @@ class LeaveAllocation(TimeStampedModel):
         errors = {}
         if self.employee_id and self.leave_type_id and self.employee.company_id != self.leave_type.company_id:
             errors["leave_type"] = "Leave type must belong to the employee company."
-        if self.allocated_days is not None and self.allocated_days <= 0:
+        if self.allocated_days is not None and self.allocated_days <= 0 and not self.request_type:
             errors["allocated_days"] = "Allocated days must be greater than zero."
         if self.used_days is not None and self.used_days < 0:
             errors["used_days"] = "Used days cannot be negative."
@@ -2566,6 +2989,10 @@ class LeaveAllocation(TimeStampedModel):
             errors["used_days"] = "Used days cannot exceed allocated days."
         if self.valid_from and self.expires_on and self.expires_on < self.valid_from:
             errors["expires_on"] = "Expiry date must be on or after the first valid date."
+        if self.start_date and self.end_date and self.end_date < self.start_date:
+            errors["end_date"] = "End date cannot be before the start date."
+        if self.half_day and self.start_date and self.end_date and self.end_date != self.start_date:
+            errors["end_date"] = "Half-day requests must use one request date."
         if errors:
             raise ValidationError(errors)
 
@@ -2573,11 +3000,81 @@ class LeaveAllocation(TimeStampedModel):
         return f"{self.employee} - {self.leave_type} ({self.year})"
 
 
+class LeaveAllocationRequest(TimeStampedModel):
+    class RequestType(models.TextChoices):
+        BY_DATE = "by_date", "By Date"
+        BY_OVERTIME = "by_overtime", "By Overtime"
+
+    class Status(models.TextChoices):
+        DRAFT = "draft", "Draft"
+        SUBMITTED = "submitted", "To Approve"
+        APPROVED = "approved", "Approved"
+        REJECTED = "rejected", "Refused"
+        CANCELLED = "cancelled", "Cancelled"
+
+    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="leave_allocation_requests")
+    employee = models.ForeignKey(Employee, on_delete=models.PROTECT, related_name="leave_allocation_requests")
+    requested_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="leave_allocation_requests"
+    )
+    leave_type = models.ForeignKey(
+        LeaveType, on_delete=models.PROTECT, blank=True, null=True, related_name="additional_allocation_requests"
+    )
+    overtime_request = models.ForeignKey(
+        "OvertimeRequest", on_delete=models.PROTECT, blank=True, null=True, related_name="leave_allocation_requests"
+    )
+    reference = models.CharField(max_length=80, blank=True, unique=True)
+    request_type = models.CharField(max_length=20, choices=RequestType.choices, default=RequestType.BY_DATE)
+    reason = models.TextField(blank=True)
+    start_date = models.DateField(blank=True, null=True)
+    end_date = models.DateField(blank=True, null=True)
+    half_day = models.BooleanField(default=False)
+    days = models.DecimalField(max_digits=7, decimal_places=2, default=0, editable=False)
+    attachment_name = models.CharField(max_length=255, blank=True)
+    attachment_content_type = models.CharField(max_length=120, blank=True)
+    attachment_content = models.BinaryField(blank=True, null=True, editable=False)
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.DRAFT)
+    submitted_at = models.DateTimeField(blank=True, null=True, editable=False)
+    decided_at = models.DateTimeField(blank=True, null=True, editable=False)
+    approver = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, blank=True, null=True,
+        related_name="leave_allocation_request_approvals",
+    )
+    decision_note = models.TextField(blank=True)
+
+    class Meta:
+        ordering = ["-created_at", "-pk"]
+        indexes = [models.Index(fields=["employee", "status", "created_at"], name="hr_leave_alloc_req_idx")]
+
+    def save(self, *args, **kwargs):
+        if not self.reference:
+            self.reference = f"ALLOCREQ-{uuid.uuid4().hex[:12].upper()}"
+        return super().save(*args, **kwargs)
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.employee_id and self.company_id and self.employee.company_id != self.company_id:
+            errors["company"] = "Request company must match the employee company."
+        if self.leave_type_id and self.company_id and self.leave_type.company_id != self.company_id:
+            errors["leave_type"] = "Leave type must belong to the request company."
+        if self.start_date and self.end_date and self.end_date < self.start_date:
+            errors["end_date"] = "Request end date cannot be before the start date."
+        if self.half_day and self.start_date and self.end_date and self.end_date != self.start_date:
+            errors["end_date"] = "Half-day requests must use one request date."
+        if errors:
+            raise ValidationError(errors)
+
+    def __str__(self):
+        return self.reference or f"{self.employee} - Additional leave allocation"
+
+
 class LeaveBucket(TimeStampedModel):
     """One dated grant that leave requests consume in expiry order."""
 
     class Source(models.TextChoices):
         ALLOCATION = "allocation", "Allocation"
+        ADDITIONAL_REQUEST = "additional_request", "Additional Allocation Request"
         OPENING = "opening", "Opening Balance"
         CARRY_OVER = "carry_over", "Carry Over"
         OVERTIME = "overtime", "Overtime Conversion"
@@ -2591,6 +3088,13 @@ class LeaveBucket(TimeStampedModel):
     leave_type = models.ForeignKey(LeaveType, on_delete=models.PROTECT, related_name="buckets")
     allocation = models.ForeignKey(
         LeaveAllocation, on_delete=models.PROTECT, related_name="buckets", blank=True, null=True
+    )
+    allocation_request = models.OneToOneField(
+        LeaveAllocationRequest,
+        on_delete=models.PROTECT,
+        related_name="bucket",
+        blank=True,
+        null=True,
     )
     year = models.PositiveIntegerField(default=current_year)
     source = models.CharField(max_length=20, choices=Source.choices, default=Source.ALLOCATION)
@@ -2609,7 +3113,7 @@ class LeaveBucket(TimeStampedModel):
                 fields=["allocation", "cycle_key"],
                 condition=models.Q(allocation__isnull=False),
                 name="unique_leave_bucket_allocation_cycle",
-            )
+            ),
         ]
         indexes = [
             models.Index(fields=["employee", "leave_type", "expiry_date"], name="hr_leave_bucket_expiry_idx"),
@@ -2629,6 +3133,11 @@ class LeaveBucket(TimeStampedModel):
             self.allocation.employee_id != self.employee_id or self.allocation.leave_type_id != self.leave_type_id
         ):
             errors["allocation"] = "Bucket allocation must match its employee and leave type."
+        if self.allocation_request_id and (
+            self.allocation_request.employee_id != self.employee_id
+            or self.allocation_request.leave_type_id != self.leave_type_id
+        ):
+            errors["allocation_request"] = "Bucket request must match its employee and leave type."
         if self.expiry_date and self.start_valid_date and self.expiry_date < self.start_valid_date:
             errors["expiry_date"] = "Expiry date must follow the first valid date."
         if self.original_days is not None and self.original_days <= 0:
@@ -2651,34 +3160,373 @@ class LeaveBucketConsumption(TimeStampedModel):
 
     leave_request = models.ForeignKey(LeaveRequest, on_delete=models.PROTECT, related_name="bucket_consumptions")
     bucket = models.ForeignKey(LeaveBucket, on_delete=models.PROTECT, related_name="consumptions")
+    reservation_cycle = models.PositiveIntegerField(default=0)
     days = models.DecimalField(max_digits=7, decimal_places=2)
     reversed_at = models.DateTimeField(blank=True, null=True)
 
     class Meta:
         ordering = ["bucket__expiry_date", "pk"]
         constraints = [
-            models.UniqueConstraint(fields=["leave_request", "bucket"], name="unique_leave_request_bucket")
+            models.UniqueConstraint(
+                fields=["leave_request", "bucket", "reservation_cycle"],
+                name="unique_leave_request_bucket_cycle",
+            )
         ]
 
     def __str__(self):
         return f"{self.leave_request} - {self.bucket} - {self.days}"
 
 
+class OvertimeDayType(models.TextChoices):
+    WORKDAY = "workday", "Workday"
+    REST_DAY = "rest_day", "Rest Day"
+    REST_DAY_5_WORKING = "rest_day_5_working", "Rest Day (5 Days working)"
+    REST_DAY_6_WORKING = "rest_day_6_working", "Rest Day (6 Days working)"
+    PUBLIC_HOLIDAY = "public_holiday", "Public Holiday"
+
+
 class OvertimeRule(TimeStampedModel):
+    class FilterDayType(models.TextChoices):
+        ALL = "all", "All"
+        WORKDAY = OvertimeDayType.WORKDAY, OvertimeDayType.WORKDAY.label
+        REST_DAY = OvertimeDayType.REST_DAY, OvertimeDayType.REST_DAY.label
+        REST_DAY_5_WORKING = (
+            OvertimeDayType.REST_DAY_5_WORKING,
+            OvertimeDayType.REST_DAY_5_WORKING.label,
+        )
+        REST_DAY_6_WORKING = (
+            OvertimeDayType.REST_DAY_6_WORKING,
+            OvertimeDayType.REST_DAY_6_WORKING.label,
+        )
+        PUBLIC_HOLIDAY = OvertimeDayType.PUBLIC_HOLIDAY, OvertimeDayType.PUBLIC_HOLIDAY.label
+
+    class CompensationMethod(models.TextChoices):
+        RATE_BASED = "rate_based", "Rate Based"
+        FIXED_COMPENSATION = "fixed_compensation", "Fixed Compensation"
+        FLAT_RATE = "flat_rate", "Flat Rate"
+
     company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="overtime_rules")
-    name = models.CharField(max_length=120)
-    weekday_multiplier = models.DecimalField(max_digits=5, decimal_places=2, default=1.5)
-    weekend_multiplier = models.DecimalField(max_digits=5, decimal_places=2, default=2)
-    maximum_hours = models.DecimalField(max_digits=5, decimal_places=2, default=4)
-    minimum_minutes = models.PositiveIntegerField(default=30)
+    name = models.CharField(max_length=120, verbose_name="Rule Name")
+    code = models.CharField(max_length=30, blank=True)
     active = models.BooleanField(default=True)
+    minimum_time = models.PositiveIntegerField(
+        default=0,
+        blank=True,
+        null=True,
+        verbose_name="Minimum Time (Minutes)",
+        help_text="Minimum overtime minutes before counting.",
+    )
+    use_localization_preset = models.BooleanField(default=False, editable=False)
+    allow_auto_ot_from_request = models.BooleanField(default=False, editable=False)
+    filter_day_type = models.CharField(
+        max_length=20,
+        choices=FilterDayType.choices,
+        default=FilterDayType.ALL,
+        editable=False,
+    )
+    compensation_method = models.CharField(
+        max_length=24,
+        choices=CompensationMethod.choices,
+        default=CompensationMethod.RATE_BASED,
+        help_text=(
+            "Rate Based uses multiplier tiers; Fixed Compensation pays an amount per interval; "
+            "Flat Rate pays once per configured day type."
+        ),
+    )
+    compensation_interval = models.PositiveIntegerField(
+        default=10,
+        blank=True,
+        null=True,
+        verbose_name="Compensation Interval (Minutes)",
+        help_text="Duration to which one fixed-compensation amount applies.",
+    )
+    use_overtime_rounding = models.BooleanField(default=False)
+    use_overtime_break = models.BooleanField(default=False)
+    deduct_break_from_ot = models.BooleanField(default=True, verbose_name="Deduct Break from OT Hours")
+    use_overtime_meal = models.BooleanField(default=False, verbose_name="Use Overtime Meal Allowance")
+    use_ot_limitation = models.BooleanField(default=False, verbose_name="Use Overtime Limitation")
+    ot_max_daily = models.DecimalField(
+        max_digits=7,
+        decimal_places=2,
+        default=0,
+        blank=True,
+        null=True,
+        validators=[MinValueValidator(Decimal("0"))],
+        verbose_name="Max OT per Day (hrs)",
+    )
+    ot_max_weekly = models.DecimalField(
+        max_digits=7,
+        decimal_places=2,
+        default=0,
+        blank=True,
+        null=True,
+        validators=[MinValueValidator(Decimal("0"))],
+        verbose_name="Max OT per Week (hrs)",
+    )
+    ot_max_monthly = models.DecimalField(
+        max_digits=7,
+        decimal_places=2,
+        default=0,
+        blank=True,
+        null=True,
+        validators=[MinValueValidator(Decimal("0"))],
+        verbose_name="Max OT per Month (hrs)",
+    )
 
     class Meta:
-        ordering = ["name"]
-        constraints = [models.UniqueConstraint(fields=["company", "name"], name="unique_overtime_rule_name_per_company")]
+        ordering = ["name", "pk"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["company", "name"],
+                name="unique_overtime_rule_name_per_company",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(ot_max_daily__gte=0),
+                name="hr_ot_rule_daily_limit_nonnegative",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(ot_max_weekly__gte=0),
+                name="hr_ot_rule_weekly_limit_nonnegative",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(ot_max_monthly__gte=0),
+                name="hr_ot_rule_monthly_limit_nonnegative",
+            ),
+        ]
+        indexes = [models.Index(fields=["company", "active", "name"], name="hr_ot_rule_company_idx")]
+
+    def clean(self):
+        super().clean()
+        self.name = (self.name or "").strip()
+        self.code = (self.code or "").strip()
+        errors = {}
+        if not self.name:
+            errors["name"] = "Rule Name is required."
+        if self.compensation_method == self.CompensationMethod.FIXED_COMPENSATION:
+            if not self.compensation_interval or self.compensation_interval <= 0:
+                errors["compensation_interval"] = (
+                    "Compensation Interval must be greater than 0 when Fixed Compensation is selected."
+                )
+        for field_name, label in (
+            ("ot_max_daily", "Max OT per Day"),
+            ("ot_max_weekly", "Max OT per Week"),
+            ("ot_max_monthly", "Max OT per Month"),
+        ):
+            value = getattr(self, field_name)
+            if value is None or value < 0:
+                errors[field_name] = f"{label} must be greater than or equal to 0."
+        if self.use_ot_limitation and not any(
+            limit and limit > 0
+            for limit in (self.ot_max_daily, self.ot_max_weekly, self.ot_max_monthly)
+        ):
+            errors["ot_max_daily"] = (
+                "At least one overtime limit (daily, weekly, or monthly) must be greater than 0 "
+                "when Overtime Limitation is enabled."
+            )
+        if errors:
+            raise ValidationError(errors)
+
+    def delete(self, *args, **kwargs):
+        if self.work_patterns.exists():
+            raise ValidationError(
+                "This Overtime Rule cannot be deleted while it is linked to a Work Pattern."
+            )
+        return super().delete(*args, **kwargs)
 
     def __str__(self):
         return self.name
+
+
+class OvertimeRuleTier(TimeStampedModel):
+    overtime_rule = models.ForeignKey(
+        OvertimeRule,
+        on_delete=models.CASCADE,
+        related_name="rate_tiers",
+    )
+    sequence = models.PositiveIntegerField(default=10)
+    name = models.CharField(max_length=120, verbose_name="Tier Name")
+    day_type = models.CharField(max_length=20, choices=OvertimeDayType.choices)
+    hour_from = models.DecimalField(max_digits=7, decimal_places=2, default=0)
+    hour_to = models.DecimalField(
+        max_digits=7,
+        decimal_places=2,
+        help_text="Cumulative upper hour for this tier.",
+    )
+    multiplier = models.DecimalField(max_digits=7, decimal_places=3)
+
+    class Meta:
+        ordering = ["sequence", "pk"]
+        constraints = [
+            models.CheckConstraint(condition=models.Q(hour_from__gte=0), name="hr_ot_tier_from_nonnegative"),
+            models.CheckConstraint(condition=models.Q(hour_to__gt=0), name="hr_ot_tier_to_positive"),
+            models.CheckConstraint(condition=models.Q(multiplier__gt=0), name="hr_ot_tier_multiplier_positive"),
+        ]
+
+    def clean(self):
+        super().clean()
+        self.name = (self.name or "").strip()
+        errors = {}
+        if not self.name:
+            errors["name"] = "Tier Name is required."
+        if self.hour_from is not None and self.hour_from < 0:
+            errors["hour_from"] = "From Hour must be at least 0."
+        if self.hour_to is None or self.hour_to <= 0:
+            errors["hour_to"] = "Hours must be greater than 0."
+        if self.multiplier is None or self.multiplier <= 0:
+            errors["multiplier"] = "Multiplier must be greater than 0."
+        if errors:
+            raise ValidationError(errors)
+
+    def __str__(self):
+        return f"{self.overtime_rule} · {self.name}"
+
+
+class OvertimeBreakTier(TimeStampedModel):
+    overtime_rule = models.ForeignKey(
+        OvertimeRule,
+        on_delete=models.CASCADE,
+        related_name="break_tiers",
+    )
+    min_hours = models.DecimalField(max_digits=7, decimal_places=2, default=0, blank=True, null=True)
+    break_duration = models.PositiveIntegerField(default=0, verbose_name="Break Duration (min)")
+
+    class Meta:
+        ordering = ["min_hours", "pk"]
+        constraints = [
+            models.CheckConstraint(condition=models.Q(min_hours__gte=0), name="hr_ot_break_min_nonnegative"),
+        ]
+
+    def clean(self):
+        super().clean()
+        if self.min_hours is None or self.min_hours < 0:
+            raise ValidationError({"min_hours": "Minimum OT Hours must be greater than or equal to 0."})
+
+    def __str__(self):
+        return f"{self.overtime_rule} · {self.min_hours}h"
+
+
+class OvertimeMealTier(TimeStampedModel):
+    overtime_rule = models.ForeignKey(
+        OvertimeRule,
+        on_delete=models.CASCADE,
+        related_name="meal_tiers",
+    )
+    min_hours = models.DecimalField(max_digits=7, decimal_places=2, default=0, blank=True, null=True)
+    allowance_amount = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+
+    class Meta:
+        ordering = ["min_hours", "pk"]
+        constraints = [
+            models.CheckConstraint(condition=models.Q(min_hours__gte=0), name="hr_ot_meal_min_nonnegative"),
+            models.CheckConstraint(condition=models.Q(allowance_amount__gte=0), name="hr_ot_meal_amount_nonnegative"),
+        ]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.min_hours is None or self.min_hours < 0:
+            errors["min_hours"] = "Minimum OT Hours must be greater than or equal to 0."
+        if self.allowance_amount is not None and self.allowance_amount < 0:
+            errors["allowance_amount"] = "Meal Allowance must be at least 0."
+        if errors:
+            raise ValidationError(errors)
+
+    def __str__(self):
+        return f"{self.overtime_rule} · {self.min_hours}h"
+
+
+class OvertimeRoundingTier(TimeStampedModel):
+    overtime_rule = models.ForeignKey(
+        OvertimeRule,
+        on_delete=models.CASCADE,
+        related_name="rounding_tiers",
+    )
+    sequence = models.PositiveIntegerField(default=10)
+    minute_from = models.PositiveSmallIntegerField(verbose_name="From (Minutes)")
+    minute_to = models.PositiveSmallIntegerField(verbose_name="To (Minutes)")
+    rounded_to = models.DecimalField(
+        max_digits=4,
+        decimal_places=3,
+        default=0,
+        help_text="Rounded hour value between 0 and 1.",
+    )
+
+    class Meta:
+        ordering = ["sequence", "pk"]
+        constraints = [
+            models.CheckConstraint(condition=models.Q(minute_from__lte=59), name="hr_ot_round_from_lte_59"),
+            models.CheckConstraint(condition=models.Q(minute_to__lte=59), name="hr_ot_round_to_lte_59"),
+            models.CheckConstraint(condition=models.Q(minute_to__gte=models.F("minute_from")), name="hr_ot_round_order"),
+            models.CheckConstraint(condition=models.Q(rounded_to__gte=0), name="hr_ot_round_value_nonnegative"),
+            models.CheckConstraint(condition=models.Q(rounded_to__lte=1), name="hr_ot_round_value_lte_1"),
+        ]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.minute_from is not None and not 0 <= self.minute_from <= 59:
+            errors["minute_from"] = "From (Minutes) must be between 0 and 59."
+        if self.minute_to is not None and not 0 <= self.minute_to <= 59:
+            errors["minute_to"] = "To (Minutes) must be between 0 and 59."
+        if self.minute_from is not None and self.minute_to is not None and self.minute_to < self.minute_from:
+            errors["minute_to"] = "To (Minutes) must be greater than or equal to From (Minutes)."
+        if self.rounded_to is not None and not Decimal("0") <= self.rounded_to <= Decimal("1"):
+            errors["rounded_to"] = "Rounded To must be between 0 and 1."
+        if errors:
+            raise ValidationError(errors)
+
+    def __str__(self):
+        return f"{self.overtime_rule} · {self.minute_from}-{self.minute_to}"
+
+
+class OvertimeFixedLine(TimeStampedModel):
+    overtime_rule = models.ForeignKey(
+        OvertimeRule,
+        on_delete=models.CASCADE,
+        related_name="fixed_lines",
+    )
+    day_type = models.CharField(max_length=20, choices=OvertimeDayType.choices)
+    amount = models.DecimalField(max_digits=18, decimal_places=2, default=0, blank=True, null=True)
+
+    class Meta:
+        ordering = ["day_type", "pk"]
+        constraints = [
+            models.UniqueConstraint(fields=["overtime_rule", "day_type"], name="hr_ot_fixed_unique_day_type"),
+            models.CheckConstraint(condition=models.Q(amount__gte=0), name="hr_ot_fixed_amount_nonnegative"),
+        ]
+
+    def clean(self):
+        super().clean()
+        if self.amount is not None and self.amount < 0:
+            raise ValidationError({"amount": "Amount per Interval must be at least 0."})
+
+    def __str__(self):
+        return f"{self.overtime_rule} · {self.get_day_type_display()}"
+
+
+class OvertimeFlatLine(TimeStampedModel):
+    overtime_rule = models.ForeignKey(
+        OvertimeRule,
+        on_delete=models.CASCADE,
+        related_name="flat_lines",
+    )
+    day_type = models.CharField(max_length=20, choices=OvertimeDayType.choices)
+    amount = models.DecimalField(max_digits=18, decimal_places=2, default=0, blank=True, null=True)
+
+    class Meta:
+        ordering = ["day_type", "pk"]
+        constraints = [
+            models.UniqueConstraint(fields=["overtime_rule", "day_type"], name="hr_ot_flat_unique_day_type"),
+            models.CheckConstraint(condition=models.Q(amount__gte=0), name="hr_ot_flat_amount_nonnegative"),
+        ]
+
+    def clean(self):
+        super().clean()
+        if self.amount is not None and self.amount < 0:
+            raise ValidationError({"amount": "Flat Rate Amount must be at least 0."})
+
+    def __str__(self):
+        return f"{self.overtime_rule} · {self.get_day_type_display()}"
 
 
 class PayrollPeriod(TimeStampedModel):
@@ -2826,11 +3674,32 @@ class CashAdvanceLine(TimeStampedModel):
 
 
 class HRSetting(TimeStampedModel):
+    class OvertimeAppliedTo(models.TextChoices):
+        PAYSLIP = "payslip", "Payslip"
+        EXTRA_LEAVE = "extra_leave", "Extra Leave"
+
     company = models.OneToOneField(Company, on_delete=models.PROTECT, related_name="hr_setting")
     standard_hours_per_day = models.DecimalField(max_digits=4, decimal_places=2, default=8)
     attendance_tolerance_minutes = models.PositiveIntegerField(default=15)
     leave_approval_levels = models.PositiveSmallIntegerField(default=1, validators=[MinValueValidator(1), MaxValueValidator(5)])
     overtime_approval_required = models.BooleanField(default=True)
+    overtime_applied_to = models.CharField(
+        max_length=20,
+        choices=OvertimeAppliedTo.choices,
+        default=OvertimeAppliedTo.PAYSLIP,
+        verbose_name="Overtime Compensation Method",
+    )
+    overtime_extra_leave_type = models.ForeignKey(
+        "LeaveType",
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="overtime_hr_settings",
+        verbose_name="Overtime Target Leave Type",
+    )
+    combine_split_overtime_periods = models.BooleanField(default=False)
+    actual_overtime_from_attendance = models.BooleanField(default=False)
+    actual_overtime_allow_exceed_planned = models.BooleanField(default=False)
     employee_change_request_attachment = models.BooleanField(
         default=False,
         help_text="Require one supporting attachment before an employee change request can be submitted.",
@@ -3319,6 +4188,7 @@ class PayrollRunPreviewLine(TimeStampedModel):
     basic_salary = models.DecimalField(max_digits=18, decimal_places=2, default=0)
     allowance_amount = models.DecimalField(max_digits=18, decimal_places=2, default=0)
     encashment_amount = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+    overtime_amount = models.DecimalField(max_digits=18, decimal_places=2, default=0)
     deduction_amount = models.DecimalField(max_digits=18, decimal_places=2, default=0)
     gross_amount = models.DecimalField(max_digits=18, decimal_places=2, default=0)
     net_amount = models.DecimalField(max_digits=18, decimal_places=2, default=0)
@@ -3602,6 +4472,14 @@ class WorkingCalendar(TimeStampedModel):
 class WorkPattern(TimeStampedModel):
     company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="work_patterns")
     calendar = models.ForeignKey(WorkingCalendar, on_delete=models.PROTECT, related_name="patterns")
+    overtime_rule = models.ForeignKey(
+        OvertimeRule,
+        on_delete=models.PROTECT,
+        related_name="work_patterns",
+        blank=True,
+        null=True,
+        help_text="Overtime policy applied to employees using this pattern.",
+    )
     code = models.CharField(max_length=30)
     name = models.CharField(max_length=120)
     pattern = models.CharField(max_length=160, help_text="Comma-separated shift or rest-day pattern.")
@@ -3614,6 +4492,16 @@ class WorkPattern(TimeStampedModel):
 
     def __str__(self):
         return f"{self.code} - {self.name}"
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.calendar_id and self.calendar.company_id != self.company_id:
+            errors["calendar"] = "Working Calendar must belong to the Work Pattern company."
+        if self.overtime_rule_id and self.overtime_rule.company_id != self.company_id:
+            errors["overtime_rule"] = "Overtime Rule must belong to the Work Pattern company."
+        if errors:
+            raise ValidationError(errors)
 
 
 class ScheduleExchange(TimeStampedModel):
@@ -4352,19 +5240,96 @@ class AttendanceRecompute(TimeStampedModel):
 
 class LeaveStructure(TimeStampedModel):
     company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="leave_structures")
+    code = models.CharField(max_length=30)
     name = models.CharField(max_length=120)
-    leave_type = models.ForeignKey(LeaveType, on_delete=models.PROTECT, related_name="structures")
-    entitlement_days = models.DecimalField(max_digits=6, decimal_places=2, default=0)
-    carry_forward_days = models.DecimalField(max_digits=6, decimal_places=2, default=0)
-    minimum_service_months = models.PositiveIntegerField(default=0)
     active = models.BooleanField(default=True)
 
     class Meta:
         ordering = ["name"]
-        constraints = [models.UniqueConstraint(fields=["company", "name"], name="unique_leave_structure_per_company")]
+        constraints = [models.UniqueConstraint(fields=["company", "code"], name="unique_leave_structure_code_per_company")]
 
     def __str__(self):
         return self.name
+
+
+class LeaveStructureLine(TimeStampedModel):
+    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="leave_structure_lines")
+    leave_structure = models.ForeignKey(LeaveStructure, on_delete=models.CASCADE, related_name="lines")
+    leave_type = models.ForeignKey(LeaveType, on_delete=models.PROTECT, related_name="structure_lines")
+    entitlement_days = models.DecimalField(max_digits=6, decimal_places=2, default=0)
+    carry_forward_days = models.DecimalField(max_digits=6, decimal_places=2, default=0)
+    minimum_service_months = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        ordering = ["leave_structure_id", "pk"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["leave_structure", "leave_type"],
+                name="unique_leave_type_per_structure",
+            ),
+        ]
+
+    def clean(self):
+        super().clean()
+        if self.leave_structure_id and self.company_id and self.leave_structure.company_id != self.company_id:
+            raise ValidationError({"company": "Company must match the Leave Structure company."})
+        if self.leave_structure_id and self.leave_type_id:
+            if self.leave_structure.company_id != self.leave_type.company_id:
+                raise ValidationError({"leave_type": "Leave type and structure must belong to the same company."})
+        if self.entitlement_days is not None and self.entitlement_days < 0:
+            raise ValidationError({"entitlement_days": "Entitlement cannot be negative."})
+        if self.carry_forward_days is not None and self.carry_forward_days < 0:
+            raise ValidationError({"carry_forward_days": "Carry-forward days cannot be negative."})
+
+    def save(self, *args, **kwargs):
+        if self.leave_structure_id:
+            structure_company_id = self.leave_structure.company_id
+            if self.company_id and self.company_id != structure_company_id:
+                raise ValidationError("Company must match the Leave Structure company.")
+            if self.leave_type_id and self.leave_type.company_id != structure_company_id:
+                raise ValidationError("Leave type and structure must belong to the same company.")
+            self.company_id = structure_company_id
+        return super().save(*args, **kwargs)
+
+
+class EmployeeLeaveStructureAssignment(TimeStampedModel):
+    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="employee_leave_structure_assignments")
+    employee = models.OneToOneField(
+        Employee,
+        on_delete=models.PROTECT,
+        related_name="leave_structure_assignment",
+    )
+    leave_structure = models.ForeignKey(
+        LeaveStructure,
+        on_delete=models.PROTECT,
+        related_name="employee_assignments",
+    )
+    active = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ["employee__name", "pk"]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.employee_id and self.company_id and self.employee.company_id != self.company_id:
+            errors["company"] = "Company must match the employee company."
+        if self.leave_structure_id and self.company_id and self.leave_structure.company_id != self.company_id:
+            errors["leave_structure"] = "Leave Structure must belong to the employee company."
+        if self.leave_structure_id and not self.leave_structure.active:
+            errors["leave_structure"] = "Select an active Leave Structure."
+        if errors:
+            raise ValidationError(errors)
+
+    def save(self, *args, **kwargs):
+        if self.employee_id:
+            employee_company_id = self.employee.company_id
+            if self.company_id and self.company_id != employee_company_id:
+                raise ValidationError("Company must match the employee company.")
+            if self.leave_structure_id and self.leave_structure.company_id != employee_company_id:
+                raise ValidationError("Leave Structure must belong to the employee company.")
+            self.company_id = employee_company_id
+        return super().save(*args, **kwargs)
 
 
 class LeaveOpeningBalance(TimeStampedModel):
@@ -4440,6 +5405,14 @@ class LeaveMovement(TimeStampedModel):
     allocation = models.ForeignKey(
         LeaveAllocation, on_delete=models.PROTECT, blank=True, null=True, related_name="movements"
     )
+    allocation_request = models.ForeignKey(
+        LeaveAllocationRequest,
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="movements",
+    )
+    reservation_cycle = models.PositiveIntegerField(default=0)
     movement_date = models.DateField(default=timezone.localdate)
     movement_type = models.CharField(max_length=20, choices=MovementType.choices)
     days = models.DecimalField(max_digits=7, decimal_places=2)
@@ -4450,9 +5423,19 @@ class LeaveMovement(TimeStampedModel):
         ordering = ["-movement_date", "-created_at"]
         constraints = [
             models.UniqueConstraint(
-                fields=["leave_request", "allocation", "movement_type"],
+                fields=["leave_request", "allocation", "movement_type", "reservation_cycle"],
                 condition=models.Q(leave_request__isnull=False, allocation__isnull=False),
-                name="unique_leave_request_allocation_movement",
+                name="unique_leave_request_allocation_cycle_movement",
+            ),
+            models.UniqueConstraint(
+                fields=["allocation", "movement_type"],
+                condition=models.Q(allocation__isnull=False, movement_type="allocation"),
+                name="unique_leave_allocation_credit_movement",
+            ),
+            models.UniqueConstraint(
+                fields=["allocation_request"],
+                condition=models.Q(allocation_request__isnull=False),
+                name="unique_leave_allocation_request_movement",
             ),
             models.UniqueConstraint(
                 fields=["leave_encashment", "allocation", "movement_type"],

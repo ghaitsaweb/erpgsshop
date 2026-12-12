@@ -1,17 +1,20 @@
 """Raw-punch UI and workflow adapters for the module-owned attendance engine."""
 
 import uuid
+from datetime import datetime, time, timedelta
 
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
 from django.core.exceptions import ValidationError
 from django.db import transaction
+from django.db.models import F
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
 from django.utils import timezone
+from django.utils.dateparse import parse_date
 
 from core.developer import developer_metadata
-from core.models import Attendance, Employee
+from core.models import Attendance, Company, Employee
 
 from .attendance_engine import process_raw_event
 from .attendance_biometrics import (
@@ -28,8 +31,19 @@ from .models import FaceRecognitionProfile, RawAttendance
 
 def process_raw_attendance(raw, *, expected_company_id=None):
     """Process or recompute one raw event's logical workday idempotently."""
-    if raw.approval_status != RawAttendance.ApprovalStatus.APPROVED:
+    if raw.approval_status not in {
+        RawAttendance.ApprovalStatus.APPROVED,
+        RawAttendance.ApprovalStatus.NOT_REQUIRED,
+    }:
         raise ValidationError("Only approved raw attendance can be processed.")
+    started_at = timezone.now()
+    RawAttendance.objects.filter(pk=raw.pk).update(
+        state=RawAttendance.State.PROCESSING,
+        processing_started_at=started_at,
+        last_error_code="",
+        processing_error="",
+        updated_at=started_at,
+    )
     try:
         attendance, proposal, raw_ids = process_raw_event(
             raw.pk,
@@ -37,11 +51,13 @@ def process_raw_attendance(raw, *, expected_company_id=None):
         )
     except ValidationError as exc:
         error_message = "; ".join(exc.messages)
-        transaction.on_commit(
-            lambda: RawAttendance.objects.filter(pk=raw.pk).update(
-                processing_error=error_message,
-                updated_at=timezone.now(),
-            )
+        RawAttendance.objects.filter(pk=raw.pk).update(
+            state=RawAttendance.State.FAILED,
+            processing_started_at=None,
+            retry_count=F("retry_count") + 1,
+            last_error_code="PROCESSING_ERROR",
+            processing_error=error_message,
+            updated_at=timezone.now(),
         )
         raise
     raw.processed = True
@@ -61,15 +77,77 @@ def process_raw_attendance(raw, *, expected_company_id=None):
     return attendance
 
 
-@transaction.atomic
 def transition_raw_attendance(raw, action, actor, *, reason=""):
     """Approve/reject a raw punch or calculate its logical workday."""
+    try:
+        return _transition_raw_attendance_locked(raw, action, actor, reason=reason)
+    except ValidationError as exc:
+        if action == "process":
+            failed_at = timezone.now()
+            RawAttendance.objects.filter(
+                pk=raw.pk,
+                processed=False,
+                approval_status__in=[
+                    RawAttendance.ApprovalStatus.APPROVED,
+                    RawAttendance.ApprovalStatus.NOT_REQUIRED,
+                ],
+            ).update(
+                state=RawAttendance.State.FAILED,
+                processing_started_at=None,
+                retry_count=F("retry_count") + 1,
+                last_error_code="PROCESSING_ERROR",
+                processing_error="; ".join(exc.messages),
+                updated_at=failed_at,
+            )
+        raise
+
+
+@transaction.atomic
+def reset_raw_attendance_to_pending(raw, actor):
+    """Requeue a failed or processed punch without changing its approval."""
+    raw = RawAttendance.objects.select_for_update().get(pk=raw.pk)
+    if raw.approval_status not in {
+        RawAttendance.ApprovalStatus.APPROVED,
+        RawAttendance.ApprovalStatus.NOT_REQUIRED,
+    }:
+        raise ValidationError("Only approved raw attendance can be reset for processing.")
+    if raw.state in {RawAttendance.State.PENDING, RawAttendance.State.PROCESSING}:
+        raise ValidationError("This raw punch is already queued or processing.")
+    raw.state = RawAttendance.State.PENDING
+    raw.processed = False
+    raw.processing_started_at = None
+    raw.last_error_code = ""
+    raw.processing_error = ""
+    raw.save(update_fields=[
+        "state", "processed", "processing_started_at", "last_error_code",
+        "processing_error", "updated_at",
+    ])
+    raw._workflow_audit_previous_status = raw.approval_status
+    raw._workflow_audit_new_status = raw.approval_status
+    raw._workflow_audit_details = {
+        "action": "reset_to_pending",
+        "actor_id": actor.pk if actor else None,
+        "state": raw.state,
+    }
+    return raw
+
+
+@transaction.atomic
+def _transition_raw_attendance_locked(raw, action, actor, *, reason=""):
     raw = RawAttendance.objects.select_for_update().select_related("employee").get(pk=raw.pk)
     if action == "process":
         if raw.processed:
             raise ValidationError("This raw punch has already been processed.")
+        if raw.approval_status not in {
+            RawAttendance.ApprovalStatus.APPROVED,
+            RawAttendance.ApprovalStatus.NOT_REQUIRED,
+        }:
+            raise ValidationError("Only approved raw attendance can be processed.")
         process_raw_attendance(raw, expected_company_id=raw.employee.company_id)
-        raw.refresh_from_db(fields=["processed", "processing_error", "updated_at"])
+        raw.refresh_from_db(fields=[
+            "processed", "processing_error", "state", "processing_started_at",
+            "last_processed_at", "last_error_code", "retry_count", "updated_at",
+        ])
         raw._workflow_audit_previous_status = "unprocessed"
         raw._workflow_audit_new_status = "processed"
         return raw
@@ -90,9 +168,10 @@ def transition_raw_attendance(raw, action, actor, *, reason=""):
     raw.approval_at = timezone.now()
     raw.rejection_reason = normalized_reason if action == "reject-punch" else ""
     raw.processing_error = ""
+    raw.last_error_code = ""
     raw.save(update_fields=[
         "approval_status", "approval_by", "approval_at", "rejection_reason",
-        "processing_error", "updated_at",
+        "processing_error", "last_error_code", "updated_at",
     ])
     raw._workflow_audit_details = {
         "employee_id": raw.employee_id,
@@ -115,7 +194,7 @@ def edit_raw_attendance(
     """Serialize edits with processing and keep consumed punches immutable."""
     original = get_object_or_404(scoped_queryset, pk=pk)
     Employee.objects.select_for_update().get(pk=original.employee_id)
-    instance = get_object_or_404(scoped_queryset.select_for_update(), pk=pk)
+    instance = get_object_or_404(scoped_queryset.select_for_update(of=("self",)), pk=pk)
     if (
         instance.employee_id != original.employee_id
         or instance.processed
@@ -151,9 +230,26 @@ def edit_raw_attendance(
 
 
 def raw_attendance_list_context(request, _queryset):
-    """Expose HMX-style self attendance commands in the standard list toolbar."""
+    """Expose filters and HMX-style self attendance actions in the list toolbar."""
+    organization_context = getattr(request, "organization_context", None)
+    allowed_company_ids = tuple(getattr(organization_context, "allowed_company_ids", ()))
+    context = {
+        "raw_attendance_filter": {
+            "date_from": request.GET.get("date_from", "").strip(),
+            "date_to": request.GET.get("date_to", "").strip(),
+            "company": request.GET.get("company", "").strip(),
+            "state": request.GET.get("state", "").strip(),
+            "approval_status": request.GET.get("approval_status", "").strip(),
+            "punch_kind": request.GET.get("punch_kind", "").strip(),
+            "error_code": request.GET.get("error_code", "").strip(),
+            "companies": Company.objects.filter(pk__in=allowed_company_ids)
+            .order_by("name", "pk")[:100],
+            "states": RawAttendance.State.choices,
+            "approval_statuses": RawAttendance.ApprovalStatus.choices,
+        }
+    }
     if request.GET.get("scope") != "mine":
-        return {}
+        return context
     try:
         employee = self_employee(request)
     except ValidationError:
@@ -165,25 +261,86 @@ def raw_attendance_list_context(request, _queryset):
         if employee
         else None
     )
-    return {
-        "list_actions": [
-            {
-                "label": "Re-enroll Face" if profile and profile.status == FaceRecognitionProfile.Status.ENROLLED else "Register Face",
-                "href": reverse("hr_attendance_face_enroll"),
-                "primary": False,
-            },
-            {
-                "label": "Check In",
-                "href": f"{reverse('hr_attendance_punch')}?event_type={RawAttendance.EventType.CHECK_IN}",
-                "primary": True,
-            },
-            {
-                "label": "Check Out",
-                "href": f"{reverse('hr_attendance_punch')}?event_type={RawAttendance.EventType.CHECK_OUT}",
-                "primary": False,
-            },
-        ]
-    }
+    context["list_actions"] = [
+        {
+            "label": "Re-enroll Face" if profile and profile.status == FaceRecognitionProfile.Status.ENROLLED else "Register Face",
+            "href": reverse("hr_attendance_face_enroll"),
+            "primary": False,
+        },
+        {
+            "label": "Check In",
+            "href": f"{reverse('hr_attendance_punch')}?event_type={RawAttendance.EventType.CHECK_IN}",
+            "primary": True,
+        },
+        {
+            "label": "Check Out",
+            "href": f"{reverse('hr_attendance_punch')}?event_type={RawAttendance.EventType.CHECK_OUT}",
+            "primary": False,
+        },
+    ]
+    return context
+
+
+def filter_raw_attendance_list(request, queryset):
+    """Apply the state, approval, punch type, company, time, and error filters."""
+    state = request.GET.get("state", "").strip()
+    if state:
+        if state not in {value for value, _label in RawAttendance.State.choices}:
+            return queryset.none()
+        queryset = queryset.filter(state=state)
+
+    approval_status = request.GET.get("approval_status", "").strip()
+    if approval_status:
+        if approval_status not in {value for value, _label in RawAttendance.ApprovalStatus.choices}:
+            return queryset.none()
+        queryset = queryset.filter(approval_status=approval_status)
+
+    punch_kind = request.GET.get("punch_kind", "").strip()
+    if punch_kind == "break":
+        queryset = queryset.filter(event_type__in=[RawAttendance.EventType.BREAK_OUT, RawAttendance.EventType.BREAK_IN])
+    elif punch_kind == "work":
+        queryset = queryset.filter(event_type__in=[RawAttendance.EventType.CHECK_IN, RawAttendance.EventType.CHECK_OUT])
+    elif punch_kind:
+        return queryset.none()
+
+    company = request.GET.get("company", "").strip()
+    if company:
+        if not company.isdecimal():
+            return queryset.none()
+        allowed_company_ids = tuple(
+            getattr(getattr(request, "organization_context", None), "allowed_company_ids", ())
+        )
+        if int(company) not in allowed_company_ids:
+            return queryset.none()
+        queryset = queryset.filter(employee__company_id=int(company))
+
+    date_from_value = request.GET.get("date_from", "").strip()
+    date_to_value = request.GET.get("date_to", "").strip()
+    date_from = parse_date(date_from_value) if date_from_value else None
+    date_to = parse_date(date_to_value) if date_to_value else None
+    if (date_from_value and date_from is None) or (date_to_value and date_to is None):
+        return queryset.none()
+    if date_from and date_to and date_from > date_to:
+        return queryset.none()
+    current_timezone = timezone.get_current_timezone()
+    if date_from:
+        start = timezone.make_aware(datetime.combine(date_from, time.min), current_timezone)
+        queryset = queryset.filter(captured_at__gte=start)
+    if date_to:
+        end = timezone.make_aware(datetime.combine(date_to + timedelta(days=1), time.min), current_timezone)
+        queryset = queryset.filter(captured_at__lt=end)
+
+    error_code = request.GET.get("error_code", "").strip()[:80]
+    if error_code:
+        queryset = queryset.filter(last_error_code__iexact=error_code)
+    return queryset
+
+
+def raw_attendance_list_columns(request, columns):
+    """Mirror HMX's read-only self-service list, which omits approval state."""
+    if request.GET.get("scope") != "mine":
+        return columns
+    return tuple((field, label) for field, label in columns if field != "approval_status")
 
 
 def raw_attendance_deletable(request):

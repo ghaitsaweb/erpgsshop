@@ -1,3 +1,4 @@
+import ast
 from decimal import Decimal, ROUND_HALF_UP
 from datetime import timedelta
 import re
@@ -22,6 +23,19 @@ class ApprovalStatus(models.TextChoices):
     APPROVED = "approved", "Approved"
     REJECTED = "rejected", "Rejected"
     CANCELLED = "cancelled", "Cancelled"
+
+
+class PayrollPaymentMethod(models.TextChoices):
+    BANK = "bank", "Bank / Cash"
+    PAYROLL = "payroll", "Payroll"
+
+
+class PayrollSourceState(models.TextChoices):
+    NONE = "none", "Not Scheduled"
+    RESERVED = "reserved", "Reserved for Payroll"
+    GENERATED = "generated", "Payslip Generated"
+    SETTLED = "settled", "Settled through Payroll"
+    CANCELLED = "cancelled", "Payroll Reservation Cancelled"
 
 
 class LifecycleStatus(models.TextChoices):
@@ -253,7 +267,20 @@ class EmploymentContract(TimeStampedModel):
         ).aggregate(total=models.Sum("source_amount"))["total"] or Decimal("0.00")
         return (included / Decimal("173")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
+    @transaction.atomic
     def save(self, *args, **kwargs):
+        # Backward-compatible constructor support: older payroll fixtures and
+        # integrations passed the ContractType master into the legacy choice
+        # field. Preserve the master relation and store its stable code.
+        if hasattr(self.contract_type, "code"):
+            contract_type_record = self.contract_type
+            self.contract_type_record = contract_type_record
+            valid_codes = {code for code, _label in self.ContractType.choices}
+            self.contract_type = (
+                contract_type_record.code
+                if contract_type_record.code in valid_codes
+                else self.ContractType.CONTRACTOR
+            )
         self.apply_employee_defaults()
         if not self.number:
             from .contracts import allocate_contract_number
@@ -656,6 +683,11 @@ class OvertimeLeaveEntitlement(TimeStampedModel):
 class Payslip(TimeStampedModel):
     class Status(models.TextChoices):
         DRAFT = "draft", "Draft"
+        GENERATED = "generated", "Generated"
+        APPROVED = "approved", "Approved"
+        REJECTED = "rejected", "Rejected"
+        FINALIZED = "finalized", "Finalized"
+        DISBURSED = "disbursed", "Disbursed"
         CONFIRMED = "confirmed", "Confirmed"
         PAID = "paid", "Paid"
         CANCELLED = "cancelled", "Cancelled"
@@ -672,13 +704,101 @@ class Payslip(TimeStampedModel):
     payroll_run = models.ForeignKey(
         "PayrollRun", on_delete=models.PROTECT, blank=True, null=True, related_name="generated_payslips"
     )
+    company = models.ForeignKey(
+        Company,
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="employee_payslips",
+        editable=False,
+    )
+    department = models.ForeignKey(
+        "Department",
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="employee_payslips",
+        editable=False,
+    )
+    job_position = models.ForeignKey(
+        "JobPosition",
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="employee_payslips",
+        editable=False,
+    )
+    payslip_type = models.ForeignKey(
+        "SalaryPayslipType",
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="payslips",
+    )
+    period = models.ForeignKey(
+        "PayrollPeriod",
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="payslips",
+    )
+    compensation = models.ForeignKey(
+        "CompensationBenefit",
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="payslips",
+    )
+    salary_package = models.ForeignKey(
+        "SalaryPackage",
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="payslips",
+    )
     number = models.CharField(max_length=40, unique=True)
     period_start = models.DateField()
     period_end = models.DateField()
+    payment_date = models.DateField(blank=True, null=True)
+    currency = models.CharField(max_length=3, default="IDR")
+    currency_snapshot = models.JSONField(default=dict, blank=True, editable=False)
+    final_run = models.BooleanField(default=False)
+    is_flexible = models.BooleanField(default=False)
+    is_final_computation = models.BooleanField(default=False)
+    flexible_gross_amount = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+    payslip_references = models.ManyToManyField(
+        "self",
+        symmetrical=False,
+        blank=True,
+        related_name="referenced_by_payslips",
+    )
     basic_salary = models.DecimalField(max_digits=18, decimal_places=2, default=0)
     allowances = models.DecimalField(max_digits=18, decimal_places=2, default=0)
     deductions = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+    employer_contributions = models.DecimalField(max_digits=18, decimal_places=2, default=0)
     net_salary = models.DecimalField(max_digits=18, decimal_places=2, default=0, editable=False)
+    locked = models.BooleanField(default=False, editable=False)
+    generated_at = models.DateTimeField(blank=True, null=True, editable=False)
+    approved_at = models.DateTimeField(blank=True, null=True, editable=False)
+    finalized_at = models.DateTimeField(blank=True, null=True, editable=False)
+    disbursed_at = models.DateTimeField(blank=True, null=True, editable=False)
+    calculation_trace = models.JSONField(default=dict, blank=True, editable=False)
+    email_sent = models.BooleanField(default=False, editable=False)
+    email_sent_at = models.DateTimeField(blank=True, null=True, editable=False)
+    email_sent_to = models.EmailField(blank=True, editable=False)
+    email_delivery_status = models.CharField(
+        max_length=12,
+        choices=[
+            ("not_sent", "Not Sent"),
+            ("sending", "Sending"),
+            ("sent", "Sent"),
+            ("failed", "Failed"),
+        ],
+        default="not_sent",
+        editable=False,
+    )
+    email_delivery_error = models.TextField(blank=True, editable=False)
+    email_pdf_password = models.CharField(max_length=80, blank=True, editable=False)
     status = models.CharField(max_length=16, choices=Status.choices, default=Status.DRAFT)
 
     class Meta:
@@ -719,10 +839,403 @@ class Payslip(TimeStampedModel):
 
     def save(self, *args, **kwargs):
         self.net_salary = self.basic_salary + self.allowances - self.deductions
+        if self.employee_id:
+            self.company_id = self.employee.company_id
+            self.department_id = self.department_id or self.employee.department_record_id
+            self.job_position_id = self.job_position_id or self.employee.job_position_id
+            self.currency = self.currency or self.employee.company.currency
+        if self.payroll_run_id:
+            self.period_id = self.period_id or self.payroll_run.period_id
+            self.payslip_type_id = self.payslip_type_id or self.payroll_run.payslip_type_id
+            self.payment_date = self.payment_date or self.payroll_run.payment_date
+        if not self.currency_snapshot:
+            self.currency_snapshot = {"code": self.currency, "decimal_places": 2}
         super().save(*args, **kwargs)
 
     def __str__(self):
         return self.number
+
+
+class PayslipLine(TimeStampedModel):
+    class LineGroup(models.TextChoices):
+        EARNING = "earning", "Earning"
+        DEDUCTION = "deduction", "Deduction"
+        CONTRIBUTION = "contribution", "Employer Contribution"
+        TAX = "tax", "Tax"
+        TAKE_HOME_PAY = "take_home_pay", "Take Home Pay"
+
+    payslip = models.ForeignKey(Payslip, on_delete=models.PROTECT, related_name="lines")
+    employee = models.ForeignKey(Employee, on_delete=models.PROTECT, related_name="payslip_lines")
+    salary_component = models.ForeignKey(
+        "SalaryComponent",
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="payslip_lines",
+    )
+    sequence = models.PositiveIntegerField(default=10)
+    component_code = models.CharField(max_length=64)
+    name = models.CharField(max_length=120)
+    line_group = models.CharField(max_length=20, choices=LineGroup.choices)
+    component_category = models.CharField(max_length=20, blank=True)
+    payslip_category = models.CharField(max_length=20, blank=True)
+    contribution_category = models.CharField(max_length=20, blank=True)
+    show_on_printout = models.BooleanField(default=True)
+    is_employer_borne = models.BooleanField(default=False)
+    source_model = models.CharField(max_length=80, blank=True)
+    source_id = models.PositiveBigIntegerField(blank=True, null=True)
+    quantity = models.DecimalField(max_digits=18, decimal_places=4, default=1)
+    rate = models.DecimalField(max_digits=18, decimal_places=6, default=1)
+    amount = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+    currency = models.CharField(max_length=3, default="IDR")
+    warning_message = models.TextField(blank=True)
+    calculation_trace = models.JSONField(default=dict, blank=True)
+
+    class Meta:
+        ordering = ["payslip_id", "sequence", "pk"]
+        indexes = [
+            models.Index(fields=["payslip", "sequence", "id"], name="hr_payslip_line_order_idx"),
+            models.Index(fields=["employee", "component_code"], name="hr_payslip_line_emp_code_idx"),
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["payslip", "component_code", "source_model", "source_id"],
+                name="unique_payslip_component_source",
+            )
+        ]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.payslip_id and self.employee_id != self.payslip.employee_id:
+            errors["employee"] = "Payslip line employee must match its payslip."
+        if self.salary_component_id and self.salary_component.company_id != self.payslip.company_id:
+            errors["salary_component"] = "Salary component must belong to the payslip company."
+        if self.payslip_id and self.currency != self.payslip.currency:
+            errors["currency"] = "Payslip line currency must match its payslip."
+        if errors:
+            raise ValidationError(errors)
+
+    def save(self, *args, **kwargs):
+        if self.payslip_id:
+            if self.payslip.locked:
+                raise ValidationError("Finalized payslip lines are immutable.")
+            self.employee_id = self.payslip.employee_id
+            self.currency = self.payslip.currency
+        super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        if self.payslip.locked:
+            raise ValidationError("Finalized payslip lines are immutable.")
+        return super().delete(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.payslip} · {self.component_code}"
+
+
+class PayslipVariableLine(TimeStampedModel):
+    payslip = models.ForeignKey(Payslip, on_delete=models.PROTECT, related_name="variable_lines")
+    variable = models.ForeignKey(
+        "PayrollVariable",
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="payslip_lines",
+    )
+    sequence = models.PositiveIntegerField(default=10)
+    code = models.CharField(max_length=64)
+    name = models.CharField(max_length=120)
+    variable_kind = models.CharField(max_length=20, blank=True)
+    source_type = models.CharField(max_length=20, blank=True)
+    unit = models.CharField(max_length=20, blank=True)
+    value = models.DecimalField(max_digits=18, decimal_places=6, default=0)
+    hours = models.DecimalField(max_digits=18, decimal_places=4, default=0)
+    amount = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+    visible_in_payslip = models.BooleanField(default=True)
+    status = models.CharField(max_length=20, default="snapshotted")
+    calculation_trace = models.JSONField(default=dict, blank=True)
+
+    class Meta:
+        ordering = ["payslip_id", "sequence", "pk"]
+        constraints = [
+            models.UniqueConstraint(fields=["payslip", "code"], name="unique_payslip_variable_code")
+        ]
+
+    def save(self, *args, **kwargs):
+        if self.payslip_id and self.payslip.locked:
+            raise ValidationError("Finalized payslip variable snapshots are immutable.")
+        super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        if self.payslip.locked:
+            raise ValidationError("Finalized payslip variable snapshots are immutable.")
+        return super().delete(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.payslip} · {self.code}"
+
+
+class PayslipLocationSummary(TimeStampedModel):
+    class CalculationMode(models.TextChoices):
+        DISTINCT_DATE = "distinct_date", "Distinct Working Date"
+        ATTENDANCE_RECORD = "attendance_record", "Attendance Record"
+
+    class ExceptionType(models.TextChoices):
+        NONE = "", "None"
+        NO_LOCATION = "no_location", "No Location"
+        INVALID_LOCATION = "invalid_location", "Invalid Location"
+
+    payslip = models.ForeignKey(Payslip, on_delete=models.PROTECT, related_name="location_summaries")
+    employee = models.ForeignKey(Employee, on_delete=models.PROTECT, related_name="payslip_location_summaries")
+    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="payslip_location_summaries")
+    work_location = models.ForeignKey(
+        "WorkLocation",
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="payslip_summaries",
+    )
+    sequence = models.PositiveIntegerField(default=10)
+    location_code = models.CharField(max_length=64)
+    location_name = models.CharField(max_length=255)
+    number_of_days = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    amount = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+    calculation_mode = models.CharField(
+        max_length=24,
+        choices=CalculationMode.choices,
+        default=CalculationMode.DISTINCT_DATE,
+    )
+    source_attendances = models.ManyToManyField(
+        "core.Attendance",
+        blank=True,
+        related_name="payslip_location_summaries",
+    )
+    exception_count = models.PositiveIntegerField(default=0)
+    exception_type = models.CharField(max_length=24, choices=ExceptionType.choices, blank=True)
+
+    class Meta:
+        ordering = ["payslip_id", "sequence", "pk"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["payslip", "location_code"],
+                name="unique_payslip_location_code",
+            )
+        ]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.payslip_id:
+            if self.employee_id != self.payslip.employee_id:
+                errors["employee"] = "Location summary employee must match the payslip employee."
+            if self.company_id != self.payslip.company_id:
+                errors["company"] = "Location summary company must match the payslip company."
+        if self.work_location_id and self.work_location.company_id != self.company_id:
+            errors["work_location"] = "Work Location must belong to the summary company."
+        if errors:
+            raise ValidationError(errors)
+
+    def save(self, *args, **kwargs):
+        if self.payslip_id and self.payslip.locked:
+            raise ValidationError("Finalized payslip location summaries are immutable.")
+        super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        if self.payslip.locked:
+            raise ValidationError("Finalized payslip location summaries are immutable.")
+        return super().delete(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.payslip} · {self.location_name}"
+
+
+class BonusPayslip(TimeStampedModel):
+    class State(models.TextChoices):
+        DRAFT = "draft", "Draft"
+        COMPUTED = "computed", "Computed"
+
+    class Mode(models.TextChoices):
+        BASIC = "basic", "Basic"
+        ADVANCE = "advance", "Advance"
+
+    class WageBasis(models.TextChoices):
+        AVERAGE = "average", "Average Basic Salary"
+        CURRENT = "current", "Current Basic Salary"
+
+    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="bonus_payslips")
+    reference = models.CharField(max_length=64)
+    name = models.CharField(max_length=256)
+    currency = models.CharField(max_length=3, default="IDR")
+    cycle_start = models.DateField()
+    cycle_end = models.DateField()
+    payment_date = models.DateField()
+    mode = models.CharField(max_length=20, choices=Mode.choices, default=Mode.BASIC)
+    minimum_service_months = models.PositiveIntegerField(default=0)
+    eligibility_cutoff = models.DateField(default=timezone.localdate)
+    wage_basis = models.CharField(max_length=20, choices=WageBasis.choices, default=WageBasis.AVERAGE)
+    reference_months = models.PositiveSmallIntegerField(
+        default=6,
+        validators=[MinValueValidator(1), MaxValueValidator(24)],
+    )
+    multiplier = models.DecimalField(max_digits=9, decimal_places=4, default=1)
+    state = models.CharField(max_length=20, choices=State.choices, default=State.DRAFT)
+    revision = models.PositiveIntegerField(default=0)
+    employees = models.ManyToManyField(Employee, blank=True, related_name="bonus_payslips")
+    computed_on = models.DateTimeField(blank=True, null=True, editable=False)
+    computed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        editable=False,
+        related_name="computed_bonus_payslips",
+    )
+    computed_total = models.DecimalField(max_digits=18, decimal_places=2, default=0, editable=False)
+
+    class Meta:
+        ordering = ["-cycle_start", "-pk"]
+        constraints = [
+            models.UniqueConstraint(fields=["company", "reference"], name="unique_bonus_payslip_reference"),
+            models.CheckConstraint(
+                condition=models.Q(cycle_end__gte=models.F("cycle_start")),
+                name="bonus_payslip_cycle_dates_valid",
+            ),
+            models.CheckConstraint(condition=models.Q(multiplier__gte=0), name="bonus_payslip_multiplier_nonnegative"),
+        ]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.cycle_start and self.cycle_end and self.cycle_end < self.cycle_start:
+            errors["cycle_end"] = "Cycle end must be on or after cycle start."
+        if self.multiplier is not None and self.multiplier < 0:
+            errors["multiplier"] = "Multiplier cannot be negative."
+        if self.wage_basis == self.WageBasis.AVERAGE and self.reference_months not in range(1, 25):
+            errors["reference_months"] = "Reference months must be between 1 and 24."
+        if errors:
+            raise ValidationError(errors)
+
+    def save(self, *args, **kwargs):
+        self.reference = (self.reference or "").strip().upper()
+        if not self.name:
+            self.name = self.reference
+        if self.company_id:
+            self.currency = self.currency or self.company.currency
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.reference} - {self.name}"
+
+
+class BonusPayslipLine(TimeStampedModel):
+    class Eligibility(models.TextChoices):
+        ELIGIBLE = "eligible", "Eligible"
+        INELIGIBLE = "ineligible", "Ineligible"
+        ZERO_AMOUNT = "zero_amount", "Zero Amount"
+
+    class SendStatus(models.TextChoices):
+        NOT_SENT = "not_sent", "Not Sent"
+        QUEUED = "queued", "Queued"
+        SENDING = "sending", "Sending"
+        SENT = "sent", "Sent"
+        SKIPPED = "skipped", "Skipped"
+        FAILED = "failed", "Failed"
+
+    bonus_payslip = models.ForeignKey(BonusPayslip, on_delete=models.PROTECT, related_name="lines")
+    employee = models.ForeignKey(Employee, on_delete=models.PROTECT, related_name="bonus_payslip_lines")
+    employee_name_snapshot = models.CharField(max_length=256)
+    employee_id_snapshot = models.CharField(max_length=64)
+    department = models.ForeignKey(
+        "Department", on_delete=models.SET_NULL, blank=True, null=True, related_name="bonus_payslip_lines"
+    )
+    job_position = models.ForeignKey(
+        "JobPosition", on_delete=models.SET_NULL, blank=True, null=True, related_name="bonus_payslip_lines"
+    )
+    joining_date_snapshot = models.DateField(blank=True, null=True)
+    eligibility_result = models.CharField(
+        max_length=20,
+        choices=Eligibility.choices,
+        default=Eligibility.ELIGIBLE,
+    )
+    eligibility_reason = models.TextField(blank=True)
+    wage_basis = models.CharField(max_length=20, choices=BonusPayslip.WageBasis.choices)
+    basis_amount = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+    basis_contract = models.ForeignKey(
+        EmploymentContract,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="bonus_payslip_basis_lines",
+    )
+    basis_months_counted = models.PositiveSmallIntegerField(default=0)
+    basis_sample_months = models.CharField(max_length=128, blank=True)
+    multiplier = models.DecimalField(max_digits=9, decimal_places=4, default=1)
+    bonus_amount = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+    currency = models.CharField(max_length=3, default="IDR")
+    recipient_email = models.EmailField(blank=True)
+    send_status = models.CharField(max_length=12, choices=SendStatus.choices, default=SendStatus.NOT_SENT)
+    sent_at = models.DateTimeField(blank=True, null=True, editable=False)
+    send_error = models.TextField(blank=True, editable=False)
+    active = models.BooleanField(default=True)
+    revision = models.PositiveIntegerField(default=0)
+    payroll_run = models.ForeignKey(
+        "PayrollRun",
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="bonus_payslip_lines",
+        editable=False,
+    )
+    generated_payslip_line = models.OneToOneField(
+        PayslipLine,
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="bonus_source_line",
+        editable=False,
+    )
+
+    class Meta:
+        ordering = ["bonus_payslip_id", "employee__name", "pk"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["bonus_payslip", "employee"],
+                name="unique_bonus_payslip_employee",
+            ),
+            models.CheckConstraint(condition=models.Q(bonus_amount__gte=0), name="bonus_payslip_amount_nonnegative"),
+        ]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.bonus_payslip_id and self.employee_id and (
+            self.bonus_payslip.company_id != self.employee.company_id
+        ):
+            errors["employee"] = "Bonus employee must belong to the selected company."
+        if self.bonus_amount is not None and self.bonus_amount < 0:
+            errors["bonus_amount"] = "Bonus amount cannot be negative."
+        if self.payroll_run_id and self.payroll_run.company_id != self.bonus_payslip.company_id:
+            errors["payroll_run"] = "Payroll Run must belong to the bonus company."
+        if errors:
+            raise ValidationError(errors)
+
+    def save(self, *args, **kwargs):
+        if self.employee_id:
+            self.employee_name_snapshot = self.employee.name
+            self.employee_id_snapshot = self.employee.employee_id
+            self.department_id = self.department_id or self.employee.department_record_id
+            self.job_position_id = self.job_position_id or self.employee.job_position_id
+            self.joining_date_snapshot = self.joining_date_snapshot or self.employee.join_date
+            self.recipient_email = self.recipient_email or self.employee.email
+        if self.bonus_payslip_id:
+            self.wage_basis = self.wage_basis or self.bonus_payslip.wage_basis
+            self.multiplier = self.multiplier if self.multiplier is not None else self.bonus_payslip.multiplier
+            self.currency = self.currency or self.bonus_payslip.currency
+            self.revision = self.bonus_payslip.revision
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.bonus_payslip} · {self.employee_name_snapshot}"
 
 
 class Candidate(TimeStampedModel):
@@ -3531,41 +4044,469 @@ class OvertimeFlatLine(TimeStampedModel):
 
 class PayrollPeriod(TimeStampedModel):
     class Status(models.TextChoices):
+        DRAFT = "draft", "Draft"
         OPEN = "open", "Open"
         PROCESSING = "processing", "Processing"
         CLOSED = "closed", "Closed"
 
+    class BasedOn(models.TextChoices):
+        START_DATE = "date_start", "Start Date"
+        END_DATE = "date_end", "End Date"
+
     company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="payroll_periods")
     name = models.CharField(max_length=100)
+    code = models.CharField(max_length=20, blank=True)
     date_start = models.DateField()
     date_end = models.DateField()
     cutoff_date = models.DateField()
-    status = models.CharField(max_length=16, choices=Status.choices, default=Status.OPEN)
+    period_based_on = models.CharField(max_length=20, choices=BasedOn.choices, default=BasedOn.START_DATE)
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.DRAFT)
 
     class Meta:
         ordering = ["-date_start"]
-        constraints = [models.UniqueConstraint(fields=["company", "name"], name="unique_payroll_period_name_per_company")]
+        constraints = [
+            models.UniqueConstraint(fields=["company", "name"], name="unique_payroll_period_name_per_company"),
+            models.UniqueConstraint(
+                fields=["company", "code"],
+                condition=~models.Q(code=""),
+                name="unique_payroll_period_code_per_company",
+            ),
+        ]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.date_start and self.date_end and self.date_end < self.date_start:
+            errors["date_end"] = "End date must be on or after start date."
+        if self.cutoff_date and self.date_start and self.date_end and not self.date_start <= self.cutoff_date <= self.date_end:
+            errors["cutoff_date"] = "Cut-off date must be inside the payroll period."
+        if errors:
+            raise ValidationError(errors)
 
     def __str__(self):
         return self.name
+
+
+class PayrollPeriodLine(TimeStampedModel):
+    class Status(models.TextChoices):
+        DRAFT = "draft", "Draft"
+        OPEN = "open", "Open"
+        CLOSED = "closed", "Closed"
+
+    period = models.ForeignKey(PayrollPeriod, on_delete=models.PROTECT, related_name="lines")
+    year = models.PositiveSmallIntegerField()
+    month = models.PositiveSmallIntegerField(validators=[MinValueValidator(1), MaxValueValidator(12)])
+    date_start = models.DateField()
+    date_end = models.DateField()
+    status = models.CharField(max_length=10, choices=Status.choices, default=Status.DRAFT)
+
+    class Meta:
+        ordering = ["date_start", "pk"]
+        constraints = [
+            models.UniqueConstraint(fields=["period", "year", "month"], name="unique_payroll_period_month"),
+        ]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.date_start and self.date_end and self.date_end < self.date_start:
+            errors["date_end"] = "End date must be on or after start date."
+        if self.period_id and self.date_start and self.date_end and (
+            self.date_start < self.period.date_start or self.date_end > self.period.date_end
+        ):
+            errors["date_start"] = "Monthly period must be inside its payroll period."
+        if errors:
+            raise ValidationError(errors)
+
+    def __str__(self):
+        return f"{self.year:04d}-{self.month:02d}"
+
+
+class PayrollWorkDataCutoff(TimeStampedModel):
+    class ComponentType(models.TextChoices):
+        ATTENDANCE = "attendance", "Attendance"
+        OVERTIME = "overtime", "Overtime"
+
+    period = models.ForeignKey(PayrollPeriod, on_delete=models.PROTECT, related_name="work_data_cutoffs")
+    component_type = models.CharField(max_length=20, choices=ComponentType.choices)
+    date_from = models.DateField()
+    date_to = models.DateField()
+    cutoff_period_based_on = models.CharField(
+        max_length=20,
+        choices=PayrollPeriod.BasedOn.choices,
+        default=PayrollPeriod.BasedOn.END_DATE,
+    )
+
+    class Meta:
+        ordering = ["period_id", "component_type"]
+        constraints = [
+            models.UniqueConstraint(fields=["period", "component_type"], name="unique_payroll_work_cutoff_type")
+        ]
+
+    def clean(self):
+        super().clean()
+        if self.date_from and self.date_to and self.date_to < self.date_from:
+            raise ValidationError({"date_to": "Cut-off end date must be on or after its start date."})
+
+    def __str__(self):
+        return f"{self.period} · {self.get_component_type_display()}"
+
+
+class SalaryPayslipType(TimeStampedModel):
+    code = models.CharField(max_length=32, unique=True)
+    name = models.CharField(max_length=120)
+    sequence = models.PositiveIntegerField(default=10)
+    active = models.BooleanField(default=True)
+    is_flexible = models.BooleanField(default=False)
+
+    class Meta:
+        ordering = ["sequence", "name"]
+
+    def save(self, *args, **kwargs):
+        self.code = (self.code or "").strip().upper().replace(" ", "_")
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return self.name
+
+
+class SalaryCategory(TimeStampedModel):
+    code = models.CharField(max_length=32, unique=True)
+    name = models.CharField(max_length=120)
+    sequence = models.PositiveIntegerField(default=10)
+    active = models.BooleanField(default=True)
+    is_system_managed = models.BooleanField(default=False, editable=False)
+    description = models.TextField(blank=True)
+
+    class Meta:
+        ordering = ["sequence", "code"]
+
+    def clean(self):
+        super().clean()
+        code = (self.code or "").strip().upper()
+        if not re.fullmatch(r"[A-Z][A-Z0-9_]*", code):
+            raise ValidationError({
+                "code": "Category Code must start with a letter and contain only uppercase letters, digits, and underscores."
+            })
+
+    def save(self, *args, **kwargs):
+        self.code = (self.code or "").strip().upper()
+        self.full_clean()
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.code} - {self.name}"
 
 
 class SalaryComponent(TimeStampedModel):
     class ComponentType(models.TextChoices):
         EARNING = "earning", "Earning"
         DEDUCTION = "deduction", "Deduction"
+        CONTRIBUTION = "contribution", "Employer Contribution"
+
+    class Category(models.TextChoices):
+        BASIC = "basic", "Basic"
+        ALLOWANCE = "allowance", "Allowance"
+        OTHER = "other", "Other Earning"
+        DEDUCTION = "deduction", "Deduction"
+        TAX = "tax", "Tax"
+        CONTRIBUTION = "contribution", "Contribution"
+        OTHERS = "others", "Others"
+
+    class PayslipCategory(models.TextChoices):
+        INCOME = "income", "Income"
+        DEDUCTION = "deduction", "Deduction"
+        TAKE_HOME_PAY = "take_home_pay", "Take Home Pay"
+
+    class SourceType(models.TextChoices):
+        CNB = "CNB", "Compensation & Benefits"
+        TRANSACTION = "TRANSACTION", "Transaction"
+        SYSTEM_CALCULATED = "SYSTEM_CALCULATED", "System Calculated"
+
+    class ComputationMode(models.TextChoices):
+        FIXED = "fixed", "Fixed Amount"
+        PERCENTAGE = "percentage", "Percentage of Component"
+        FORMULA = "formula", "Formula Builder"
+        ADVANCED_SCRIPT = "advanced_script", "Advanced Script"
+        PAYROLL_RUN = "payroll_run", "Payroll Run Calculation"
+
+    class ApplyOn(models.TextChoices):
+        ALL = "all", "All Employees"
+        TAGS = "tags", "Employee Tags"
+        DEPARTMENTS = "departments", "Departments"
+        JOBS = "jobs", "Job Positions"
+        CONTRACTS = "contracts", "Contracts"
+        CONDITION = "condition", "Custom Condition"
+
+    class TaxMethod(models.TextChoices):
+        GROSS = "gross", "Gross"
+        GROSS_UP = "gross_up", "Gross Up"
+        NETT = "nett", "Nett"
+
+    class ContributionCategory(models.TextChoices):
+        NONE = "none", "None"
+        PENSION = "pension", "Pension"
+        HEALTH = "health", "Health"
+        EMPLOYMENT = "employment", "Employment"
+        OTHER = "other", "Other"
+        TAX = "tax", "Tax"
 
     company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="salary_components")
-    code = models.CharField(max_length=30)
-    name = models.CharField(max_length=100)
-    component_type = models.CharField(max_length=16, choices=ComponentType.choices)
+    code = models.CharField(max_length=64)
+    name = models.CharField(max_length=120)
+    description = models.TextField(blank=True)
+    localization_country = models.CharField(max_length=100, blank=True)
+    localization_code = models.CharField(max_length=8, blank=True)
+    component_type = models.CharField(
+        max_length=16,
+        choices=ComponentType.choices,
+        default=ComponentType.EARNING,
+    )
+    category = models.CharField(max_length=20, choices=Category.choices, default=Category.ALLOWANCE)
+    payslip_category = models.CharField(
+        max_length=20,
+        choices=PayslipCategory.choices,
+        default=PayslipCategory.INCOME,
+    )
+    source_type = models.CharField(max_length=20, choices=SourceType.choices, default=SourceType.CNB)
+    salary_category = models.ForeignKey(
+        SalaryCategory,
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="salary_components",
+    )
+    computation_mode = models.CharField(
+        max_length=20,
+        choices=ComputationMode.choices,
+        default=ComputationMode.FIXED,
+    )
+    apply_on = models.CharField(max_length=20, choices=ApplyOn.choices, default=ApplyOn.ALL)
+    payslip_types = models.ManyToManyField(
+        SalaryPayslipType,
+        blank=True,
+        related_name="salary_components",
+    )
+    employee_categories = models.ManyToManyField(
+        "EmployeeCategory",
+        blank=True,
+        related_name="salary_components",
+    )
+    departments = models.ManyToManyField(
+        Department,
+        blank=True,
+        related_name="salary_components",
+    )
+    job_positions = models.ManyToManyField(
+        JobPosition,
+        blank=True,
+        related_name="salary_components",
+    )
+    contracts = models.ManyToManyField(
+        EmploymentContract,
+        blank=True,
+        related_name="salary_components",
+    )
+    sequence = models.PositiveIntegerField(default=10)
     default_amount = models.DecimalField(max_digits=18, decimal_places=2, default=0)
-    taxable = models.BooleanField(default=True)
+    percentage = models.DecimalField(max_digits=9, decimal_places=4, default=0)
+    percentage_base_component = models.ForeignKey(
+        "self",
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="percentage_dependants",
+    )
+    payroll_variable = models.ForeignKey(
+        "PayrollVariable",
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="salary_components",
+    )
+    formula = models.TextField(blank=True)
+    advanced_script = models.TextField(blank=True)
+    condition_expression = models.TextField(blank=True)
+    show_on_payslip_printout = models.BooleanField(default=True)
+    computed_component = models.BooleanField(default=False)
+    exclude_from_thp = models.BooleanField(default=False)
+    taxable = models.BooleanField(default=False)
+    include_in_contribution_base = models.BooleanField(default=False)
+    tax_method = models.CharField(max_length=16, choices=TaxMethod.choices, default=TaxMethod.GROSS)
+    contribution_category = models.CharField(
+        max_length=20,
+        choices=ContributionCategory.choices,
+        default=ContributionCategory.NONE,
+    )
+    is_employer_borne = models.BooleanField(default=False)
+    is_system_managed = models.BooleanField(default=False, editable=False)
     active = models.BooleanField(default=True)
 
     class Meta:
-        ordering = ["component_type", "name"]
+        ordering = ["sequence", "code"]
         constraints = [models.UniqueConstraint(fields=["company", "code"], name="unique_salary_component_code_per_company")]
+
+    CATEGORY_MATRIX = {
+        Category.BASIC: ((PayslipCategory.INCOME, PayslipCategory.TAKE_HOME_PAY), None, False, ContributionCategory.NONE, True),
+        Category.ALLOWANCE: ((PayslipCategory.INCOME, PayslipCategory.TAKE_HOME_PAY), None, False, ContributionCategory.NONE, True),
+        Category.OTHER: ((PayslipCategory.INCOME, PayslipCategory.TAKE_HOME_PAY), None, False, ContributionCategory.NONE, True),
+        Category.DEDUCTION: ((PayslipCategory.DEDUCTION,), PayslipCategory.DEDUCTION, False, ContributionCategory.NONE, False),
+        Category.TAX: (tuple(PayslipCategory.values), None, False, ContributionCategory.NONE, False),
+        Category.CONTRIBUTION: (tuple(PayslipCategory.values), PayslipCategory.DEDUCTION, True, ContributionCategory.OTHER, False),
+        Category.OTHERS: (tuple(PayslipCategory.values), PayslipCategory.INCOME, False, ContributionCategory.NONE, False),
+    }
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        matrix = self.CATEGORY_MATRIX.get(self.category)
+        if matrix and self.payslip_category not in matrix[0]:
+            errors["payslip_category"] = (
+                f"Category '{self.category}' can only use: {', '.join(matrix[0])}."
+            )
+        if self.default_amount is not None and self.default_amount < 0:
+            errors["default_amount"] = "Default amount cannot be negative."
+        if self.computation_mode == self.ComputationMode.PERCENTAGE:
+            if not self.percentage_base_component_id:
+                errors["percentage_base_component"] = "Percentage components require a base component."
+            elif self.percentage_base_component_id == self.pk:
+                errors["percentage_base_component"] = "A component cannot use itself as its base."
+            else:
+                seen = {self.pk} if self.pk else set()
+                chain = [self.code or "this component"]
+                cursor = self.percentage_base_component
+                while cursor:
+                    chain.append(cursor.code or str(cursor.pk))
+                    if cursor.pk in seen:
+                        errors["percentage_base_component"] = (
+                            "Circular component dependency detected: " + " -> ".join(chain)
+                        )
+                        break
+                    seen.add(cursor.pk)
+                    cursor = cursor.percentage_base_component
+        if self.computation_mode == self.ComputationMode.FORMULA and not self.formula.strip():
+            errors["formula"] = "Formula computation requires an expression."
+        if self.computation_mode == self.ComputationMode.ADVANCED_SCRIPT and not self.advanced_script.strip():
+            errors["advanced_script"] = "Advanced Script computation requires a script."
+        if self.apply_on == self.ApplyOn.CONDITION and not self.condition_expression.strip():
+            errors["condition_expression"] = "Custom Condition applicability requires an expression."
+        category_tokens_by_field = {}
+        for field_name in ("formula", "condition_expression", "advanced_script"):
+            expression = getattr(self, field_name) or ""
+            if len(expression) > 10000:
+                errors[field_name] = "Expression cannot exceed 10,000 characters."
+            if re.search(
+                r"\b(import|exec|eval|compile|open|globals|locals|builtins|self|env|cr|sudo|getattr|setattr|delattr|subprocess|lambda)\b|__|os\.|sys\.",
+                expression,
+                re.I,
+            ):
+                errors[field_name] = "Expression contains a blocked identifier."
+            if "**" in expression:
+                errors[field_name] = "Expression contains a blocked operator: **"
+            field_tokens = set()
+            for token in re.findall(r"\bCATEGORIES\.([A-Za-z][A-Za-z0-9_]*)\b", expression, re.I):
+                if token != token.upper():
+                    errors[field_name] = "Salary Category formula tokens must use uppercase codes."
+                field_tokens.add(token.upper())
+            field_tokens.update(
+                token.upper()
+                for token in re.findall(
+                    r"\bTOTAL_BY_CATEGORY\s*\(\s*['\"]?([A-Za-z][A-Za-z0-9_]*)['\"]?\s*\)",
+                    expression,
+                    re.I,
+                )
+            )
+            if field_tokens:
+                category_tokens_by_field[field_name] = field_tokens
+        for relation_name in ("percentage_base_component", "payroll_variable"):
+            relation = getattr(self, relation_name, None)
+            if relation is not None and relation.company_id != self.company_id:
+                errors[relation_name] = "Related payroll configuration must belong to the same company."
+        if self.salary_category_id and not self.salary_category.active:
+            errors["salary_category"] = "Select an active Salary Category."
+        category_tokens = set().union(*category_tokens_by_field.values()) if category_tokens_by_field else set()
+        if category_tokens:
+            active_codes = set(
+                SalaryCategory.objects.filter(code__in=category_tokens, active=True)
+                .order_by().values_list("code", flat=True)
+            )
+            unknown_codes = sorted(category_tokens - active_codes)
+            if unknown_codes:
+                for field_name, field_tokens in category_tokens_by_field.items():
+                    unknown_for_field = sorted(field_tokens - active_codes)
+                    if unknown_for_field:
+                        errors[field_name] = (
+                            "Unknown or inactive Salary Category token(s): " + ", ".join(unknown_for_field)
+                        )
+        if errors:
+            raise ValidationError(errors)
+
+    @transaction.atomic
+    def save(self, *args, **kwargs):
+        normalized = (self.code or "").strip().upper().replace(" ", "_")
+        if not normalized or not normalized.replace("_", "").isalnum():
+            raise ValidationError({"code": "Component code may only contain letters, digits, and underscores."})
+        if self.pk:
+            original = type(self).objects.filter(pk=self.pk).values(
+                "is_system_managed",
+                "name",
+                "code",
+                "category",
+                "payslip_category",
+                "computation_mode",
+                "active",
+                "company_id",
+                "default_amount",
+                "formula",
+                "advanced_script",
+            ).first()
+            protected_fields = {
+                "name",
+                "code",
+                "category",
+                "payslip_category",
+                "computation_mode",
+                "active",
+                "company_id",
+                "default_amount",
+                "formula",
+                "advanced_script",
+            }
+            if original and original["is_system_managed"] and any(
+                original[field_name] != getattr(self, field_name)
+                for field_name in protected_fields
+            ):
+                raise ValidationError(
+                    "The identity and earning classification of a system-managed component are fixed."
+                )
+        self.code = normalized
+        self.localization_code = (self.localization_code or "").strip().upper()
+        if self.category == self.Category.CONTRIBUTION:
+            self.component_type = self.ComponentType.CONTRIBUTION
+        elif self.payslip_category == self.PayslipCategory.DEDUCTION:
+            self.component_type = self.ComponentType.DEDUCTION
+        else:
+            self.component_type = self.ComponentType.EARNING
+        self.full_clean()
+        super().save(*args, **kwargs)
+        validate_salary_package_dependencies(component_id=self.pk)
+
+    def delete(self, *args, **kwargs):
+        if self.is_system_managed:
+            raise ValidationError("System-managed salary components cannot be deleted.")
+        return super().delete(*args, **kwargs)
+
+    def dependency_codes(self):
+        dependencies = set()
+        if self.computation_mode == self.ComputationMode.PERCENTAGE and self.percentage_base_component_id:
+            dependencies.add(self.percentage_base_component.code)
+        for expression in (self.formula, self.advanced_script, self.condition_expression):
+            dependencies.update(re.findall(
+                r"\bCOMPONENT\.([A-Z][A-Z0-9_]*)\b",
+                expression or "",
+            ))
+        dependencies.discard(self.code)
+        return dependencies
 
     def __str__(self):
         return f"{self.code} - {self.name}"
@@ -3622,11 +4563,74 @@ class CashAdvance(TimeStampedModel):
     amount = models.DecimalField(max_digits=18, decimal_places=2, validators=[MinValueValidator(Decimal("0.01"))])
     purpose = models.TextField()
     settlement_due_date = models.DateField(blank=True, null=True)
+    disbursement_method = models.CharField(
+        max_length=12,
+        choices=PayrollPaymentMethod.choices,
+        default=PayrollPaymentMethod.BANK,
+    )
+    payroll_period = models.ForeignKey(
+        "PayrollPeriod",
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="cash_advance_disbursements",
+    )
+    payroll_period_line = models.ForeignKey(
+        "PayrollPeriodLine",
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="cash_advance_disbursements",
+    )
+    payroll_state = models.CharField(
+        max_length=12,
+        choices=PayrollSourceState.choices,
+        default=PayrollSourceState.NONE,
+        editable=False,
+    )
+    payroll_run = models.ForeignKey(
+        "PayrollRun",
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="cash_advance_sources",
+        editable=False,
+    )
+    payroll_payslip_line = models.ForeignKey(
+        "PayslipLine",
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="cash_advance_sources",
+        editable=False,
+    )
+    payroll_reserved_at = models.DateTimeField(blank=True, null=True, editable=False)
+    payroll_reserved_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="cash_advance_payroll_reservations",
+        editable=False,
+    )
+    payroll_settled_at = models.DateTimeField(blank=True, null=True, editable=False)
     status = models.CharField(max_length=16, choices=ApprovalStatus.choices, default=ApprovalStatus.DRAFT)
     approver = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, blank=True, null=True, related_name="cash_advance_approvals")
 
     class Meta:
         ordering = ["-request_date"]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.disbursement_method == PayrollPaymentMethod.PAYROLL and not self.payroll_period_id:
+            errors["payroll_period"] = "Select the Payroll Period for a payroll disbursement."
+        if self.payroll_period_id and self.employee_id and self.payroll_period.company_id != self.employee.company_id:
+            errors["payroll_period"] = "Payroll Period and employee must belong to the same company."
+        if self.payroll_period_line_id and self.payroll_period_line.period_id != self.payroll_period_id:
+            errors["payroll_period_line"] = "Payroll Period Line must belong to the selected Payroll Period."
+        if errors:
+            raise ValidationError(errors)
 
     def __str__(self):
         return self.number
@@ -3736,6 +4740,54 @@ class HRSetting(TimeStampedModel):
         return f"HR Settings - {self.company}"
 
 
+class ExpenseAdvancePayrollConfiguration(TimeStampedModel):
+    company = models.OneToOneField(
+        Company,
+        on_delete=models.PROTECT,
+        related_name="expense_advance_payroll_configuration",
+    )
+    enable_payroll_disbursement = models.BooleanField(default=False)
+    cash_advance_component = models.ForeignKey(
+        "SalaryComponent",
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="cash_advance_payroll_configurations",
+    )
+    enable_payroll_reimbursement = models.BooleanField(default=False)
+    expense_reimbursement_component = models.ForeignKey(
+        "SalaryComponent",
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="expense_reimbursement_payroll_configurations",
+    )
+
+    class Meta:
+        ordering = ["company__name"]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        for enabled_field, component_field, label in (
+            ("enable_payroll_disbursement", "cash_advance_component", "Cash Advance"),
+            ("enable_payroll_reimbursement", "expense_reimbursement_component", "Expense Reimbursement"),
+        ):
+            component = getattr(self, component_field)
+            if getattr(self, enabled_field) and component is None:
+                errors[component_field] = f"{label} payroll integration requires a Salary Component."
+            if component is not None:
+                if component.company_id != self.company_id:
+                    errors[component_field] = "Salary Component must belong to the configuration company."
+                elif component.component_type != SalaryComponent.ComponentType.EARNING:
+                    errors[component_field] = "Select an earning Salary Component."
+        if errors:
+            raise ValidationError(errors)
+
+    def __str__(self):
+        return f"Expense & Advance Payroll - {self.company}"
+
+
 class LoanType(TimeStampedModel):
     class InterestMethod(models.TextChoices):
         FLAT = "flat", "Flat"
@@ -3765,11 +4817,51 @@ class LoanPolicy(TimeStampedModel):
     minimum_service_months = models.PositiveIntegerField(default=0)
     maximum_amount = models.DecimalField(max_digits=18, decimal_places=2, default=0)
     maximum_installment_ratio = models.DecimalField(max_digits=5, decimal_places=2, default=30, help_text="Maximum percentage of salary.")
+    allow_payroll_disbursement = models.BooleanField(default=False)
+    payroll_disbursement_component = models.ForeignKey(
+        "SalaryComponent",
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="loan_disbursement_policies",
+    )
+    allow_payroll_repayment = models.BooleanField(default=False)
+    payroll_repayment_component = models.ForeignKey(
+        "SalaryComponent",
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="loan_repayment_policies",
+    )
     active = models.BooleanField(default=True)
 
     class Meta:
         ordering = ["name"]
         constraints = [models.UniqueConstraint(fields=["company", "name"], name="unique_loan_policy_name_per_company")]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.loan_type_id and self.company_id and self.loan_type.company_id != self.company_id:
+            errors["loan_type"] = "Loan Type must belong to the policy company."
+        for enabled_field, component_field, component_type in (
+            ("allow_payroll_disbursement", "payroll_disbursement_component", SalaryComponent.ComponentType.EARNING),
+            ("allow_payroll_repayment", "payroll_repayment_component", SalaryComponent.ComponentType.DEDUCTION),
+        ):
+            component = getattr(self, component_field)
+            if getattr(self, enabled_field) and component is None:
+                errors[component_field] = "Select the Salary Component used by this payroll option."
+            if component is not None:
+                if component.company_id != self.company_id:
+                    errors[component_field] = "Salary Component must belong to the policy company."
+                elif component.component_type != component_type:
+                    errors[component_field] = (
+                        "Payroll disbursement requires an earning component."
+                        if component_type == SalaryComponent.ComponentType.EARNING
+                        else "Payroll repayment requires a deduction component."
+                    )
+        if errors:
+            raise ValidationError(errors)
 
     def __str__(self):
         return self.name
@@ -4115,20 +5207,92 @@ class PayrollRun(TimeStampedModel):
         DRAFT = "draft", "Draft"
         CALCULATING = "calculating", "Calculating"
         READY = "ready", "Ready"
+        CHECKED = "checked", "Checked"
         PREVIEWING = "previewing", "Building Preview"
         PREVIEWED = "previewed", "Previewed"
         GENERATING = "generating", "Generating Payslips"
         GENERATED = "generated", "Payslips Generated"
+        SUBMITTED = "submitted", "Waiting for Approval"
+        APPROVED = "approved", "Approved"
+        FINALIZED = "finalized", "Finalized"
+        DISBURSED = "disbursed", "Disbursed"
+        REJECTED = "rejected", "Rejected"
         FAILED = "failed", "Processing Failed"
         POSTED = "posted", "Posted"
         CANCELLED = "cancelled", "Cancelled"
 
+    class SelectionMode(models.TextChoices):
+        EMPLOYEE = "employee", "By Employee"
+        DEPARTMENT = "department", "By Department"
+        JOB_POSITION = "job_position", "By Job Position"
+        EMPLOYEE_TAG = "employee_tag", "By Employee Tag"
+        ALL = "all", "All Eligible Employees"
+
     company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="payroll_runs")
     period = models.ForeignKey(PayrollPeriod, on_delete=models.PROTECT, related_name="payroll_runs")
+    period_line = models.ForeignKey(
+        PayrollPeriodLine,
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="payroll_runs",
+    )
+    payslip_type = models.ForeignKey(
+        SalaryPayslipType,
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="payroll_runs",
+    )
+    salary_package = models.ForeignKey(
+        "SalaryPackage",
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="flexible_payroll_runs",
+    )
     number = models.CharField(max_length=40, unique=True)
+    currency = models.CharField(max_length=3, default="IDR")
+    payment_date = models.DateField(blank=True, null=True)
+    selection_mode = models.CharField(max_length=20, choices=SelectionMode.choices, default=SelectionMode.ALL)
+    selected_employees = models.ManyToManyField(Employee, blank=True, related_name="selected_payroll_runs")
+    selected_departments = models.ManyToManyField(Department, blank=True, related_name="selected_payroll_runs")
+    selected_job_positions = models.ManyToManyField("JobPosition", blank=True, related_name="selected_payroll_runs")
+    selected_employee_categories = models.ManyToManyField(
+        "EmployeeCategory",
+        blank=True,
+        related_name="selected_payroll_runs",
+    )
+    final_run = models.BooleanField(default=False)
+    is_final_computation = models.BooleanField(default=False)
+    pending_transaction_bypass = models.BooleanField(default=False)
+    pending_transaction_bypass_reason = models.TextField(blank=True)
+    pending_transaction_bypassed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="bypassed_payroll_runs",
+        editable=False,
+    )
+    pending_transaction_bypassed_at = models.DateTimeField(blank=True, null=True, editable=False)
+    pending_transaction_bypass_snapshot = models.JSONField(default=dict, blank=True, editable=False)
+    approval_status = models.CharField(
+        max_length=20,
+        choices=[
+            ("not_required", "Approval Not Required"),
+            ("pending", "Pending"),
+            ("approved", "Approved"),
+            ("rejected", "Rejected"),
+        ],
+        default="not_required",
+    )
+    approval_rejection_reason = models.TextField(blank=True, editable=False)
+    approved_at = models.DateTimeField(blank=True, null=True, editable=False)
     employee_count = models.PositiveIntegerField(default=0)
     gross_amount = models.DecimalField(max_digits=18, decimal_places=2, default=0)
     deduction_amount = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+    contribution_amount = models.DecimalField(max_digits=18, decimal_places=2, default=0)
     net_amount = models.DecimalField(max_digits=18, decimal_places=2, default=0)
     status = models.CharField(max_length=16, choices=Status.choices, default=Status.DRAFT)
     checklist_checked_at = models.DateTimeField(blank=True, null=True, editable=False)
@@ -4148,20 +5312,152 @@ class PayrollRun(TimeStampedModel):
     class Meta:
         ordering = ["-created_at"]
 
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.period_id and self.period.company_id != self.company_id:
+            errors["period"] = "Payroll period must belong to the selected company."
+        if self.period_line_id and self.period_line.period_id != self.period_id:
+            errors["period_line"] = "Payroll period line must belong to the selected period."
+        if self.payslip_type_id and not self.payslip_type.active:
+            errors["payslip_type"] = "Select an active payslip type."
+        if self.salary_package_id and self.salary_package.company_id != self.company_id:
+            errors["salary_package"] = "Salary package must belong to the payroll company."
+        is_flexible = bool(self.payslip_type_id and self.payslip_type.is_flexible)
+        if is_flexible and self.final_run:
+            errors["final_run"] = "Flexible Payroll uses Final Computation instead of Final Run."
+        if not is_flexible and self.is_final_computation:
+            errors["is_final_computation"] = "Final Computation is only available for Flexible Payroll."
+        if not is_flexible and self.salary_package_id:
+            errors["salary_package"] = "Salary Package is only available for Flexible Payroll."
+        if self.pending_transaction_bypass and len(self.pending_transaction_bypass_reason.strip()) < 12:
+            errors["pending_transaction_bypass_reason"] = "Enter a specific bypass reason of at least 12 characters."
+        if errors:
+            raise ValidationError(errors)
+
+    def save(self, *args, **kwargs):
+        if self.company_id:
+            self.currency = self.currency or self.company.currency
+        if self.period_line_id:
+            self.payment_date = self.payment_date or self.period_line.date_end
+        elif self.period_id:
+            self.payment_date = self.payment_date or self.period.date_end
+        super().save(*args, **kwargs)
+
     def __str__(self):
         return self.number
+
+
+class PayrollRunFlexibleLine(TimeStampedModel):
+    payroll_run = models.ForeignKey(
+        PayrollRun,
+        on_delete=models.PROTECT,
+        related_name="flexible_lines",
+    )
+    sequence = models.PositiveIntegerField(default=10)
+    component = models.ForeignKey(
+        SalaryComponent,
+        on_delete=models.PROTECT,
+        related_name="flexible_payroll_lines",
+    )
+    component_code = models.CharField(max_length=64, editable=False)
+    component_name = models.CharField(max_length=120, editable=False)
+    component_category = models.CharField(max_length=20, editable=False)
+    component_payslip_category = models.CharField(max_length=20, blank=True, editable=False)
+    compensation_line = models.ForeignKey(
+        "CompensationBenefitLine",
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="flexible_payroll_lines",
+        editable=False,
+    )
+    amount = models.DecimalField(
+        max_digits=18,
+        decimal_places=2,
+        default=0,
+        editable=False,
+        help_text="Frozen representative amount; employee-specific C&B values are resolved at calculation time.",
+    )
+
+    class Meta:
+        ordering = ["payroll_run_id", "sequence", "pk"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["payroll_run", "component"],
+                name="unique_flexible_payroll_component",
+            ),
+            models.UniqueConstraint(
+                fields=["payroll_run", "sequence"],
+                name="unique_flexible_payroll_sequence",
+            ),
+        ]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.payroll_run_id and self.component_id:
+            if self.component.company_id != self.payroll_run.company_id:
+                errors["component"] = "Flexible component must belong to the Payroll Run company."
+            if not self.component.active:
+                errors["component"] = "Select an active salary component."
+            if self.payroll_run.payslip_type_id and not self.payroll_run.payslip_type.is_flexible:
+                errors["payroll_run"] = "Flexible lines require a Flexible Payslip Type."
+            dependencies = self.component.dependency_codes()
+            if dependencies:
+                available = set(
+                    self.payroll_run.flexible_lines.filter(
+                        sequence__lt=self.sequence,
+                        component__code__in=dependencies,
+                    ).exclude(pk=self.pk).order_by().values_list("component__code", flat=True)
+                )
+                missing = sorted(dependencies - available)
+                if missing:
+                    errors["sequence"] = (
+                        "Place required component(s) earlier in this Flexible Payroll: "
+                        + ", ".join(missing)
+                    )
+        if self.compensation_line_id and self.component_id:
+            if self.compensation_line.component_id != self.component_id:
+                errors["compensation_line"] = "C&B line and selected salary component must match."
+            elif self.compensation_line.benefit.employee.company_id != self.payroll_run.company_id:
+                errors["compensation_line"] = "C&B line must belong to the Payroll Run company."
+        if self.amount < 0:
+            errors["amount"] = "Snapshot amount cannot be negative."
+        if errors:
+            raise ValidationError(errors)
+
+    def save(self, *args, **kwargs):
+        if self.component_id:
+            self.component_code = self.component.code
+            self.component_name = self.component.name
+            self.component_category = self.component.category
+            self.component_payslip_category = self.component.payslip_category
+        if self.compensation_line_id and self._state.adding:
+            self.amount = self.compensation_line.amount
+        elif self.component_id and self._state.adding:
+            self.amount = self.component.default_amount
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.payroll_run} · {self.component_code}"
 
 
 class PayrollRunChecklistItem(TimeStampedModel):
     class State(models.TextChoices):
         PASSED = "passed", "Passed"
+        WARNING = "warning", "Warning"
         FAILED = "failed", "Failed"
+        NOT_APPLICABLE = "not_applicable", "Not Applicable"
 
     run = models.ForeignKey(PayrollRun, on_delete=models.PROTECT, related_name="checklist_items")
     code = models.CharField(max_length=40)
     name = models.CharField(max_length=120)
-    severity = models.CharField(max_length=12, choices=[("blocking", "Blocking"), ("info", "Info")])
-    state = models.CharField(max_length=8, choices=State.choices)
+    severity = models.CharField(
+        max_length=12,
+        choices=[("blocking", "Blocking"), ("warning", "Warning"), ("info", "Info")],
+    )
+    state = models.CharField(max_length=16, choices=State.choices)
     affected_count = models.PositiveIntegerField(default=0)
     message = models.TextField(blank=True)
     checked_at = models.DateTimeField()
@@ -4202,6 +5498,78 @@ class PayrollRunPreviewLine(TimeStampedModel):
 
     def __str__(self):
         return f"{self.run} - {self.employee}"
+
+
+class PayrollRunPreviewComponent(TimeStampedModel):
+    preview_line = models.ForeignKey(
+        PayrollRunPreviewLine,
+        on_delete=models.PROTECT,
+        related_name="component_lines",
+    )
+    employee = models.ForeignKey(Employee, on_delete=models.PROTECT, related_name="payroll_preview_components")
+    component = models.ForeignKey(
+        SalaryComponent,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="payroll_preview_lines",
+    )
+    sequence = models.PositiveIntegerField(default=10)
+    component_code = models.CharField(max_length=64)
+    name = models.CharField(max_length=120)
+    line_group = models.CharField(max_length=20, choices=PayslipLine.LineGroup.choices)
+    component_category = models.CharField(max_length=20, blank=True)
+    payslip_category = models.CharField(max_length=20, blank=True)
+    contribution_category = models.CharField(max_length=20, blank=True)
+    show_on_printout = models.BooleanField(default=True)
+    is_employer_borne = models.BooleanField(default=False)
+    source_model = models.CharField(max_length=80, blank=True)
+    source_id = models.PositiveBigIntegerField(blank=True, null=True)
+    quantity = models.DecimalField(max_digits=18, decimal_places=4, default=1)
+    rate = models.DecimalField(max_digits=18, decimal_places=6, default=1)
+    amount = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+    calculation_trace = models.JSONField(default=dict, blank=True)
+
+    class Meta:
+        ordering = ["preview_line_id", "sequence", "pk"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["preview_line", "component_code", "source_model", "source_id"],
+                name="unique_preview_component_source",
+            )
+        ]
+
+
+class PayrollRunPreviewVariable(TimeStampedModel):
+    preview_line = models.ForeignKey(
+        PayrollRunPreviewLine,
+        on_delete=models.PROTECT,
+        related_name="variable_lines",
+    )
+    variable = models.ForeignKey(
+        "PayrollVariable",
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="payroll_preview_lines",
+    )
+    sequence = models.PositiveIntegerField(default=10)
+    code = models.CharField(max_length=64)
+    name = models.CharField(max_length=120)
+    variable_kind = models.CharField(max_length=20, blank=True)
+    source_type = models.CharField(max_length=20, blank=True)
+    unit = models.CharField(max_length=20, blank=True)
+    value = models.DecimalField(max_digits=18, decimal_places=6, default=0)
+    hours = models.DecimalField(max_digits=18, decimal_places=4, default=0)
+    amount = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+    visible_in_payslip = models.BooleanField(default=True)
+    calculation_trace = models.JSONField(default=dict, blank=True)
+
+    class Meta:
+        ordering = ["preview_line_id", "sequence", "pk"]
+        constraints = [
+            models.UniqueConstraint(fields=["preview_line", "code"], name="unique_preview_variable_code")
+        ]
 
 
 class CompensationBenefit(TimeStampedModel):
@@ -5531,21 +6899,402 @@ class LeaveEncashmentBucket(TimeStampedModel):
 
 
 class PayrollVariable(TimeStampedModel):
+    class CalendarMetric(models.TextChoices):
+        CALENDAR_DAYS = "calendar_days", "Total calendar days in period"
+        WORKING_DAYS = "working_days", "Total working days by schedule"
+        SATURDAYS = "saturdays", "Total Saturdays"
+        SUNDAYS = "sundays", "Total Sundays"
+        SCHEDULED_HOURS = "scheduled_hours", "Total scheduled working hours"
+        PUBLIC_HOLIDAYS = "public_holidays", "Total public holidays"
+
+    class PeriodReference(models.TextChoices):
+        PAYSLIP_RANGE = "payslip_range", "Payslip date range"
+        FULL_MONTH = "full_month", "Full calendar month"
+
+    class PeriodCutoff(models.TextChoices):
+        NONE = "none", "No cutoff"
+        CONTRACT_END = "contract_end", "Cap at contract end date"
+
+    class AttendanceMetric(models.TextChoices):
+        STATUS_ROWS = "status_rows", "Attendance rows matching status/category"
+        PAID_SCHEDULED_DAYS = "paid_scheduled_days", "Paid scheduled workdays"
+        SUM_NUMERIC_FIELD = "sum_numeric_field", "Sum numeric attendance field"
+        LATE_DEDUCTION_AMOUNT = "late_deduction_amount", "Late deduction amount by policy brackets"
+
+    class AttendanceCountLogic(models.TextChoices):
+        NO_RECORD = "no_record", "Count days with no attendance record"
+        HAS_RECORD = "has_record", "Count days with attendance record"
+        MEETS_MINIMUM = "meets_minimum", "Count days meeting minimum hours"
+        BELOW_MINIMUM = "below_minimum", "Count days below minimum hours"
+
+    class CompareAgainst(models.TextChoices):
+        WORKING_SCHEDULE = "working_schedule", "Working schedule"
+        CALENDAR_DAYS = "calendar_days", "Calendar days"
+        CONTRACT_DAYS = "contract_days", "Contract working days"
+
+    class LeaveMetric(models.TextChoices):
+        VALIDATED_DAYS = "validated_leave_days", "Validated leave days"
+        REMAINING_BALANCE = "remaining_balance", "Remaining leave balance"
+
+    class OvertimeMetric(models.TextChoices):
+        APPROVED_HOURS = "approved_hours", "Approved overtime hours"
+
+    class ExpectedResult(models.TextChoices):
+        SINGLE_VALUE = "single_value", "Single Value"
+        SINGLE_ROW = "single_row", "Single Row"
+        AGGREGATED = "aggregated", "Aggregated Value"
+
+    class Unit(models.TextChoices):
+        DAYS = "days", "Days"
+        HOURS = "hours", "Hours"
+        COUNT = "count", "Count"
+        MINUTES = "minutes", "Minutes"
+
+    class VariableKind(models.TextChoices):
+        WORKED_DAY = "worked_day", "Worked Day"
+        CUSTOM = "custom", "Custom"
+
+    class SourceType(models.TextChoices):
+        CALENDAR = "calendar", "Calendar"
+        ATTENDANCE = "attendance", "Attendance"
+        LEAVE = "leave", "Leave"
+        OVERTIME = "overtime", "Overtime"
+        FORMULA = "formula", "Custom Formula"
+        SQL = "sql", "Read-only SQL"
+
     company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="payroll_variables")
-    code = models.CharField(max_length=30)
+    code = models.CharField(max_length=64)
     name = models.CharField(max_length=120)
+    variable_kind = models.CharField(max_length=20, choices=VariableKind.choices, default=VariableKind.WORKED_DAY)
+    source_type = models.CharField(max_length=20, choices=SourceType.choices, default=SourceType.CALENDAR)
+    unit = models.CharField(max_length=20, choices=Unit.choices, default=Unit.DAYS)
     value = models.DecimalField(max_digits=18, decimal_places=4, default=0)
+    description = models.TextField(blank=True)
+    calendar_metric = models.CharField(max_length=30, choices=CalendarMetric.choices, blank=True)
+    period_reference = models.CharField(
+        max_length=30, choices=PeriodReference.choices, default=PeriodReference.PAYSLIP_RANGE
+    )
+    period_cutoff = models.CharField(max_length=30, choices=PeriodCutoff.choices, default=PeriodCutoff.NONE)
+    attendance_metric = models.CharField(
+        max_length=30, choices=AttendanceMetric.choices, default=AttendanceMetric.STATUS_ROWS
+    )
+    attendance_numeric_field = models.CharField(
+        max_length=64,
+        choices=[
+            ("break_late_minutes", "Break Late Minutes"),
+            ("check_in_late_minutes", "Check-in Late Minutes"),
+        ],
+        blank=True,
+    )
+    attendance_status = models.ForeignKey(
+        "AttendanceStatusDefinition",
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="payroll_variables",
+    )
+    attendance_count_logic = models.CharField(
+        max_length=30, choices=AttendanceCountLogic.choices, blank=True
+    )
+    attendance_status_category = models.CharField(
+        max_length=20, choices=AttendanceStatusDefinition.AnalysisCategory.choices, blank=True
+    )
+    compare_against = models.CharField(
+        max_length=30, choices=CompareAgainst.choices, default=CompareAgainst.WORKING_SCHEDULE
+    )
+    exclude_weekends = models.BooleanField(default=False)
+    exclude_public_holidays = models.BooleanField(default=False)
+    leave_metric = models.CharField(max_length=30, choices=LeaveMetric.choices, default=LeaveMetric.VALIDATED_DAYS)
+    leave_type = models.ForeignKey(
+        "LeaveType", on_delete=models.SET_NULL, blank=True, null=True, related_name="payroll_variables"
+    )
+    auto_generate_from_leave_type_code = models.BooleanField(default=False)
+    overtime_metric = models.CharField(
+        max_length=30, choices=OvertimeMetric.choices, default=OvertimeMetric.APPROVED_HOURS
+    )
+    formula = models.TextField(blank=True)
+    query_label = models.CharField(max_length=120, blank=True)
+    expected_result = models.CharField(max_length=20, choices=ExpectedResult.choices, blank=True)
+    sql_query = models.TextField(blank=True)
+    output_column = models.CharField(max_length=64, blank=True)
+    fallback_value = models.CharField(max_length=64, blank=True)
+    source_config = models.JSONField(default=dict, blank=True)
+    visible_in_payslip = models.BooleanField(default=True)
+    is_system_default = models.BooleanField(default=False, editable=False)
+    default_behavior_key = models.CharField(max_length=80, blank=True, editable=False)
+    sequence = models.PositiveIntegerField(default=10)
     effective_date = models.DateField(default=timezone.localdate)
     active = models.BooleanField(default=True)
 
     class Meta:
-        ordering = ["code", "-effective_date"]
+        ordering = ["sequence", "code", "-effective_date"]
         constraints = [
-            models.UniqueConstraint(fields=["company", "code", "effective_date"], name="unique_payroll_variable_effective_date")
+            models.UniqueConstraint(fields=["company", "code"], name="unique_payroll_variable_code_per_company")
         ]
+
+    @property
+    def configuration_summary(self):
+        if self.source_type == self.SourceType.CALENDAR:
+            summary = f"Calendar: {self.get_calendar_metric_display() or 'Not configured'}; period {self.get_period_reference_display()}"
+            if self.period_cutoff != self.PeriodCutoff.NONE:
+                summary += f"; cutoff {self.get_period_cutoff_display()}"
+            return summary
+        if self.source_type == self.SourceType.ATTENDANCE:
+            parts = [f"Attendance: {self.get_attendance_metric_display()}"]
+            if self.attendance_status_id:
+                parts.append(f"status {self.attendance_status}")
+            elif self.attendance_status_category:
+                parts.append(f"category {self.attendance_status_category}")
+            if self.attendance_numeric_field:
+                parts.append(f"field {self.attendance_numeric_field}")
+            elif self.attendance_count_logic:
+                parts.append(self.get_attendance_count_logic_display())
+            if self.compare_against:
+                parts.append(f"against {self.get_compare_against_display()}")
+            return "; ".join(parts)
+        if self.source_type == self.SourceType.LEAVE:
+            suffix = f"; type {self.leave_type}" if self.leave_type_id else ""
+            return f"Leave: {self.get_leave_metric_display()}{suffix}"
+        if self.source_type == self.SourceType.OVERTIME:
+            return f"Overtime: {self.get_overtime_metric_display()}"
+        if self.source_type == self.SourceType.FORMULA:
+            return "Formula: safe expression" if self.formula else "Formula: not configured"
+        if self.source_type == self.SourceType.SQL:
+            return "SQL: read-only query" if self.sql_query else "SQL: not configured"
+        return self.source_type
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.source_type == self.SourceType.FORMULA and not self.formula.strip():
+            errors["formula"] = "Formula source requires an expression."
+        elif self.source_type == self.SourceType.FORMULA:
+            try:
+                ast.parse(self.formula, mode="eval")
+            except SyntaxError as exc:
+                errors["formula"] = f"Formula syntax is invalid: {exc.msg}."
+        if self.source_type == self.SourceType.CALENDAR and not self.calendar_metric:
+            errors["calendar_metric"] = "Calendar source requires a calendar metric."
+        if self.source_type == self.SourceType.CALENDAR and not self.period_reference:
+            errors["period_reference"] = "Calendar source requires a period reference."
+        if self.source_type == self.SourceType.ATTENDANCE:
+            if not self.attendance_metric:
+                errors["attendance_metric"] = "Attendance source requires an attendance metric."
+            if self.attendance_metric == self.AttendanceMetric.SUM_NUMERIC_FIELD and not self.attendance_numeric_field:
+                errors["attendance_numeric_field"] = "Select an allowed numeric attendance field."
+            if self.attendance_metric == self.AttendanceMetric.PAID_SCHEDULED_DAYS and (
+                self.attendance_status_id or self.attendance_status_category or self.attendance_count_logic
+            ):
+                errors["attendance_metric"] = "Paid scheduled days cannot use attendance status filters."
+            if self.attendance_metric == self.AttendanceMetric.LATE_DEDUCTION_AMOUNT and self.attendance_numeric_field:
+                errors["attendance_numeric_field"] = "Numeric Attendance Field is not used for Late Deduction Amount."
+            if self.attendance_metric == self.AttendanceMetric.SUM_NUMERIC_FIELD and self.attendance_count_logic:
+                errors["attendance_count_logic"] = "Count Logic is not used for Sum Numeric Field."
+            if self.attendance_metric != self.AttendanceMetric.SUM_NUMERIC_FIELD and self.attendance_numeric_field:
+                errors["attendance_numeric_field"] = "Numeric Attendance Field is only valid for Sum Numeric Field."
+        if self.source_type == self.SourceType.LEAVE and not self.leave_metric:
+            errors["leave_metric"] = "Leave source requires a leave metric."
+        if self.source_type == self.SourceType.OVERTIME and not self.overtime_metric:
+            errors["overtime_metric"] = "Overtime source requires an overtime metric."
+        if self.attendance_status_id and self.attendance_status.company_id != self.company_id:
+            errors["attendance_status"] = "Attendance status must belong to the variable company."
+        if self.leave_type_id and self.leave_type.company_id != self.company_id:
+            errors["leave_type"] = "Leave type must belong to the variable company."
+        if self.source_type == self.SourceType.SQL:
+            normalized = self.sql_query.strip().rstrip(";").strip()
+            head = normalized.lower()
+            if not normalized:
+                errors["sql_query"] = "SQL variables require a read-only SELECT statement."
+            if not (head.startswith("select") or head.startswith("with")) or ";" in normalized:
+                errors["sql_query"] = "SQL variables must contain one read-only SELECT statement."
+            if re.search(
+                r"\b(insert|update|delete|drop|alter|truncate|create|grant|revoke|merge|into|copy|vacuum)\b",
+                normalized,
+                re.I,
+            ):
+                errors["sql_query"] = "SQL variables may not mutate data."
+            if not self.output_column.strip():
+                errors["output_column"] = "SQL variables require an output column."
+            if not self.expected_result:
+                errors["expected_result"] = "SQL variables require an expected result."
+        lowered_formula = (self.formula or "").lower()
+        blocked_formula_tokens = (
+            "import", "exec", "eval", "compile", "open", "globals", "locals", "builtins", "__",
+            "self", "env", "cr", "sudo", "getattr", "setattr", "delattr", "subprocess", "os.", "sys.",
+            "lambda",
+        )
+        blocked_token = ""
+        for token in blocked_formula_tokens:
+            if token == "__" and token in lowered_formula:
+                blocked_token = token
+                break
+            if token.endswith("."):
+                pattern = rf"(?<![A-Za-z0-9_]){re.escape(token[:-1])}\s*\."
+            else:
+                pattern = rf"(?<![A-Za-z0-9_]){re.escape(token)}(?![A-Za-z0-9_])"
+            if re.search(pattern, lowered_formula):
+                blocked_token = token
+                break
+        if blocked_token:
+            errors["formula"] = f"Formula contains a blocked identifier: {blocked_token}"
+        if errors:
+            raise ValidationError(errors)
+
+    def save(self, *args, **kwargs):
+        if (
+            self.source_type == self.SourceType.LEAVE
+            and self.auto_generate_from_leave_type_code
+            and not (self.code or "").strip()
+            and self.leave_type_id
+        ):
+            self.code = f"LEAVE_{self.leave_type.code}"
+        normalized = (self.code or "").strip().upper().replace(" ", "_")
+        if not normalized or not normalized.replace("_", "").isalnum():
+            raise ValidationError({"code": "Variable code may only contain letters, digits, and underscores."})
+        self.code = normalized
+        super().save(*args, **kwargs)
 
     def __str__(self):
         return f"{self.code} - {self.name}"
+
+
+class AttendanceLateDeductionPolicy(TimeStampedModel):
+    class PolicyType(models.TextChoices):
+        BRACKET = "bracket", "Bracket"
+        INTERVAL = "interval", "Interval"
+
+    class ApplyTo(models.TextChoices):
+        ALL = "all", "All Employees"
+        DEPARTMENT = "department", "Department"
+        JOB = "job", "Job Position"
+        EMPLOYEE = "employee", "Employee"
+
+    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="late_deduction_policies")
+    name = models.CharField(max_length=128)
+    effective_from = models.DateField(default=timezone.localdate)
+    effective_to = models.DateField(blank=True, null=True)
+    policy_type = models.CharField(max_length=16, choices=PolicyType.choices, default=PolicyType.BRACKET)
+    apply_to = models.CharField(max_length=16, choices=ApplyTo.choices, default=ApplyTo.ALL)
+    departments = models.ManyToManyField(Department, blank=True, related_name="late_deduction_policies")
+    job_positions = models.ManyToManyField("JobPosition", blank=True, related_name="late_deduction_policies")
+    employees = models.ManyToManyField(Employee, blank=True, related_name="late_deduction_policies")
+    active = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ["-effective_from", "pk"]
+        indexes = [
+            models.Index(
+                fields=["company", "active", "effective_from", "effective_to"],
+                name="hr_late_policy_effective_idx",
+            )
+        ]
+
+    def clean(self):
+        super().clean()
+        if self.effective_to and self.effective_to < self.effective_from:
+            raise ValidationError({"effective_to": "Effective end must be on or after effective start."})
+
+    def applies_to(self, employee):
+        if self.apply_to == self.ApplyTo.ALL:
+            return True
+        if self.apply_to == self.ApplyTo.DEPARTMENT:
+            return employee.department_record_id in {row.pk for row in self.departments.all()}
+        if self.apply_to == self.ApplyTo.JOB:
+            return employee.job_position_id in {row.pk for row in self.job_positions.all()}
+        if self.apply_to == self.ApplyTo.EMPLOYEE:
+            return employee.pk in {row.pk for row in self.employees.all()}
+        return False
+
+    def validate_lines(self):
+        if self.policy_type == self.PolicyType.BRACKET:
+            rows = list(self.brackets.order_by("min_minutes", "pk"))
+            if not rows or rows[0].min_minutes != 0:
+                raise ValidationError("Late-deduction brackets must start at 0 minutes.")
+            previous_max = -1
+            for index, row in enumerate(rows):
+                if row.min_minutes != previous_max + 1:
+                    raise ValidationError("Late-deduction brackets must be contiguous.")
+                if row.max_minutes is None:
+                    if index != len(rows) - 1:
+                        raise ValidationError("An unlimited bracket must be the final bracket.")
+                    previous_max = 10**9
+                else:
+                    previous_max = row.max_minutes
+            return
+        if not self.intervals.exists():
+            raise ValidationError("Add at least one late-deduction interval.")
+
+    def amount_for_minutes(self, minutes):
+        self.validate_lines()
+        minutes = max(int(minutes or 0), 0)
+        if self.policy_type == self.PolicyType.INTERVAL:
+            for row in self.intervals.all():
+                if minutes < row.minutes or (row.maximum_minutes is not None and minutes > row.maximum_minutes):
+                    continue
+                units = minutes // row.minutes if row.multiply else 1
+                return row.amount * units, row.pk
+            return Decimal("0"), None
+        for row in self.brackets.all():
+            if minutes >= row.min_minutes and (row.max_minutes is None or minutes <= row.max_minutes):
+                return row.amount, row.pk
+        return Decimal("0"), None
+
+    def __str__(self):
+        return self.name
+
+
+class AttendanceLateDeductionBracket(TimeStampedModel):
+    policy = models.ForeignKey(
+        AttendanceLateDeductionPolicy, on_delete=models.PROTECT, related_name="brackets"
+    )
+    min_minutes = models.PositiveIntegerField()
+    max_minutes = models.PositiveIntegerField(blank=True, null=True)
+    amount = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+
+    class Meta:
+        ordering = ["min_minutes", "pk"]
+        constraints = [
+            models.UniqueConstraint(fields=["policy", "min_minutes"], name="unique_late_bracket_start"),
+        ]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.max_minutes is not None and self.max_minutes < self.min_minutes:
+            errors["max_minutes"] = "Maximum minutes cannot be below minimum minutes."
+        if self.amount < 0:
+            errors["amount"] = "Deduction amount cannot be negative."
+        if errors:
+            raise ValidationError(errors)
+
+    def __str__(self):
+        return f"{self.policy} · {self.min_minutes}-{self.max_minutes or '∞'}"
+
+
+class AttendanceLateDeductionInterval(TimeStampedModel):
+    policy = models.ForeignKey(
+        AttendanceLateDeductionPolicy, on_delete=models.PROTECT, related_name="intervals"
+    )
+    minutes = models.PositiveIntegerField(validators=[MinValueValidator(1)])
+    amount = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+    multiply = models.BooleanField(default=False)
+    maximum_minutes = models.PositiveIntegerField(blank=True, null=True)
+
+    class Meta:
+        ordering = ["minutes", "pk"]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.amount < 0:
+            errors["amount"] = "Deduction amount cannot be negative."
+        if self.maximum_minutes is not None and self.maximum_minutes < self.minutes:
+            errors["maximum_minutes"] = "Maximum minutes must be at least the interval size."
+        if errors:
+            raise ValidationError(errors)
+
+    def __str__(self):
+        return f"{self.policy} · every {self.minutes} minutes"
 
 
 class SalaryPackage(TimeStampedModel):
@@ -5561,16 +7310,136 @@ class SalaryPackage(TimeStampedModel):
         ordering = ["name"]
         constraints = [models.UniqueConstraint(fields=["company", "code"], name="unique_salary_package_code_per_company")]
 
+    @property
+    def component_count(self):
+        prefetched = getattr(self, "_prefetched_objects_cache", {}).get("lines")
+        return len(prefetched) if prefetched is not None else self.lines.count()
+
+    def save(self, *args, **kwargs):
+        normalized = (self.code or "").strip().upper().replace(" ", "_")
+        if not normalized or not normalized.replace("_", "").isalnum():
+            raise ValidationError({"code": "Package code may only contain letters, digits, and underscores."})
+        if self.pk:
+            original_company_id = type(self).objects.filter(pk=self.pk).values_list("company_id", flat=True).first()
+            if original_company_id is not None and original_company_id != self.company_id:
+                raise ValidationError({"company": "Salary package company cannot be changed after creation."})
+        self.code = normalized
+        self.full_clean()
+        super().save(*args, **kwargs)
+
     def __str__(self):
         return f"{self.code} - {self.name}"
+
+
+class SalaryPackageLine(TimeStampedModel):
+    salary_package = models.ForeignKey(SalaryPackage, on_delete=models.PROTECT, related_name="lines")
+    sequence = models.PositiveIntegerField(default=10)
+    component = models.ForeignKey(SalaryComponent, on_delete=models.PROTECT, related_name="package_lines")
+
+    class Meta:
+        ordering = ["salary_package_id", "sequence", "pk"]
+        constraints = [
+            models.UniqueConstraint(fields=["salary_package", "component"], name="unique_salary_package_component"),
+            models.UniqueConstraint(fields=["salary_package", "sequence"], name="unique_salary_package_sequence"),
+        ]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.salary_package_id and self.component_id:
+            if self.salary_package.company_id != self.component.company_id:
+                errors["component"] = "Salary package components must belong to the same company."
+            elif not self.component.active:
+                errors["component"] = "Select an active salary component."
+            dependencies = self.component.dependency_codes()
+            if dependencies:
+                available = set(
+                    self.salary_package.lines.filter(
+                        sequence__lt=self.sequence,
+                        component__code__in=dependencies,
+                    ).exclude(pk=self.pk).order_by().values_list("component__code", flat=True)
+                )
+                missing = sorted(dependencies - available)
+                if missing:
+                    errors["sequence"] = (
+                        "Place required component(s) earlier in this package: " + ", ".join(missing)
+                    )
+        if errors:
+            raise ValidationError(errors)
+
+    @transaction.atomic
+    def save(self, *args, **kwargs):
+        previous_package_id = None
+        if self.pk:
+            previous_package_id = (
+                type(self).objects.filter(pk=self.pk)
+                .order_by()
+                .values_list("salary_package_id", flat=True)
+                .first()
+            )
+        self.full_clean()
+        result = super().save(*args, **kwargs)
+        validate_salary_package_dependencies({previous_package_id, self.salary_package_id})
+        return result
+
+    @transaction.atomic
+    def delete(self, *args, **kwargs):
+        package_id = self.salary_package_id
+        result = super().delete(*args, **kwargs)
+        validate_salary_package_dependencies({package_id})
+        return result
+
+    def __str__(self):
+        return f"{self.salary_package} · {self.component}"
+
+
+def validate_salary_package_dependencies(package_ids=(), *, component_id=None):
+    """Validate package component ordering with one bounded query for all packages."""
+    package_ids = {package_id for package_id in package_ids if package_id is not None}
+    if not package_ids and component_id is None:
+        return
+    lines = SalaryPackageLine.objects.all()
+    if component_id is not None:
+        lines = lines.filter(salary_package__lines__component_id=component_id)
+    else:
+        lines = lines.filter(salary_package_id__in=package_ids)
+    lines = lines.select_related(
+        "component__percentage_base_component",
+    ).order_by("salary_package_id", "sequence", "pk")
+    current_package_id = None
+    sequence_by_code = {}
+    for line in lines.iterator(chunk_size=500):
+        if line.salary_package_id != current_package_id:
+            current_package_id = line.salary_package_id
+            sequence_by_code = {}
+        if not line.component.active:
+            raise ValidationError({
+                "component": f"Salary package contains inactive component: {line.component.code}"
+            })
+        missing = sorted(
+            dependency
+            for dependency in line.component.dependency_codes()
+            if dependency not in sequence_by_code or sequence_by_code[dependency] >= line.sequence
+        )
+        if missing:
+            raise ValidationError({
+                "sequence": "Place required component(s) earlier in this package: " + ", ".join(missing)
+            })
+        sequence_by_code[line.component.code] = line.sequence
 
 
 class PayrollReportTemplate(TimeStampedModel):
     company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="payroll_report_templates")
     code = models.CharField(max_length=30)
     name = models.CharField(max_length=120)
-    columns = models.TextField(help_text="Comma-separated payroll report columns.")
-    file_format = models.CharField(max_length=12, default="xlsx")
+    salary_components = models.ManyToManyField(
+        SalaryComponent,
+        blank=True,
+        related_name="payroll_report_templates",
+        help_text="Leave empty only when the report should include every salary component.",
+    )
+    columns = models.TextField(blank=True, help_text="Legacy comma-separated columns; component selection takes priority.")
+    file_format = models.CharField(max_length=12, default="xlsx", editable=False)
     active = models.BooleanField(default=True)
 
     class Meta:
@@ -5581,6 +7450,14 @@ class PayrollReportTemplate(TimeStampedModel):
 
     def __str__(self):
         return f"{self.code} - {self.name}"
+
+    def clean(self):
+        super().clean()
+        self.code = (self.code or "").strip().upper()
+
+    def save(self, *args, **kwargs):
+        self.code = (self.code or "").strip().upper()
+        return super().save(*args, **kwargs)
 
 
 class EmployeeLoanRequest(TimeStampedModel):
@@ -5596,12 +7473,70 @@ class EmployeeLoanRequest(TimeStampedModel):
 
     employee = models.ForeignKey(Employee, on_delete=models.PROTECT, related_name="employee_loan_requests")
     loan_type = models.ForeignKey(LoanType, on_delete=models.PROTECT, related_name="requests")
+    loan_policy = models.ForeignKey(
+        LoanPolicy,
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="requests",
+    )
     number = models.CharField(max_length=40, unique=True)
     request_date = models.DateField(default=timezone.localdate)
     amount = models.DecimalField(max_digits=18, decimal_places=2, validators=[MinValueValidator(Decimal("0.01"))])
     term_months = models.PositiveIntegerField(default=12, validators=[MinValueValidator(1)])
     interest_rate = models.DecimalField(max_digits=6, decimal_places=3, default=0)
     purpose = models.TextField(blank=True)
+    disbursement_method = models.CharField(
+        max_length=12,
+        choices=PayrollPaymentMethod.choices,
+        default=PayrollPaymentMethod.BANK,
+    )
+    payroll_disbursement_period = models.ForeignKey(
+        "PayrollPeriod",
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="loan_disbursements",
+    )
+    payroll_disbursement_period_line = models.ForeignKey(
+        "PayrollPeriodLine",
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="loan_disbursements",
+    )
+    payroll_disbursement_state = models.CharField(
+        max_length=12,
+        choices=PayrollSourceState.choices,
+        default=PayrollSourceState.NONE,
+        editable=False,
+    )
+    payroll_disbursement_run = models.ForeignKey(
+        "PayrollRun",
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="loan_disbursement_sources",
+        editable=False,
+    )
+    payroll_disbursement_payslip_line = models.ForeignKey(
+        "PayslipLine",
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="loan_disbursement_sources",
+        editable=False,
+    )
+    payroll_disbursement_reserved_at = models.DateTimeField(blank=True, null=True, editable=False)
+    payroll_disbursement_reserved_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="loan_payroll_disbursement_reservations",
+        editable=False,
+    )
+    payroll_disbursement_settled_at = models.DateTimeField(blank=True, null=True, editable=False)
     status = models.CharField(max_length=16, choices=Status.choices, default=Status.DRAFT)
     approver = models.ForeignKey(
         settings.AUTH_USER_MODEL,
@@ -5613,6 +7548,30 @@ class EmployeeLoanRequest(TimeStampedModel):
 
     class Meta:
         ordering = ["-request_date"]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        company_id = self.employee.company_id if self.employee_id else None
+        if self.loan_type_id and company_id and self.loan_type.company_id != company_id:
+            errors["loan_type"] = "Loan Type must belong to the employee company."
+        if self.loan_policy_id:
+            if self.loan_policy.company_id != company_id or self.loan_policy.loan_type_id != self.loan_type_id:
+                errors["loan_policy"] = "Loan Policy must match the employee company and Loan Type."
+        if self.disbursement_method == PayrollPaymentMethod.PAYROLL:
+            if not self.loan_policy_id or not self.loan_policy.allow_payroll_disbursement:
+                errors["loan_policy"] = "Select a Loan Policy that allows payroll disbursement."
+            if not self.payroll_disbursement_period_id:
+                errors["payroll_disbursement_period"] = "Select a Payroll Period for payroll disbursement."
+        if self.payroll_disbursement_period_id and company_id:
+            if self.payroll_disbursement_period.company_id != company_id:
+                errors["payroll_disbursement_period"] = "Payroll Period must belong to the employee company."
+        if self.payroll_disbursement_period_line_id and (
+            self.payroll_disbursement_period_line.period_id != self.payroll_disbursement_period_id
+        ):
+            errors["payroll_disbursement_period_line"] = "Payroll Period Line must belong to the selected period."
+        if errors:
+            raise ValidationError(errors)
 
     def __str__(self):
         return self.number
@@ -5632,6 +7591,31 @@ class LoanInstallment(TimeStampedModel):
     principal = models.DecimalField(max_digits=18, decimal_places=2, default=0)
     interest = models.DecimalField(max_digits=18, decimal_places=2, default=0)
     paid_amount = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+    collect_via_payroll = models.BooleanField(default=False)
+    payroll_state = models.CharField(
+        max_length=12,
+        choices=PayrollSourceState.choices,
+        default=PayrollSourceState.NONE,
+        editable=False,
+    )
+    payroll_run = models.ForeignKey(
+        "PayrollRun",
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="loan_installment_sources",
+        editable=False,
+    )
+    payroll_payslip_line = models.ForeignKey(
+        "PayslipLine",
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="loan_installment_sources",
+        editable=False,
+    )
+    payroll_reserved_at = models.DateTimeField(blank=True, null=True, editable=False)
+    payroll_settled_at = models.DateTimeField(blank=True, null=True, editable=False)
     status = models.CharField(max_length=16, choices=Status.choices, default=Status.SCHEDULED)
 
     class Meta:
@@ -5641,6 +7625,22 @@ class LoanInstallment(TimeStampedModel):
     @property
     def amount(self):
         return self.principal + self.interest
+
+    @property
+    def outstanding_amount(self):
+        return max(self.amount - self.paid_amount, Decimal("0.00"))
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.paid_amount < 0 or self.paid_amount > self.amount:
+            errors["paid_amount"] = "Paid amount must be between zero and the installment amount."
+        if self.collect_via_payroll:
+            policy = self.loan.loan_policy if self.loan_id else None
+            if policy is None or not policy.allow_payroll_repayment:
+                errors["collect_via_payroll"] = "The Loan Policy does not allow payroll repayment."
+        if errors:
+            raise ValidationError(errors)
 
     def __str__(self):
         return f"{self.loan} - {self.sequence}"

@@ -67,11 +67,12 @@ from .models import (
     LeaveType,
     OvertimeRequest,
     Payslip,
+    PayslipLine,
     TravelRequest,
     LifecycleStatus,
     AttendanceStatusLine,
 )
-from .pivots import ATTENDANCE_ANALYSIS_PIVOT, LIFECYCLE_ANALYSIS_PIVOT
+from .pivots import ATTENDANCE_ANALYSIS_PIVOT, LIFECYCLE_ANALYSIS_PIVOT, PAYROLL_ANALYSIS_PIVOT
 
 
 ANALYTIC_FEATURES = {
@@ -1239,6 +1240,9 @@ def build_hr_analytics(feature_slug, user, params=None):
     if feature_slug == "attendance-analysis":
         return _attendance_analysis(user, params)
 
+    if feature_slug == "payroll-analysis":
+        return _payroll_analysis(user, params)
+
     if feature_slug in {"onboarding-dashboard", "offboarding-dashboard"}:
         return _lifecycle_dashboard(feature_slug, user, params)
 
@@ -1260,7 +1264,6 @@ def build_hr_analytics(feature_slug, user, params=None):
         "career-transition-analysis": ("career-transition-requests", CareerTransitionRequest, "Transitions by status", None),
         "travel-reporting": ("travel-requests", TravelRequest, "Travel requests by status", "estimated_amount"),
         "expense-analysis": ("expenses", ExpenseClaim, "Expense claims by status", "amount"),
-        "payroll-analysis": ("payslips", Payslip, "Payslips by status", "net_salary"),
     }
 
     entity, model, breakdown_title, amount_field = definitions[feature_slug]
@@ -1279,6 +1282,90 @@ def build_hr_analytics(feature_slug, user, params=None):
         "breakdown": _status_rows(queryset),
         "recent_title": "Recently updated records",
         "recent": list(queryset.order_by("-updated_at")[:8]),
+    }
+
+
+def _payroll_analysis(user, params=None):
+    params = params or {}
+    selection = resolve_pivot_selection(PAYROLL_ANALYSIS_PIVOT, params)
+    period_expression = {
+        "month": TruncMonth("payslip__period_start"),
+        "quarter": TruncQuarter("payslip__period_start"),
+        "year": TruncYear("payslip__period_start"),
+    }[selection["column"]]
+    queryset = _scoped(user, "payslip-lines", PayslipLine).exclude(
+        payslip__status__in=[Payslip.Status.DRAFT, Payslip.Status.CANCELLED, Payslip.Status.REJECTED]
+    )
+    date_from = parse_date((params.get("date_from") or "").strip())
+    date_to = parse_date((params.get("date_to") or "").strip())
+    if date_from:
+        queryset = queryset.filter(payslip__period_end__gte=date_from)
+    if date_to:
+        queryset = queryset.filter(payslip__period_start__lte=date_to)
+    employee_value = (params.get("employee") or "").strip()
+    if employee_value:
+        queryset = queryset.filter(
+            Q(employee__name__icontains=employee_value)
+            | Q(employee__employee_id__icontains=employee_value)
+        )
+    component_value = (params.get("component") or "").strip()
+    if component_value:
+        queryset = queryset.filter(
+            Q(component_code__icontains=component_value) | Q(name__icontains=component_value)
+        )
+    grouped = list(
+        queryset.annotate(analysis_period=period_expression)
+        .order_by()
+        .values(
+            "analysis_period", "currency", "employee_id", "employee__name", "employee__employee_id",
+            "salary_component_id", "component_code", "name", "line_group", "component_category",
+            "payslip_id", "payslip__number",
+        )
+        .annotate(
+            component_count=Count("pk"),
+            amount_sum=Sum("amount"), amount_min=Min("amount"), amount_max=Max("amount"),
+            quantity_sum=Sum("quantity"), quantity_min=Min("quantity"), quantity_max=Max("quantity"),
+        )[:5001]
+    )
+    truncated = len(grouped) > 5000
+    facts = []
+    for row in grouped[:5000]:
+        component_label = row["component_code"]
+        if row["name"]:
+            component_label = f"{component_label} · {row['name']}"
+        facts.append({
+            "dimensions": {
+                "currency": {"key": row["currency"], "label": row["currency"]},
+                "employee": {
+                    "key": row["employee_id"],
+                    "label": f"{row['employee__name']} · {row['employee__employee_id']}",
+                },
+                "salary_component": {
+                    "key": row["salary_component_id"] or row["component_code"],
+                    "label": component_label,
+                },
+                "payroll_group": {"key": row["line_group"], "label": row["line_group"].replace("_", " ").title()},
+                "component_category": {"key": row["component_category"] or "unassigned", "label": (row["component_category"] or "Unassigned").replace("_", " ").title()},
+                "payslip": {"key": row["payslip_id"], "label": row["payslip__number"]},
+            },
+            "period": row["analysis_period"],
+            "measures": {
+                "component_count": {"sum": row["component_count"], "count": row["component_count"], "min": 1, "max": 1, "distinct": row["component_count"]},
+                "amount": {"sum": row["amount_sum"] or 0, "count": row["component_count"], "min": row["amount_min"], "max": row["amount_max"], "distinct": row["component_count"]},
+                "quantity": {"sum": row["quantity_sum"] or 0, "count": row["component_count"], "min": row["quantity_min"], "max": row["quantity_max"], "distinct": row["component_count"]},
+            },
+        })
+    return {
+        "template_name": "core/pivot_report.html",
+        "view_type": "payroll_analysis",
+        "pivot": build_pivot_context(PAYROLL_ANALYSIS_PIVOT, facts, selection, truncated=truncated),
+        "record_count": queryset.count(),
+        "record_label": "scoped payslip component rows",
+        "period_label": selection["column"].title(),
+        "date_from": date_from,
+        "date_to": date_to,
+        "employee_value": employee_value,
+        "component_value": component_value,
     }
 
 

@@ -11,6 +11,7 @@ from .document_notifications import (
     queue_document_expiry_notifications,
 )
 from .models import (
+    BonusPayslipLine,
     EmployeeDisciplinary,
     EmployeeDocument,
     EmployeeDocumentNotification,
@@ -19,6 +20,7 @@ from .models import (
     LeaveBucket,
     LifecycleStatus,
 )
+from .payroll_documents import deliver_bonus_payslip_line
 from .payroll_runs import (
     mark_payroll_processing_failed,
     process_payroll_generation_batch,
@@ -31,6 +33,7 @@ from .attendance_raw_queue import process_raw_attendance_batch
 EXPIRY_BATCH_SIZE = 500
 EXPIRY_MAX_BATCHES = 20
 RAW_ATTENDANCE_BATCH_SIZE = 250
+BONUS_DELIVERY_BATCH_SIZE = 50
 
 
 @shared_task(name="hr.expire_leave_buckets", ignore_result=True)
@@ -188,3 +191,19 @@ def prepare_payroll_disbursement_task(disbursement_id):
     except Exception as exc:
         mark_payroll_disbursement_failed(disbursement_id, exc)
         raise
+
+
+@shared_task(name="hr.send_bonus_payslip_batch", ignore_result=True)
+def send_bonus_payslip_batch_task(header_id, after_id=0):
+    line_ids = list(
+        BonusPayslipLine.objects.filter(
+            bonus_payslip_id=header_id,
+            send_status=BonusPayslipLine.SendStatus.QUEUED,
+            pk__gt=after_id,
+        ).order_by("pk").values_list("pk", flat=True)[:BONUS_DELIVERY_BATCH_SIZE]
+    )
+    for line_id in line_ids:
+        deliver_bonus_payslip_line(line_id)
+    if len(line_ids) == BONUS_DELIVERY_BATCH_SIZE:
+        send_bonus_payslip_batch_task.apply_async(args=[header_id, line_ids[-1]], countdown=2)
+    return len(line_ids)

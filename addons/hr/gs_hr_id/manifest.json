@@ -1,0 +1,15 @@
+{
+  "slug": "gs-hr-id",
+  "name": "GS HR Indonesia",
+  "category": "People Add-ons",
+  "summary": "Indonesia payroll tax, PTKP/TER, SPT/Natura, Coretax/BPJS and bank exports, Pesangon/UPMK workflows, and immutable payroll evidence.",
+  "icon": "ID",
+  "version": "1.0.0",
+  "status": "stable",
+  "enabled": true,
+  "sequence": 24,
+  "dependencies": ["hr"],
+  "route": "/app/indonesia-payroll-tax-settings/",
+  "django_app": "addons.hr.gs_hr_id.apps.GSHRIndonesiaConfig",
+  "urlconf": "addons.hr.gs_hr_id.urls"
+}

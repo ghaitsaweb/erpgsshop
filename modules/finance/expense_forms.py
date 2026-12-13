@@ -13,7 +13,10 @@ from .models import ExpenseClaim, ExpenseClaimLine
 class ExpenseClaimForm(StyledModelForm):
     class Meta:
         model = ExpenseClaim
-        fields = ["company", "employee", "cash_advance", "reference", "claim_date", "category", "description"]
+        fields = [
+            "company", "employee", "cash_advance", "reference", "claim_date", "category",
+            "description", "reimbursement_method", "payroll_period", "payroll_period_line",
+        ]
 
 
 class ExpenseClaimLineForm(StyledModelForm):

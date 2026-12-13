@@ -41,6 +41,7 @@ for model in [
     hr_models.LeaveType,
     hr_models.LeaveBlackoutPeriod,
     hr_models.PayrollPeriod,
+    hr_models.SalaryCategory,
     hr_models.SalaryComponent,
     hr_models.TravelRequest,
     hr_models.TrainingProgram,

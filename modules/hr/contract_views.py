@@ -487,7 +487,7 @@ def contract_workspace(request, config, scoped_queryset, pk, *, can_change, can_
         if contract.status not in definition["from"]:
             continue
         if key in {"approve", "reject"}:
-            allowed = approval_can_act
+            allowed = approval_can_act if approval is not None else can_workflow(key, contract)
         else:
             allowed = can_workflow(key, contract)
         if allowed:

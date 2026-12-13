@@ -481,29 +481,9 @@ def _xlsx_cell(reference, value):
     )
 
 
-def pivot_xlsx_response(pivot):
-    """Export the current bounded pivot matrix without module dependencies."""
-
-    headers = ["Group"]
-    for period in pivot["periods"]:
-        headers.extend(
-            f"{period['label']} · {measure['label']}"
-            for measure in pivot["selected_measures"]
-        )
-    headers.extend(
-        f"Total · {measure['label']}" for measure in pivot["selected_measures"]
-    )
-    rows = [headers]
-    for row in pivot["matrix_rows"]:
-        values = [f"{'  ' * max(row['depth'] - 1, 0)}{row['label']}"]
-        values.extend(
-            value["value"]
-            for cell in row["cells"]
-            for value in cell["values"]
-        )
-        values.extend(total["value"] for total in row["totals"])
-        rows.append(values)
-
+def rows_xlsx_response(title, rows, *, sheet_name="Report"):
+    """Build one bounded XLSX worksheet from plain scalar rows."""
+    sheet_name = re.sub(r"[\\/*?:\[\]]", "-", str(sheet_name or "Report"))[:31] or "Report"
     sheet_rows = []
     for row_index, row in enumerate(rows, start=1):
         cells = "".join(
@@ -540,7 +520,7 @@ def pivot_xlsx_response(pivot):
             '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
             '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
             'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
-            '<sheets><sheet name="Pivot" sheetId="1" r:id="rId1"/></sheets></workbook>',
+            f'<sheets><sheet name="{escape(sheet_name)}" sheetId="1" r:id="rId1"/></sheets></workbook>',
         )
         workbook.writestr(
             "xl/_rels/workbook.xml.rels",
@@ -551,13 +531,39 @@ def pivot_xlsx_response(pivot):
         )
         workbook.writestr("xl/worksheets/sheet1.xml", sheet_xml)
 
-    filename = re.sub(r"[^a-z0-9]+", "-", pivot["title"].lower()).strip("-")
+    filename = re.sub(r"[^a-z0-9]+", "-", str(title).lower()).strip("-") or "report"
     response = HttpResponse(
         output.getvalue(),
         content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
     response["Content-Disposition"] = f'attachment; filename="{filename}.xlsx"'
     return response
+
+
+def pivot_xlsx_response(pivot):
+    """Export the current bounded pivot matrix without module dependencies."""
+
+    headers = ["Group"]
+    for period in pivot["periods"]:
+        headers.extend(
+            f"{period['label']} · {measure['label']}"
+            for measure in pivot["selected_measures"]
+        )
+    headers.extend(
+        f"Total · {measure['label']}" for measure in pivot["selected_measures"]
+    )
+    rows = [headers]
+    for row in pivot["matrix_rows"]:
+        values = [f"{'  ' * max(row['depth'] - 1, 0)}{row['label']}"]
+        values.extend(
+            value["value"]
+            for cell in row["cells"]
+            for value in cell["values"]
+        )
+        values.extend(total["value"] for total in row["totals"])
+        rows.append(values)
+
+    return rows_xlsx_response(pivot["title"], rows, sheet_name="Pivot")
 
 
 def maybe_export_pivot(request, analytics):

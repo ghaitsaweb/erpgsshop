@@ -221,6 +221,11 @@ def post_payroll_disbursement(record, actor, *, payment_reference):
         Payslip.objects.filter(payroll_run=run, status=Payslip.Status.CONFIRMED).update(
             status=Payslip.Status.PAID, updated_at=now
         )
+        run.status = PayrollRun.Status.DISBURSED
+        run.save(update_fields=["status", "updated_at"])
+        from .payroll_transactions import settle_payroll_sources
+
+        settle_payroll_sources(run)
         disbursement.status = PayrollDisbursement.Status.COMPLETED
         update_fields.append("status")
     disbursement.save(update_fields=update_fields)

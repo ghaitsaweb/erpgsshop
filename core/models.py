@@ -807,6 +807,11 @@ class Employee(TimeStampedModel):
         null=True,
         related_name="employees",
     )
+    categories = models.ManyToManyField(
+        "gsshop_hr.EmployeeCategory",
+        blank=True,
+        related_name="employees",
+    )
     user = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         on_delete=models.SET_NULL,

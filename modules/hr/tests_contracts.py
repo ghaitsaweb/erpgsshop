@@ -172,6 +172,18 @@ class EmploymentContractWorkflowTests(TestCase):
         self.assertEqual(first.number, "FIRST")
         self.assertEqual(first.base_salary, Decimal("5000000.00"))
 
+    def test_submitted_workspace_exposes_legacy_approval_actions(self):
+        contract = self._contract("HRC-SUBMITTED-ACTIONS")
+
+        response = self.client.post(f"/app/contracts/{contract.pk}/action/submit/")
+
+        self.assertEqual(response.status_code, 302)
+        contract.refresh_from_db()
+        self.assertEqual(contract.status, EmploymentContract.Status.SUBMITTED)
+        workspace = self.client.get(f"/app/contracts/{contract.pk}/edit/")
+        self.assertContains(workspace, "Approve &amp; Set Running")
+        self.assertContains(workspace, "Reject")
+
     def test_expiry_sets_end_date_and_allows_later_contract(self):
         first = self._contract("ENDING", end_date=self.today + timedelta(days=2))
         self._action(first, "activate")

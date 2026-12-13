@@ -99,8 +99,16 @@ def discover_app_catalog(paths=None):
 
 
 def discover_django_apps(paths=None):
-    return [definition["django_app"] for definition in discover_addon_manifests(paths) if definition.get("django_app")]
+    return [
+        definition["django_app"]
+        for definition in discover_addon_manifests(paths)
+        if definition.get("enabled") and definition.get("django_app")
+    ]
 
 
 def discover_urlconfs(paths=None):
-    return [definition["urlconf"] for definition in discover_addon_manifests(paths) if definition.get("urlconf")]
+    return [
+        definition["urlconf"]
+        for definition in discover_addon_manifests(paths)
+        if definition.get("enabled") and definition.get("urlconf")
+    ]

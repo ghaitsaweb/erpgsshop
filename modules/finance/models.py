@@ -5069,6 +5069,7 @@ class ExpenseClaim(TimeStampedModel):
         CLOSED = "closed", "Closed"
         REVERSED = "reversed", "Reversed"
         REJECTED = "rejected", "Rejected"
+        WAITING_FOR_PAYROLL = "waiting_payroll", "Waiting for Payroll"
 
     company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="expense_claims")
     employee = models.ForeignKey(Employee, on_delete=models.PROTECT, related_name="expense_claims")
@@ -5092,6 +5093,63 @@ class ExpenseClaim(TimeStampedModel):
     category = models.CharField(max_length=80)
     amount = models.DecimalField(max_digits=18, decimal_places=2, validators=[MinValueValidator(Decimal("0.01"))])
     description = models.TextField(blank=True)
+    reimbursement_method = models.CharField(
+        max_length=12,
+        choices=[("bank", "Bank / Cash"), ("payroll", "Payroll")],
+        default="bank",
+    )
+    payroll_period = models.ForeignKey(
+        "gsshop_hr.PayrollPeriod",
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="expense_reimbursements",
+    )
+    payroll_period_line = models.ForeignKey(
+        "gsshop_hr.PayrollPeriodLine",
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="expense_reimbursements",
+    )
+    payroll_state = models.CharField(
+        max_length=12,
+        choices=[
+            ("none", "Not Scheduled"),
+            ("reserved", "Reserved for Payroll"),
+            ("generated", "Payslip Generated"),
+            ("settled", "Settled through Payroll"),
+            ("cancelled", "Payroll Reservation Cancelled"),
+        ],
+        default="none",
+        editable=False,
+    )
+    payroll_run = models.ForeignKey(
+        "gsshop_hr.PayrollRun",
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="expense_reimbursement_sources",
+        editable=False,
+    )
+    payroll_payslip_line = models.ForeignKey(
+        "gsshop_hr.PayslipLine",
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="expense_reimbursement_sources",
+        editable=False,
+    )
+    payroll_reserved_at = models.DateTimeField(blank=True, null=True, editable=False)
+    payroll_reserved_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="expense_payroll_reservations",
+        editable=False,
+    )
+    payroll_settled_at = models.DateTimeField(blank=True, null=True, editable=False)
     status = models.CharField(max_length=16, choices=Status.choices, default=Status.DRAFT)
 
     class Meta:
@@ -5099,15 +5157,25 @@ class ExpenseClaim(TimeStampedModel):
         constraints = [models.UniqueConstraint(fields=["company", "reference"], name="unique_expense_ref_per_company")]
 
     def clean(self):
+        super().clean()
+        errors = {}
         if self.employee_id and self.company_id and self.employee.company_id != self.company_id:
-            raise ValidationError({"employee": "Employee must belong to the expense company."})
+            errors["employee"] = "Employee must belong to the expense company."
         if self.cash_advance_id:
             if self.cash_advance.employee_id != self.employee_id:
-                raise ValidationError({"cash_advance": "Cash advance and expense must belong to the same employee."})
+                errors["cash_advance"] = "Cash advance and expense must belong to the same employee."
             if self.cash_advance.employee.company_id != self.company_id:
-                raise ValidationError({"cash_advance": "Cash advance must belong to the expense company."})
+                errors["cash_advance"] = "Cash advance must belong to the expense company."
         if self.product_id and self.product.company_id != self.company_id:
-            raise ValidationError({"product": "Product must belong to the expense company."})
+            errors["product"] = "Product must belong to the expense company."
+        if self.reimbursement_method == "payroll" and not self.payroll_period_id:
+            errors["payroll_period"] = "Select a Payroll Period for payroll reimbursement."
+        if self.payroll_period_id and self.payroll_period.company_id != self.company_id:
+            errors["payroll_period"] = "Payroll Period must belong to the expense company."
+        if self.payroll_period_line_id and self.payroll_period_line.period_id != self.payroll_period_id:
+            errors["payroll_period_line"] = "Payroll Period Line must belong to the selected period."
+        if errors:
+            raise ValidationError(errors)
 
     def __str__(self):
         return self.reference

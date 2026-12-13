@@ -5,9 +5,37 @@ from core.pivots import register_pivot_definition
 
 LIFECYCLE_ANALYSIS_PIVOT = "hr.onboarding_offboarding_analysis"
 ATTENDANCE_ANALYSIS_PIVOT = "hr.attendance_analysis"
+PAYROLL_ANALYSIS_PIVOT = "hr.payroll_analysis"
 
 
 def register_hr_pivots():
+    register_pivot_definition(
+        PAYROLL_ANALYSIS_PIVOT,
+        {
+            "title": "Payroll Analysis",
+            "description": "Analyze generated payslip salary components by employee and payroll period.",
+            "icon": "P",
+            "dimensions": [
+                {"key": "currency", "label": "Currency"},
+                {"key": "employee", "label": "Employee"},
+                {"key": "salary_component", "label": "Salary Component"},
+                {"key": "payroll_group", "label": "Payroll Group"},
+                {"key": "component_category", "label": "Component Category"},
+                {"key": "payslip", "label": "Payslip"},
+            ],
+            "measures": [
+                {"key": "component_count", "label": "Salary Component Count", "format": "integer"},
+                {"key": "amount", "label": "Amount"},
+                {"key": "quantity", "label": "Quantity"},
+            ],
+            "defaults": {
+                "rows": ("currency", "employee"),
+                "column": "month",
+                "measures": ("component_count", "amount"),
+            },
+        },
+        extends="core.periodic",
+    )
     register_pivot_definition(
         ATTENDANCE_ANALYSIS_PIVOT,
         {

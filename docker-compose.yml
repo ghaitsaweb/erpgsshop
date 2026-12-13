@@ -35,6 +35,9 @@ services:
       DATABASE_HOST: db
       DATABASE_PORT: 5432
       SEED_DEMO: "False"
+      EMAIL_BACKEND: ${EMAIL_BACKEND:-django.core.mail.backends.filebased.EmailBackend}
+      EMAIL_FILE_PATH: ${EMAIL_FILE_PATH:-/tmp/erp-mail-outbox}
+      DEFAULT_FROM_EMAIL: ${DEFAULT_FROM_EMAIL:-ERP GSSHOP <noreply@gsshop.local>}
     depends_on:
       db:
         condition: service_healthy
@@ -61,6 +64,9 @@ services:
       DATABASE_HOST: db
       DATABASE_PORT: 5432
       RUN_BOOTSTRAP: "False"
+      EMAIL_BACKEND: ${EMAIL_BACKEND:-django.core.mail.backends.filebased.EmailBackend}
+      EMAIL_FILE_PATH: ${EMAIL_FILE_PATH:-/tmp/erp-mail-outbox}
+      DEFAULT_FROM_EMAIL: ${DEFAULT_FROM_EMAIL:-ERP GSSHOP <noreply@gsshop.local>}
     depends_on:
       db:
         condition: service_healthy
@@ -83,6 +89,9 @@ services:
       DATABASE_HOST: db
       DATABASE_PORT: 5432
       RUN_BOOTSTRAP: "False"
+      EMAIL_BACKEND: ${EMAIL_BACKEND:-django.core.mail.backends.filebased.EmailBackend}
+      EMAIL_FILE_PATH: ${EMAIL_FILE_PATH:-/tmp/erp-mail-outbox}
+      DEFAULT_FROM_EMAIL: ${DEFAULT_FROM_EMAIL:-ERP GSSHOP <noreply@gsshop.local>}
     depends_on:
       db:
         condition: service_healthy

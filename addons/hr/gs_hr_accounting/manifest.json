@@ -1,0 +1,15 @@
+{
+  "slug": "gs-hr-accounting",
+  "name": "GS HR Accounting",
+  "category": "People Add-ons",
+  "summary": "Payroll accrual, account-role mapping, multi-liability disbursement, and reconciliation.",
+  "icon": "PA",
+  "version": "1.0.0",
+  "status": "stable",
+  "enabled": true,
+  "sequence": 25,
+  "dependencies": ["hr", "accounting"],
+  "route": "/app/payroll-accounting-configurations/",
+  "django_app": "addons.hr.gs_hr_accounting.apps.GSHRAccountingConfig",
+  "urlconf": "addons.hr.gs_hr_accounting.urls"
+}

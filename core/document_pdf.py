@@ -318,6 +318,18 @@ REPORT_CONFIG = {
     },
 }
 
+
+def register_report_config(entity, config):
+    """Register one module-owned PDF layout without importing that module in core."""
+    required = {"title", "reference", "company_path", "columns"}
+    missing = sorted(required - set(config))
+    if missing:
+        raise ValueError(f"PDF report '{entity}' is missing: {', '.join(missing)}")
+    existing = REPORT_CONFIG.get(entity)
+    if existing is not None and existing != config:
+        raise ValueError(f"PDF report '{entity}' is already registered with a different layout.")
+    REPORT_CONFIG[entity] = config
+
 REPORT_CONFIG.update(
     {
         "journal-entry-templates": {
@@ -939,6 +951,8 @@ def _is_numeric_field(field_name):
         "credit",
         "budget",
         "actual_cost",
+        "amount",
+        "rate",
     }
 
 
@@ -1062,7 +1076,7 @@ def _footer(canvas, doc):
     canvas.restoreState()
 
 
-def render_document_pdf(entity, obj, lines, document_config):
+def render_document_pdf(entity, obj, lines, document_config, *, encryption=None):
     """Return a complete PDF as bytes without performing database queries."""
     config = REPORT_CONFIG[entity]
     company = _path_value(obj, config["company_path"])
@@ -1084,6 +1098,7 @@ def render_document_pdf(entity, obj, lines, document_config):
         title=f"{config['title']} {_display(obj, config['reference'])}",
         author=brand_name,
         subject=config["title"],
+        encrypt=encryption,
     )
     document.show_paid_watermark = entity == "sales" and bool(
         getattr(obj, "_show_paid_watermark", False)

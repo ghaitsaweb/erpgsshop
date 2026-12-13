@@ -36,6 +36,7 @@ PAYROLL_ENTITIES = {
     "payroll-report-templates",
     "payroll-variables",
     "salary-components",
+    "salary-categories",
     "salary-packages",
     "payroll-runs",
     "payroll-run-checklist",
@@ -45,6 +46,26 @@ PAYROLL_ENTITIES = {
     "payroll-disbursements",
     "payroll-disbursement-lines",
     "payroll-accounting-events",
+    "salary-package-lines",
+    "payroll-period-lines",
+    "payroll-work-data-cutoffs",
+    "payslip-lines",
+    "payslip-variable-lines",
+    "payslip-location-summaries",
+    "payroll-preview-components",
+    "payroll-preview-variables",
+    "payroll-flexible-lines",
+    "bonus-payslips",
+    "bonus-payslip-lines",
+    "attendance-late-deduction-policies",
+    "attendance-late-deduction-brackets",
+    "attendance-late-deduction-intervals",
+    "expense-advance-payroll-configurations",
+    "payroll-accounting-configurations",
+    "payroll-component-accounting",
+    "payroll-liabilities",
+    "payroll-disbursement-details",
+    "payroll-disbursement-liabilities",
 }
 FINANCE_ENTITIES = {
     "expenses",
@@ -256,6 +277,18 @@ HR_SCOPED_ENTITIES = {
     "payroll-variables",
     "salary-packages",
     "payroll-report-templates",
+    "bonus-payslips",
+    "bonus-payslip-lines",
+    "expense-advance-payroll-configurations",
+    "payroll-flexible-lines",
+    "payroll-period-lines",
+    "payroll-preview-components",
+    "payroll-preview-variables",
+    "payroll-work-data-cutoffs",
+    "payslip-lines",
+    "payslip-location-summaries",
+    "payslip-variable-lines",
+    "salary-package-lines",
     "employee-loan-requests",
     "loan-installments",
     "loan-repayments",
@@ -281,6 +314,9 @@ HR_SCOPED_ENTITIES = {
     "attendance-formula-rules",
     "attendance-status-lines",
     "attendance-integrity-cases",
+    "attendance-late-deduction-policies",
+    "attendance-late-deduction-brackets",
+    "attendance-late-deduction-intervals",
     "leave-bulk-operations",
     "payroll-disbursements",
     "payroll-disbursement-lines",
@@ -291,7 +327,67 @@ HR_SCOPED_ENTITIES = {
     "face-recognition-profiles",
     "expense-product-categories",
     "hr-workflow-audits",
+    "payroll-accounting-configurations",
+    "payroll-component-accounting",
+    "payroll-liabilities",
+    "payroll-disbursement-details",
+    "payroll-disbursement-liabilities",
 }
+
+HR_GLOBAL_SCOPE_MODELS = set()
+HR_MODEL_SCOPE_LOOKUPS = {}
+HR_ACCESS_EXTENSIONS = {}
+
+
+def register_hr_access_extension(
+    owner,
+    *,
+    payroll_entities=(),
+    scoped_entities=(),
+    global_models=(),
+    model_scope_lookups=None,
+):
+    """Register add-on HR access boundaries without coupling core to a localization."""
+    if not isinstance(owner, str) or not owner.strip():
+        raise ValueError("HR access extension owner must be a non-empty string.")
+    definition = {
+        "payroll_entities": frozenset(payroll_entities),
+        "scoped_entities": frozenset(scoped_entities),
+        "global_models": frozenset(global_models),
+        "model_scope_lookups": tuple(sorted((model_scope_lookups or {}).items())),
+    }
+    existing = HR_ACCESS_EXTENSIONS.get(owner)
+    if existing is not None:
+        if existing != definition:
+            raise ValueError(f"HR access extension '{owner}' is already registered differently.")
+        return
+    for other_owner, other_definition in HR_ACCESS_EXTENSIONS.items():
+        entity_overlap = (
+            definition["payroll_entities"] | definition["scoped_entities"]
+        ).intersection(other_definition["payroll_entities"] | other_definition["scoped_entities"])
+        if entity_overlap:
+            raise ValueError(
+                f"HR access entities already owned by '{other_owner}': {', '.join(sorted(entity_overlap))}."
+            )
+        model_overlap = definition["global_models"].intersection(other_definition["global_models"])
+        if model_overlap:
+            raise ValueError(
+                f"HR global-scope models already owned by '{other_owner}': {', '.join(sorted(model_overlap))}."
+            )
+    scope_lookup_definitions = dict(model_scope_lookups or {})
+    for model_name, lookup_definition in scope_lookup_definitions.items():
+        if lookup_definition[1] not in {"employee", "company", "company_or_global"}:
+            raise ValueError(
+                "HR model scope lookup must use employee, company, or company_or_global scope."
+            )
+        existing = HR_MODEL_SCOPE_LOOKUPS.get(model_name)
+        if existing is not None and existing != lookup_definition:
+            raise ValueError(f"HR model scope lookup already registered for {model_name}.")
+    PAYROLL_ENTITIES.update(payroll_entities)
+    HR_SCOPED_ENTITIES.update(scoped_entities)
+    HR_GLOBAL_SCOPE_MODELS.update(global_models)
+    HR_MODEL_SCOPE_LOOKUPS.update(scope_lookup_definitions)
+    HR_ACCESS_EXTENSIONS[owner] = definition
 
 
 def _group_names(user):
@@ -447,7 +543,7 @@ def scope_hr_queryset(user, entity, queryset):
 
     if model is Employee:
         return queryset.filter(pk__in=employee_ids)
-    model_lookup = {
+    model_lookups = {
         "attendancecalculation": ("attendance__employee_id", employee_ids),
         "attendancestatusline": ("attendance__employee_id", employee_ids),
         "attendancechangerequestline": ("request__employee_id", employee_ids),
@@ -465,23 +561,51 @@ def scope_hr_queryset(user, entity, queryset):
         "payrollaccountingevent": ("payroll_run__company_id", company_ids),
         "payrollrunchecklistitem": ("run__company_id", company_ids),
         "payrollrunpreviewline": ("run__company_id", company_ids),
+        "payrollrunpreviewcomponent": ("preview_line__run__company_id", company_ids),
+        "payrollrunpreviewvariable": ("preview_line__run__company_id", company_ids),
+        "payrollrunflexibleline": ("payroll_run__company_id", company_ids),
+        "payrollperiodline": ("period__company_id", company_ids),
+        "payrollworkdatacutoff": ("period__company_id", company_ids),
+        "salarypackageline": ("salary_package__company_id", company_ids),
+        "payslipvariableline": ("payslip__employee_id", employee_ids),
         "careertransitionchangehistory": ("request__employee_id", employee_ids),
         "leavebucketconsumption": ("leave_request__employee_id", employee_ids),
         "leaveencashmentbucket": ("encashment__employee_id", employee_ids),
         "leaveblackoutperiod": ("leave_type__company_id", company_ids),
-    }.get(model._meta.model_name)
+        "attendancelatedeductionbracket": ("policy__company_id", company_ids),
+        "attendancelatedeductioninterval": ("policy__company_id", company_ids),
+        "payrollcomponentaccounting": ("salary_component__company_id", company_ids),
+        "payrollliability": ("payroll_run__company_id", company_ids),
+        "payrolldisbursementdetail": ("disbursement__payroll_run__company_id", company_ids),
+        "payrolldisbursementliabilityline": ("detail__disbursement__payroll_run__company_id", company_ids),
+    }
+    extension_lookup = HR_MODEL_SCOPE_LOOKUPS.get(model._meta.model_name)
+    if extension_lookup is not None:
+        lookup, scope_kind = extension_lookup
+        if scope_kind == "company_or_global":
+            return queryset.filter(
+                Q(**{f"{lookup}__isnull": True})
+                | Q(**{f"{lookup}__in": company_ids})
+            )
+        model_lookups[model._meta.model_name] = (
+            lookup,
+            employee_ids if scope_kind == "employee" else company_ids,
+        )
+    model_lookup = model_lookups.get(model._meta.model_name)
     if model_lookup:
         lookup, values = model_lookup
         return queryset.filter(**{f"{lookup}__in": values})
     if model._meta.model_name == "attendanceformularule":
         return queryset.filter(company_id__in=company_ids)
+    if model._meta.model_name in HR_GLOBAL_SCOPE_MODELS:
+        return queryset
     if "employee" in fields:
         queryset = queryset.filter(employee_id__in=employee_ids)
         if entity == "payslips":
             groups = _group_names(user)
             elevated = groups & (FULL_HR_GROUPS | {HR_SUPERVISOR, PAYROLL_ADMIN})
             if not elevated:
-                queryset = queryset.filter(status__in={"confirmed", "paid"})
+                queryset = queryset.filter(status__in={"finalized", "disbursed", "confirmed", "paid"})
         return queryset
     if "contract" in fields:
         return queryset.filter(contract__employee_id__in=employee_ids)
@@ -524,6 +648,7 @@ def scope_hr_form(form, user, entity):
             continue
         related_model = queryset.model
         related_fields = _model_field_names(related_model)
+        related_extension_lookup = HR_MODEL_SCOPE_LOOKUPS.get(related_model._meta.model_name)
         if related_model is Employee:
             # Preserve domain restrictions installed by a specialized form
             # (for example the Contract picker excluding employees who already
@@ -531,6 +656,12 @@ def scope_hr_form(form, user, entity):
             field.queryset = queryset.filter(pk__in=employee_queryset.values("pk"))
         elif related_model is Company:
             field.queryset = Company.objects.filter(pk__in=company_ids)
+        elif related_extension_lookup and related_extension_lookup[1] == "company_or_global":
+            lookup = related_extension_lookup[0]
+            field.queryset = queryset.filter(
+                Q(**{f"{lookup}__isnull": True})
+                | Q(**{f"{lookup}__in": company_ids})
+            )
         elif "company" in related_fields:
             field.queryset = queryset.filter(company_id__in=company_ids)
         elif "employee" in related_fields:

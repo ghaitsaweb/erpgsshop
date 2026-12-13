@@ -211,3 +211,48 @@ def register_hr_leave_workspace():
                 "group_items": (),
             },
         )
+
+
+def register_hr_payroll_workspace():
+    register_workspace_group(
+        "hr",
+        group_label="Payroll",
+        group_icon="P",
+        items=[
+            {"label": "Payroll Run", "entity": "payroll-runs"},
+            {"label": "Employee Payslip", "entity": "payslips"},
+            {"label": "Bonus Payslip", "entity": "bonus-payslips"},
+            {"label": "Compensation & Benefits", "entity": "compensation-benefits"},
+            {"label": "Reporting", "children": [
+                {"label": "Payroll Analysis", "feature": "payroll-analysis"},
+                {"label": "Payroll Report", "url": "/app/payroll-report/", "permission_entity": "payslips"},
+            ]},
+            {"label": "Configuration", "children": [
+                {"label": "Payslip Period", "entity": "payroll-periods"},
+                {"label": "Payroll Variable", "entity": "payroll-variables"},
+                {"label": "Attendance Late Deduction", "entity": "attendance-late-deduction-policies"},
+                {"label": "Salary Component", "entity": "salary-components"},
+                {"label": "Salary Category", "entity": "salary-categories"},
+                {"label": "Salary Package", "entity": "salary-packages"},
+                {"label": "Expense & Advance Payroll", "entity": "expense-advance-payroll-configurations"},
+                {"label": "Payslip Type", "entity": "salary-payslip-types"},
+                {"label": "Payroll Report Template", "entity": "payroll-report-templates"},
+            ]},
+            {"label": "Payroll Disbursement", "entity": "payroll-disbursements"},
+            {"label": "Payroll Accounting Events", "entity": "payroll-accounting-events"},
+        ],
+        replace=True,
+        after="Overtimes",
+    )
+    register_workspace_entities(
+        "hr",
+        [
+            "payroll-run-checklist", "payroll-run-preview", "payroll-period-lines",
+            "payroll-work-data-cutoffs", "salary-package-lines", "payslip-lines",
+            "payslip-variable-lines", "payroll-preview-components", "payroll-preview-variables",
+            "payslip-location-summaries",
+            "payroll-disbursement-lines",
+            "payroll-flexible-lines", "bonus-payslip-lines",
+            "attendance-late-deduction-brackets", "attendance-late-deduction-intervals",
+        ],
+    )

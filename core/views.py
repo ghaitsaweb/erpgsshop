@@ -41,6 +41,7 @@ from .forms import (
 )
 from .developer import developer_field_metadata, developer_metadata
 from .document_registry import apply_document_extensions
+from .entity_detail_extensions import entity_detail_extension_context
 from .entity_registry import discover_installed_entity_configs, merge_entity_configs
 from .list_sorting import prepare_list_sorting, query_without_page
 from .record_navigation import build_record_navigation
@@ -136,7 +137,6 @@ from modules.hr.models import (
     CashAdvance,
     CashAdvanceLine,
     CompanyHoliday,
-    CompensationBenefit,
     Department,
     EmployeeAddress,
     EmployeeCategory,
@@ -159,15 +159,6 @@ from modules.hr.models import (
     LoanPolicy,
     LoanRepayment,
     LoanType,
-    PayrollPeriod,
-    PayrollReportTemplate,
-    PayrollRun,
-    PayrollRunChecklistItem,
-    PayrollRunPreviewLine,
-    PayrollVariable,
-    Payslip,
-    SalaryComponent,
-    SalaryPackage,
     ScheduleAssignment,
     ScheduleExchange,
     Shift,
@@ -185,6 +176,7 @@ from modules.hr.models import (
     WorkSchedule,
 )
 from modules.hr.cash_advances import save_cash_advance_lines, validate_cash_advance_lines
+from modules.hr.payroll_transactions import transition_employee_loan_disbursement
 from .sales import (
     MAX_SALES_ORDER_LINES,
     can_sale_workflow_action,
@@ -200,13 +192,6 @@ from modules.hr.change_requests import (
     transition_employee_change_request,
 )
 from modules.hr.career_transitions import transition_career_request
-from modules.hr.payroll_runs import (
-    check_payroll_run,
-    post_generated_payroll_accrual,
-    start_payroll_generation,
-    start_payroll_preview,
-)
-from modules.hr.payroll_payments import prepare_payroll_disbursement, post_payroll_disbursement
 from modules.hr.forms import (
     CareerTransitionRequestForm,
     EmployeeChangeRequestForm,
@@ -310,16 +295,6 @@ APPROVAL_WORKFLOW = {
     "reset": {"label": "Reset to Draft", "from": ["rejected", "cancelled"], "to": "draft"},
 }
 
-PAYROLL_RUN_WORKFLOW = {
-    "calculate": {"label": "Run Checklist", "from": ["draft", "calculating"], "to": "calculating", "primary": True},
-    "mark-ready": {"label": "Mark Ready", "from": ["calculating"], "to": "ready", "primary": True},
-    "preview": {"label": "Build Preview", "from": ["ready"], "to": "previewing", "primary": True},
-    "generate": {"label": "Generate Payslips", "from": ["previewed"], "to": "generating", "primary": True},
-    "post": {"label": "Post Payroll Accrual", "from": ["generated"], "to": "posted", "primary": True},
-    "prepare-payment": {"label": "Prepare Payment", "from": ["posted"], "to": "posted", "primary": True},
-    "cancel": {"label": "Cancel", "from": ["draft", "calculating", "ready", "previewed"], "to": "cancelled"},
-}
-
 TRAINING_WORKFLOW = {
     "open": {"label": "Open", "from": ["draft"], "to": "open", "primary": True},
     "set-upcoming": {"label": "Set Upcoming", "from": ["open"], "to": "upcoming", "primary": True},
@@ -331,7 +306,8 @@ LOAN_REQUEST_WORKFLOW = {
     "submit": {"label": "Submit", "from": ["draft"], "to": "waiting", "primary": True},
     "confirm": {"label": "Approve", "from": ["waiting"], "to": "confirmed", "primary": True},
     "refuse": {"label": "Refuse", "from": ["waiting"], "to": "refused"},
-    "disburse": {"label": "Disburse", "from": ["confirmed"], "to": "disbursed", "primary": True},
+    "disburse": {"label": "Disburse by Bank / Cash", "from": ["confirmed"], "to": "disbursed", "primary": True, "handler": transition_employee_loan_disbursement},
+    "schedule-payroll": {"label": "Schedule in Payroll", "from": ["confirmed"], "to": "confirmed", "primary": True, "handler": transition_employee_loan_disbursement},
     "activate": {"label": "Activate", "from": ["disbursed"], "to": "active", "primary": True},
     "settle": {"label": "Settle", "from": ["active"], "to": "settled", "primary": True},
     "cancel": {"label": "Cancel", "from": ["draft", "waiting", "confirmed"], "to": "cancelled"},
@@ -494,15 +470,6 @@ ENTITY_CONFIG = {
         "form_fields": ["company", "code", "name", "manager", "active"],
         "select_related": ["company", "manager"],
     },
-    "payslips": {
-        "model": Payslip,
-        "title": "Payslips",
-        "singular": "Payslip",
-        "columns": [("number", "Number"), ("employee", "Employee"), ("contract", "Contract"), ("payroll_run", "Payroll Run"), ("period_start", "Period Start"), ("period_end", "Period End"), ("net_salary", "Net Salary"), ("status", "Status")],
-        "search": ["number", "employee__employee_id", "employee__name", "contract__number", "payroll_run__number"],
-        "form_fields": ["employee", "contract", "payroll_run", "number", "period_start", "period_end", "basic_salary", "allowances", "deductions", "status"],
-        "select_related": ["employee", "contract", "payroll_run"],
-    },
     "candidates": {
         "model": Candidate,
         "title": "Recruitment Candidates",
@@ -591,24 +558,6 @@ ENTITY_CONFIG = {
         "form_fields": ["employee", "schedule", "date_start", "date_end", "active"],
         "select_related": ["employee", "schedule"],
     },
-    "payroll-periods": {
-        "model": PayrollPeriod,
-        "title": "Payslip Periods",
-        "singular": "Payroll Period",
-        "columns": [("name", "Period"), ("company", "Company"), ("date_start", "Start"), ("date_end", "End"), ("cutoff_date", "Cutoff"), ("status", "Status")],
-        "search": ["name"],
-        "form_fields": ["company", "name", "date_start", "date_end", "cutoff_date", "status"],
-        "select_related": ["company"],
-    },
-    "salary-components": {
-        "model": SalaryComponent,
-        "title": "Salary Components",
-        "singular": "Salary Component",
-        "columns": [("code", "Code"), ("name", "Component"), ("component_type", "Type"), ("default_amount", "Default Amount"), ("taxable", "Taxable"), ("active", "Active")],
-        "search": ["code", "name"],
-        "form_fields": ["company", "code", "name", "component_type", "default_amount", "taxable", "active"],
-        "select_related": ["company"],
-    },
     "travel-requests": {
         "model": TravelRequest,
         "title": "Travel Requests",
@@ -632,11 +581,11 @@ ENTITY_CONFIG = {
         "model": CashAdvance,
         "title": "Cash Advances",
         "singular": "Cash Advance",
-        "columns": [("number", "Number"), ("employee", "Employee"), ("request_date", "Request Date"), ("amount", "Amount"), ("settlement_due_date", "Settlement Due"), ("status", "Status")],
+        "columns": [("number", "Number"), ("employee", "Employee"), ("request_date", "Request Date"), ("amount", "Amount"), ("disbursement_method", "Disbursement"), ("payroll_state", "Payroll State"), ("status", "Status")],
         "search": ["number", "employee__employee_id", "employee__name", "purpose"],
         "form": CashAdvanceForm,
-        "form_fields": ["employee", "number", "request_date", "purpose", "settlement_due_date"],
-        "select_related": ["employee", "approver"],
+        "form_fields": ["employee", "number", "request_date", "purpose", "settlement_due_date", "disbursement_method", "payroll_period", "payroll_period_line"],
+        "select_related": ["employee", "approver", "payroll_period", "payroll_period_line"],
         "workflow": {
             "submit": {"label": "Submit", "from": ["draft"], "to": "submitted", "primary": True},
             "approve": {"label": "Approve & Disburse", "from": ["submitted"], "to": "approved", "primary": True, "service_controls_state": True},
@@ -686,8 +635,8 @@ ENTITY_CONFIG = {
         "singular": "Loan Policy",
         "columns": [("name", "Policy"), ("loan_type", "Loan Type"), ("minimum_service_months", "Min Service"), ("maximum_amount", "Maximum Amount"), ("maximum_installment_ratio", "Installment %"), ("active", "Active")],
         "search": ["name", "loan_type__name"],
-        "form_fields": ["company", "loan_type", "name", "minimum_service_months", "maximum_amount", "maximum_installment_ratio", "active"],
-        "select_related": ["company", "loan_type"],
+        "form_fields": ["company", "loan_type", "name", "minimum_service_months", "maximum_amount", "maximum_installment_ratio", "allow_payroll_disbursement", "payroll_disbursement_component", "allow_payroll_repayment", "payroll_repayment_component", "active"],
+        "select_related": ["company", "loan_type", "payroll_disbursement_component", "payroll_repayment_component"],
     },
     "career-transition-types": {
         "model": CareerTransitionType,
@@ -763,50 +712,6 @@ ENTITY_CONFIG = {
         "form_fields": ["company", "code", "name", "activity_type", "category", "standard_price", "maximum_amount", "receipt_required", "active"],
         "select_related": ["company"],
     },
-    "payroll-runs": {
-        "model": PayrollRun,
-        "title": "Payroll Runs",
-        "singular": "Payroll Run",
-        "columns": [("number", "Number"), ("period", "Period"), ("company", "Company"), ("employee_count", "Employees"), ("checklist_blocking_count", "Check Blockers"), ("preview_count", "Previewed"), ("generated_count", "Generated"), ("net_amount", "Net Amount"), ("status", "Status")],
-        "search": ["number", "period__name", "company__name"],
-        "form_fields": ["company", "period", "number", "notes"],
-        "select_related": ["company", "period"],
-        "workflow": PAYROLL_RUN_WORKFLOW,
-        "workflow_locked_statuses": {"calculating", "ready", "previewing", "previewed", "generating", "generated", "failed", "posted", "cancelled"},
-        "deletable": False,
-    },
-    "payroll-run-checklist": {
-        "model": PayrollRunChecklistItem,
-        "title": "Payroll Run Checklist",
-        "singular": "Payroll Checklist Item",
-        "columns": [("run", "Payroll Run"), ("name", "Check"), ("severity", "Severity"), ("state", "Result"), ("affected_count", "Affected"), ("checked_at", "Checked")],
-        "search": ["run__number", "code", "name"],
-        "select_related": ["run"],
-        "creatable": False,
-        "editable": False,
-        "deletable": False,
-    },
-    "payroll-run-preview": {
-        "model": PayrollRunPreviewLine,
-        "title": "Payroll Run Preview",
-        "singular": "Payroll Preview Line",
-        "columns": [("run", "Payroll Run"), ("employee", "Employee"), ("basic_salary", "Basic"), ("allowance_amount", "Allowance"), ("encashment_amount", "Encashment"), ("deduction_amount", "Deduction"), ("net_amount", "Net"), ("state", "Result"), ("issue", "Issue")],
-        "search": ["run__number", "employee__employee_id", "employee__name"],
-        "select_related": ["run", "employee"],
-        "creatable": False,
-        "editable": False,
-        "deletable": False,
-    },
-    "compensation-benefits": {
-        "model": CompensationBenefit,
-        "title": "Compensation & Benefits",
-        "singular": "Compensation & Benefit",
-        "columns": [("employee", "Employee"), ("contract", "Contract"), ("effective_date", "Effective Date"), ("basic_salary", "Basic Salary"), ("allowance_amount", "Allowance"), ("deduction_amount", "Deduction"), ("total_compensation", "Total"), ("status", "Status")],
-        "search": ["employee__employee_id", "employee__name"],
-        "form_fields": ["employee", "effective_date", "basic_salary", "allowance_amount", "deduction_amount", "approver", "notes"],
-        "select_related": ["employee", "contract", "approver"],
-        "workflow": APPROVAL_WORKFLOW,
-    },
     # Finance
     "accounts": {
         "model": Account,
@@ -840,15 +745,17 @@ ENTITY_CONFIG = {
         "model": ExpenseClaim,
         "title": "Expense Claims",
         "singular": "Expense Claim",
-        "columns": [("reference", "Reference"), ("claim_date", "Date"), ("employee", "Employee"), ("category", "Category"), ("amount", "Amount"), ("status", "Status")],
+        "columns": [("reference", "Reference"), ("claim_date", "Date"), ("employee", "Employee"), ("amount", "Amount"), ("reimbursement_method", "Reimbursement"), ("payroll_state", "Payroll State"), ("status", "Status")],
         "search": ["reference", "employee__employee_id", "employee__name", "category"],
         "form": ExpenseClaimForm,
-        "form_fields": ["company", "employee", "cash_advance", "reference", "claim_date", "category", "description"],
-        "select_related": ["company", "employee", "product", "cash_advance"],
+        "form_fields": ["company", "employee", "cash_advance", "reference", "claim_date", "category", "description", "reimbursement_method", "payroll_period", "payroll_period_line"],
+        "select_related": ["company", "employee", "product", "cash_advance", "payroll_period", "payroll_period_line"],
         "workflow": {
             "submit": {"label": "Submit", "from": ["draft"], "to": "submitted", "primary": True},
             "approve": {"label": "Approve & Recognize", "from": ["submitted"], "to": "approved", "primary": True, "service_controls_state": True},
             "pay": {"label": "Reimburse", "from": ["approved"], "to": "closed", "primary": True, "service_controls_state": True},
+            "schedule-payroll": {"label": "Schedule in Payroll", "from": ["approved"], "to": "waiting_payroll", "primary": True, "service_controls_state": True},
+            "cancel-payroll": {"label": "Cancel Payroll Reservation", "from": ["waiting_payroll"], "to": "approved", "service_controls_state": True},
             "return": {"label": "Record Advance Return", "from": ["return_due"], "to": "closed", "primary": True, "service_controls_state": True},
             "reverse": {"label": "Reverse Accounting", "from": ["approved", "return_due", "paid", "closed"], "to": "reversed", "service_controls_state": True},
             "reject": {"label": "Reject", "from": ["submitted"], "to": "rejected"},
@@ -1182,42 +1089,16 @@ ENTITY_CONFIG.update(
             "select_related": ["employee"],
             "workflow": LIVE_TRACKING_WORKFLOW,
         },
-        "payroll-variables": {
-            "model": PayrollVariable,
-            "title": "Payroll Variables",
-            "singular": "Payroll Variable",
-            "columns": [("code", "Code"), ("name", "Variable"), ("value", "Value"), ("effective_date", "Effective"), ("active", "Active")],
-            "search": ["code", "name"],
-            "form_fields": ["company", "code", "name", "value", "effective_date", "active"],
-            "select_related": ["company"],
-        },
-        "salary-packages": {
-            "model": SalaryPackage,
-            "title": "Salary Packages",
-            "singular": "Salary Package",
-            "columns": [("code", "Code"), ("name", "Package"), ("grade", "Grade"), ("base_salary", "Base Salary"), ("active", "Active")],
-            "search": ["code", "name", "grade__name"],
-            "form_fields": ["company", "code", "name", "grade", "base_salary", "description", "active"],
-            "select_related": ["company", "grade"],
-        },
-        "payroll-report-templates": {
-            "model": PayrollReportTemplate,
-            "title": "Payroll Report Templates",
-            "singular": "Payroll Report Template",
-            "columns": [("code", "Code"), ("name", "Template"), ("file_format", "Format"), ("active", "Active")],
-            "search": ["code", "name", "columns"],
-            "form_fields": ["company", "code", "name", "columns", "file_format", "active"],
-            "select_related": ["company"],
-        },
         "employee-loan-requests": {
             "model": EmployeeLoanRequest,
             "title": "Employee Loan Requests",
             "singular": "Employee Loan Request",
-            "columns": [("number", "Number"), ("employee", "Employee"), ("loan_type", "Loan Type"), ("amount", "Amount"), ("term_months", "Term"), ("status", "Status")],
+            "columns": [("number", "Number"), ("employee", "Employee"), ("loan_type", "Loan Type"), ("amount", "Amount"), ("disbursement_method", "Disbursement"), ("payroll_disbursement_state", "Payroll State"), ("status", "Status")],
             "search": ["number", "employee__employee_id", "employee__name", "loan_type__name", "purpose"],
-            "form_fields": ["employee", "loan_type", "number", "request_date", "amount", "term_months", "interest_rate", "purpose", "approver"],
-            "select_related": ["employee", "loan_type", "approver"],
+            "form_fields": ["employee", "loan_type", "loan_policy", "number", "request_date", "amount", "term_months", "interest_rate", "purpose", "disbursement_method", "payroll_disbursement_period", "payroll_disbursement_period_line", "approver"],
+            "select_related": ["employee", "loan_type", "loan_policy", "payroll_disbursement_period", "payroll_disbursement_period_line", "approver"],
             "workflow": LOAN_REQUEST_WORKFLOW,
+            "workflow_handler_receives_action": True,
         },
         "loan-installments": {
             "model": LoanInstallment,
@@ -1225,7 +1106,7 @@ ENTITY_CONFIG.update(
             "singular": "Loan Installment",
             "columns": [("loan", "Loan"), ("sequence", "Sequence"), ("due_date", "Due Date"), ("principal", "Principal"), ("interest", "Interest"), ("status", "Status")],
             "search": ["loan__number", "loan__employee__name"],
-            "form_fields": ["loan", "sequence", "due_date", "principal", "interest", "paid_amount", "status"],
+            "form_fields": ["loan", "sequence", "due_date", "principal", "interest", "paid_amount", "collect_via_payroll", "status"],
             "select_related": ["loan", "loan__employee"],
         },
         "loan-repayments": {
@@ -2185,8 +2066,6 @@ def _delete_block_reason(entity, config, instance):
         return "Only draft expense claims can be deleted; use the workflow for later states."
     if entity == "sales" and instance.status != SaleOrder.Status.DRAFT:
         return "Only Draft Sales Orders can be deleted; use the workflow for later states."
-    if entity == "payslips" and instance.payroll_run_id:
-        return "Generated payslips cannot be deleted; retain their payroll audit history."
     if entity == "attendance" and instance.from_raw_attendance:
         return "Raw-derived attendance must be changed through an attendance correction request."
     if (
@@ -3798,6 +3677,7 @@ def entity_edit(request, entity, pk):
         _scope_form(form, request.user, entity)
         for field in form.fields.values():
             field.disabled = True
+        detail_context = entity_detail_extension_context(request, entity, instance, {})
         return render(
             request,
             "core/entity_form.html",
@@ -3813,6 +3693,7 @@ def entity_edit(request, entity, pk):
                     scoped_queryset, instance, entity, request.GET.urlencode()
                 ),
                 "developer_meta": developer_metadata(model, entity=entity, instance=instance),
+                **detail_context,
             },
         )
     if (
@@ -3910,9 +3791,7 @@ def entity_edit(request, entity, pk):
     if edit_locked is not None and not callable(edit_locked):
         raise ImproperlyConfigured(f"Entity '{entity}' edit_locked must be callable.")
     custom_edit_locked = bool(edit_locked(instance)) if edit_locked is not None else False
-    workflow_locked = (entity == "attendance" and instance.from_raw_attendance) or (
-        entity == "payslips" and instance.payroll_run_id is not None
-    ) or custom_edit_locked or (
+    workflow_locked = (entity == "attendance" and instance.from_raw_attendance) or custom_edit_locked or (
         (config.get("parent_request_filter") or config.get("locks_with_parent_status"))
         and instance.request.status != "draft"
     ) or (
@@ -3940,6 +3819,7 @@ def entity_edit(request, entity, pk):
         {"key": key, **definition}
         for key, definition in config.get("workflow", {}).items()
         if can_change
+        and not definition.get("hidden", False)
         and current_status in definition["from"]
         and (
             definition.get("available") is None
@@ -3971,6 +3851,12 @@ def entity_edit(request, entity, pk):
         detail_context = detail_context_provider(request, instance)
         if not isinstance(detail_context, dict):
             raise ImproperlyConfigured(f"Entity '{entity}' detail_context must return a dictionary.")
+    detail_context = entity_detail_extension_context(
+        request,
+        entity,
+        instance,
+        detail_context,
+    )
     return render(
         request,
         config.get("form_template", "core/entity_form.html"),
@@ -4378,6 +4264,13 @@ def document_action(request, entity, pk, action):
             raise ImproperlyConfigured(
                 f"Workflow handler '{entity}.{action}' must be callable."
             )
+        workflow_handler_receives_action = config.get(
+            "workflow_handler_receives_action", False
+        )
+        if not isinstance(workflow_handler_receives_action, bool):
+            raise ImproperlyConfigured(
+                f"Entity '{entity}' workflow_handler_receives_action must be a boolean."
+            )
         approval_engine_decision = (
             workflow_handler is None
             and
@@ -4417,40 +4310,13 @@ def document_action(request, entity, pk, action):
         approval_advanced = False
         workflow_audit_details = {}
         with transaction.atomic():
-            if workflow_handler is not None:
+            if workflow_handler is not None and workflow_handler_receives_action:
                 try:
                     instance = workflow_handler(instance, action, request.user, request)
                 except ValidationError as exc:
                     messages.error(request, "; ".join(exc.messages))
                     return redirect("entity_edit", entity=entity, pk=pk)
                 actual_status = getattr(instance, workflow_field)
-                updated = 1
-            elif entity == "payroll-runs" and action in {"calculate", "mark-ready", "preview", "generate", "post", "prepare-payment"}:
-                try:
-                    if action in {"calculate", "mark-ready"}:
-                        instance = check_payroll_run(instance, request.user, mark_ready=action == "mark-ready")
-                    elif action == "preview":
-                        instance = start_payroll_preview(instance, request.user)
-                    elif action == "generate":
-                        instance = start_payroll_generation(instance, request.user)
-                    elif action == "prepare-payment":
-                        prepare_payroll_disbursement(instance, request.user)
-                    else:
-                        instance = post_generated_payroll_accrual(instance, request.user)
-                except ValidationError as exc:
-                    messages.error(request, "; ".join(exc.messages))
-                    return redirect("entity_edit", entity=entity, pk=pk)
-                actual_status = instance.status
-                updated = 1
-            elif entity == "payroll-disbursements" and action == "confirm-payment":
-                try:
-                    instance = post_payroll_disbursement(
-                        instance, request.user, payment_reference=request.POST.get("payment_reference", "")
-                    )
-                except ValidationError as exc:
-                    messages.error(request, "; ".join(exc.messages))
-                    return redirect("entity_edit", entity=entity, pk=pk)
-                actual_status = instance.status
                 updated = 1
             elif entity == "career-transition-requests":
                 locked = get_object_or_404(

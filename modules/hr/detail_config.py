@@ -57,6 +57,7 @@ from .overtime_views import (
     overtime_list_metrics,
     overtime_workspace,
 )
+from .payroll_periods import transition_payroll_period_line
 from .contract_views import (
     contract_attachment_download,
     contract_create,
@@ -106,6 +107,7 @@ from .leave_encashments import transition_leave_encashment
 from .leave_opening_balances import finalize_leave_opening_balance
 from .leave_requests import transition_leave_request
 from .leave_allocation_requests import transition_leave_allocation_request
+from .payroll_workflow import transition_payroll_disbursement
 
 
 ENTITY_MODELS = {
@@ -177,6 +179,14 @@ ENTITY_MODELS = {
     "payroll-disbursements": hr_models.PayrollDisbursement,
     "payroll-disbursement-lines": hr_models.PayrollDisbursementLine,
     "payroll-accounting-events": hr_models.PayrollAccountingEvent,
+    "payroll-period-lines": hr_models.PayrollPeriodLine,
+    "payroll-work-data-cutoffs": hr_models.PayrollWorkDataCutoff,
+    "salary-payslip-types": hr_models.SalaryPayslipType,
+    "salary-package-lines": hr_models.SalaryPackageLine,
+    "payslip-lines": hr_models.PayslipLine,
+    "payslip-variable-lines": hr_models.PayslipVariableLine,
+    "payroll-preview-components": hr_models.PayrollRunPreviewComponent,
+    "payroll-preview-variables": hr_models.PayrollRunPreviewVariable,
     "employee-loan-offers": hr_models.EmployeeLoanOffer,
     "career-transition-change-history": hr_models.CareerTransitionChangeHistory,
     "overtime-rules": hr_models.OvertimeRule,
@@ -229,6 +239,10 @@ def _build_config(entity, model):
         "hr-workflow-audits",
         "payroll-accounting-events",
         "payroll-disbursement-lines",
+        "payslip-lines",
+        "payslip-variable-lines",
+        "payroll-preview-components",
+        "payroll-preview-variables",
         "attendance-calculations",
         "attendance-status-lines",
     }:
@@ -375,6 +389,7 @@ HR_DETAIL_ENTITY_CONFIG["leave-requests"].update({
         },
         "cancel": {"label": "Cancel", "from": ["draft", "submitted", "approved"], "to": "cancelled", "handler": _leave_request_handler},
     },
+    "workflow_handler_receives_action": True,
     "workflow_locked_statuses": {"submitted", "approved", "rejected", "cancelled"},
     "delete_blocker": _leave_request_delete_blocker,
 })
@@ -464,6 +479,7 @@ HR_DETAIL_ENTITY_CONFIG["leave-allocation-requests"].update({
         "reject": {"label": "Refuse", "from": ["submitted"], "to": "rejected", "approval_action": "reject"},
         "cancel": {"label": "Cancel", "from": ["draft", "submitted"], "to": "cancelled", "handler": _leave_allocation_request_handler},
     },
+    "workflow_handler_receives_action": True,
     "workflow_locked_statuses": {"submitted", "approved", "rejected", "cancelled"},
     "create_form_handler": _create_leave_allocation_request,
     "create_success_message": "Leave Allocation Request created successfully.",
@@ -480,6 +496,7 @@ HR_DETAIL_ENTITY_CONFIG.update({
         "form_fields": ["employee", "leave_type", "year", "balance_days", "opening_used", "cutoff_date", "expiry_date", "notes"],
         "select_related": ["employee", "leave_type"],
         "workflow": {"finalize": {"label": "Finalize Opening Balance", "from": ["draft"], "to": "finalized", "primary": True, "handler": _leave_opening_balance_handler}},
+        "workflow_handler_receives_action": True,
         "workflow_locked_statuses": {"finalized", "locked"},
         "delete_blocker": _leave_opening_balance_delete_blocker,
     },
@@ -528,6 +545,7 @@ HR_DETAIL_ENTITY_CONFIG.update({
             "cancel": {"label": "Cancel", "from": ["draft", "submitted", "approved", "waiting_for_payroll"], "to": "cancelled", "handler": _leave_encashment_handler},
             "assign-payroll": {"label": "Assign to Payroll", "from": ["approved"], "to": "waiting_for_payroll", "handler": _leave_encashment_handler},
         },
+        "workflow_handler_receives_action": True,
         "workflow_locked_statuses": {"submitted", "approved", "waiting_for_payroll", "payroll_generated", "rejected", "cancelled"},
         "deletable": False,
     },
@@ -1582,14 +1600,17 @@ HR_DETAIL_ENTITY_CONFIG["payroll-disbursements"].update({
             "from": [hr_models.PayrollDisbursement.Status.GENERATED],
             "to": hr_models.PayrollDisbursement.Status.COMPLETED,
             "primary": True,
+            "handler": transition_payroll_disbursement,
         },
     },
+    "workflow_handler_receives_action": True,
     "columns": [
         ("reference", "Reference"), ("payroll_run", "Payroll Run"),
         ("amount", "Amount"), ("prepared_count", "Payslips"),
         ("payment_reference", "Bank Reference"), ("status", "Status"),
     ],
     "select_related": ["payroll_run"],
+    "form_template": "hr/payroll_form.html",
 })
 
 HR_DETAIL_ENTITY_CONFIG["employee-change-request-lines"].update(
@@ -1667,6 +1688,34 @@ HR_DETAIL_ENTITY_CONFIG["employee-change-relation-history"].update(
 HR_DETAIL_ENTITY_CONFIG["payroll-accounting-events"]["workflow"] = {
     "post": {"label": "Post Accounting", "from": ["pending", "failed"], "to": "posted", "primary": True, "service_controls_state": True},
 }
+
+HR_DETAIL_ENTITY_CONFIG["payroll-period-lines"].update({
+    "title": "Payslip Period Lines",
+    "singular": "Payslip Period Line",
+    "columns": [
+        ("period", "Payslip Period"), ("year", "Year"), ("month", "Month"),
+        ("date_start", "Start"), ("date_end", "End"), ("status", "Status"),
+    ],
+    "select_related": ["period", "period__company"],
+    "workflow": {
+        "open": {
+            "label": "Open",
+            "from": ["draft", "closed"],
+            "to": "open",
+            "primary": True,
+            "handler": transition_payroll_period_line,
+        },
+        "close": {
+            "label": "Close",
+            "from": ["draft", "open"],
+            "to": "closed",
+            "handler": transition_payroll_period_line,
+        },
+    },
+    "workflow_handler_receives_action": True,
+    "workflow_locked_statuses": {"open", "closed"},
+    "deletable": False,
+})
 
 HR_DETAIL_ENTITY_CONFIG["attendance-calculations"].update({
     "title": "Attendance Calculations",

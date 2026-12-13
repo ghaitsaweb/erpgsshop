@@ -18,6 +18,8 @@ from modules.finance.models import (
 from .access import PAYROLL_ADMIN
 from .models import (
     ApprovalStatus,
+    BonusPayslip,
+    BonusPayslipLine,
     CompensationBenefit,
     ContractType,
     EmploymentContract,
@@ -28,6 +30,7 @@ from .models import (
     PayrollPeriod,
     PayrollRun,
     PayrollRunChecklistItem,
+    PayrollRunPreviewComponent,
     PayrollRunPreviewLine,
     PayrollAccountingEvent,
     PayrollDisbursement,
@@ -48,6 +51,7 @@ from .payroll_runs import (
     start_payroll_generation,
     start_payroll_preview,
 )
+from .payroll_workflow import transition_payroll_run
 
 
 class PayrollRunChecklistTests(TestCase):
@@ -71,6 +75,7 @@ class PayrollRunChecklistTests(TestCase):
             date_start=self.today,
             date_end=self.today + timedelta(days=30),
             cutoff_date=self.today + timedelta(days=30),
+            status=PayrollPeriod.Status.OPEN,
         )
         self.run = PayrollRun.objects.create(company=self.company, period=self.period, number="RUN-CHECK-001")
 
@@ -96,6 +101,27 @@ class PayrollRunChecklistTests(TestCase):
                 status=ApprovalStatus.APPROVED,
             )
         return employee
+
+    def _bonus_line(self, employee, *, currency="IDR", amount=Decimal("1000000"), reference="BONUS-001"):
+        header = BonusPayslip.objects.create(
+            company=self.company,
+            reference=reference,
+            name=reference,
+            currency=currency,
+            cycle_start=self.period.date_start,
+            cycle_end=self.period.date_end,
+            payment_date=self.period.date_start,
+            eligibility_cutoff=self.period.date_end,
+            state=BonusPayslip.State.COMPUTED,
+        )
+        return BonusPayslipLine.objects.create(
+            bonus_payslip=header,
+            employee=employee,
+            bonus_amount=amount,
+            currency=currency,
+            eligibility_result=BonusPayslipLine.Eligibility.ELIGIBLE,
+            active=True,
+        )
 
     def _post_run(self, employee_count=1):
         for number in range(employee_count):
@@ -143,6 +169,48 @@ class PayrollRunChecklistTests(TestCase):
         self.run.refresh_from_db()
         self.assertEqual(self.run.status, PayrollRun.Status.READY)
 
+    def test_retry_check_clears_previous_processing_error(self):
+        self._employee(1)
+        self.run.status = PayrollRun.Status.FAILED
+        self.run.processing_error = "stale generation failure"
+        self.run.save(update_fields=["status", "processing_error", "updated_at"])
+
+        response = self.client.post(f"/app/payroll-runs/{self.run.pk}/action/check/")
+
+        self.assertEqual(response.status_code, 302)
+        self.run.refresh_from_db()
+        self.assertEqual(self.run.status, PayrollRun.Status.CHECKED)
+        self.assertEqual(self.run.processing_error, "")
+
+    def test_generation_retry_reuses_a_complete_preview_without_payslips(self):
+        self._employee(1)
+        check_payroll_run(self.run, self.manager, mark_ready=True)
+        start_payroll_preview(self.run, self.manager, schedule=False)
+        process_payroll_preview_batch(self.run.pk, schedule_next=False)
+        self.run.refresh_from_db()
+        self.assertEqual(self.run.status, PayrollRun.Status.PREVIEWED)
+        preview_ids = list(self.run.preview_lines.values_list("pk", flat=True))
+        self.run.status = PayrollRun.Status.FAILED
+        self.run.processing_error = "generation worker failed before creating payslips"
+        self.run.save(update_fields=["status", "processing_error", "updated_at"])
+
+        check_response = self.client.post(
+            f"/app/payroll-runs/{self.run.pk}/action/check/"
+        )
+        preview_response = self.client.post(
+            f"/app/payroll-runs/{self.run.pk}/action/preview/"
+        )
+
+        self.assertEqual(check_response.status_code, 302)
+        self.assertEqual(preview_response.status_code, 302)
+        self.run.refresh_from_db()
+        self.assertEqual(self.run.status, PayrollRun.Status.PREVIEWED)
+        self.assertEqual(self.run.processing_error, "")
+        self.assertEqual(
+            list(self.run.preview_lines.values_list("pk", flat=True)),
+            preview_ids,
+        )
+
     def test_missing_snapshot_pending_leave_and_duplicate_slip_block_readiness(self):
         employee = self._employee(3, with_snapshot=False)
         LeaveRequest.objects.create(
@@ -156,6 +224,7 @@ class PayrollRunChecklistTests(TestCase):
             number="PC-PAYSLIP-3",
             period_start=self.period.date_start,
             period_end=self.period.date_end,
+            is_final_computation=True,
         )
         check_payroll_run(self.run, self.manager)
         self.run.refresh_from_db()
@@ -184,7 +253,11 @@ class PayrollRunChecklistTests(TestCase):
         check_payroll_run(self.run, self.manager)
         self.assertEqual(
             set(self.run.checklist_items.filter(state="failed").values_list("code", flat=True)),
-            {"partial_employment", "approved_overtime", "absence"},
+            {"approved_overtime", "absence"},
+        )
+        self.assertEqual(
+            set(self.run.checklist_items.filter(state="warning").values_list("code", flat=True)),
+            {"partial_employment"},
         )
         with self.assertRaises(ValidationError):
             start_payroll_preview(self.run, self.manager, schedule=False)
@@ -239,6 +312,35 @@ class PayrollRunChecklistTests(TestCase):
         self.assertFalse(PayrollRunChecklistItem.objects.exists())
         self.assertFalse(PayrollRunPreviewLine.objects.exists())
         self.assertFalse(PayrollAccountingEvent.objects.exists())
+
+    def test_async_payroll_status_endpoint_exposes_progress_and_page_polling_contract(self):
+        self.run.status = PayrollRun.Status.PREVIEWING
+        self.run.employee_count = 4
+        self.run.preview_count = 2
+        self.run.save(update_fields=["status", "employee_count", "preview_count", "updated_at"])
+
+        response = self.client.get(f"/app/payroll-runs/{self.run.pk}/status/")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {
+            "ok": True,
+            "state": PayrollRun.Status.PREVIEWING,
+            "processing": True,
+            "message": "Building Preview: 2 of 4 employee(s).",
+            "progress": {"stage": "preview", "current": 2, "total": 4},
+        })
+        page = self.client.get(f"/app/payroll-runs/{self.run.pk}/edit/")
+        self.assertContains(page, 'id="payroll-run-progress"')
+        self.assertContains(page, f'/app/payroll-runs/{self.run.pk}/status/')
+        ordinary = get_user_model().objects.create_user(
+            username="payroll-status-outsider",
+            password="test-password-123",
+        )
+        self.client.force_login(ordinary)
+        self.assertEqual(
+            self.client.get(f"/app/payroll-runs/{self.run.pk}/status/").status_code,
+            404,
+        )
 
     def test_query_count_does_not_grow_with_employee_cohort(self):
         for number in range(2):
@@ -329,6 +431,58 @@ class PayrollRunChecklistTests(TestCase):
         with self.assertRaises(ValidationError):
             process_payroll_generation_batch(self.run.pk, schedule_next=False)
         self.assertFalse(Payslip.objects.filter(payroll_run=self.run).exists())
+
+    def test_bonus_currency_mismatch_is_excluded_from_preview(self):
+        employee = self._employee(32)
+        bonus_line = self._bonus_line(employee, currency="USD", reference="BONUS-USD")
+        check_payroll_run(self.run, self.manager)
+        check_payroll_run(self.run, self.manager, mark_ready=True)
+        start_payroll_preview(self.run, self.manager, schedule=False)
+        process_payroll_preview_batch(self.run.pk, schedule_next=False)
+
+        self.assertFalse(PayrollRunPreviewComponent.objects.filter(
+            preview_line__run=self.run,
+            source_model=bonus_line._meta.label_lower,
+            source_id=bonus_line.pk,
+        ).exists())
+        bonus_line.refresh_from_db()
+        self.assertIsNone(bonus_line.payroll_run_id)
+
+    def test_cancel_generated_run_releases_bonus_for_a_later_run(self):
+        employee = self._employee(33)
+        bonus_line = self._bonus_line(employee, reference="BONUS-REUSE")
+        check_payroll_run(self.run, self.manager)
+        check_payroll_run(self.run, self.manager, mark_ready=True)
+        start_payroll_preview(self.run, self.manager, schedule=False)
+        process_payroll_preview_batch(self.run.pk, schedule_next=False)
+        start_payroll_generation(self.run, self.manager, schedule=False)
+        process_payroll_generation_batch(self.run.pk, schedule_next=False)
+        bonus_line.refresh_from_db()
+        self.assertEqual(bonus_line.payroll_run_id, self.run.pk)
+
+        transition_payroll_run(self.run, "cancel", self.manager)
+        bonus_line.refresh_from_db()
+        self.assertIsNone(bonus_line.payroll_run_id)
+        self.assertIsNone(bonus_line.generated_payslip_line_id)
+        self.assertEqual(
+            Payslip.objects.get(payroll_run=self.run, employee=employee).status,
+            Payslip.Status.CANCELLED,
+        )
+
+        later = PayrollRun.objects.create(
+            company=self.company,
+            period=self.period,
+            number="RUN-CHECK-BONUS-LATER",
+        )
+        check_payroll_run(later, self.manager)
+        check_payroll_run(later, self.manager, mark_ready=True)
+        start_payroll_preview(later, self.manager, schedule=False)
+        process_payroll_preview_batch(later.pk, schedule_next=False)
+        start_payroll_generation(later, self.manager, schedule=False)
+        process_payroll_generation_batch(later.pk, schedule_next=False)
+
+        bonus_line.refresh_from_db()
+        self.assertEqual(bonus_line.payroll_run_id, later.pk)
 
     def test_posting_uses_balanced_finance_accrual_once(self):
         employee = self._employee(60)

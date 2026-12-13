@@ -1,0 +1,30 @@
+{% extends "base.html" %}
+{% block title %}Payroll Bank Transfer · ERP GSSHOP{% endblock %}
+{% block page_title %}Payroll Bank Transfer{% endblock %}
+{% block content %}
+<section class="panel form-panel">
+  <header class="form-commandbar">
+    <span>Payroll Reporting · Bank Transfer</span>
+    <div class="form-command-actions">
+      <a class="btn btn-secondary" href="{% url 'entity_list' 'indonesia-payroll-bank-transfer-exports' %}">History</a>
+      <a class="btn btn-secondary" href="{% url 'entity_list' 'indonesia-payroll-source-accounts' %}">Source Accounts</a>
+      <button class="btn btn-primary" type="submit" form="bank-transfer-form">Generate &amp; Download</button>
+    </div>
+  </header>
+  <form id="bank-transfer-form" method="post">
+    {% csrf_token %}
+    {% if form.non_field_errors %}<div class="message error">{{ form.non_field_errors }}</div>{% endif %}
+    <div class="form-grid">
+      {% for field in form %}
+        <div class="field">
+          <label for="{{ field.id_for_label }}">{{ field.label }}{% if field.field.required %}<span class="required">*</span>{% endif %}</label>
+          {{ field }}
+          {% if field.help_text %}<small>{{ field.help_text }}</small>{% endif %}
+          {% for error in field.errors %}<p class="field-error">{{ error }}</p>{% endfor %}
+        </div>
+      {% endfor %}
+    </div>
+  </form>
+  <div class="info-strip">Supports BCA, BNI, BRI, Mandiri, and CIMB Niaga HM3-compatible workbooks. Every generated file and masked line snapshot is retained in immutable history.</div>
+</section>
+{% endblock %}

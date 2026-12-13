@@ -378,7 +378,10 @@ class DisciplinaryStageForm(StyledModelForm):
 class CashAdvanceForm(StyledModelForm):
     class Meta:
         model = CashAdvance
-        fields = ["employee", "number", "request_date", "purpose", "settlement_due_date"]
+        fields = [
+            "employee", "number", "request_date", "purpose", "settlement_due_date",
+            "disbursement_method", "payroll_period", "payroll_period_line",
+        ]
 
 
 class CashAdvanceLineForm(StyledModelForm):

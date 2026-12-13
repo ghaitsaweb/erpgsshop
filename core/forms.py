@@ -559,6 +559,7 @@ class EmployeeForm(StyledModelForm):
             "job_position",
             "work_location",
             "grade",
+            "categories",
             "join_date",
         ]
 

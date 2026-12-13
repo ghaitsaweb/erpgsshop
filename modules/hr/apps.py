@@ -15,6 +15,7 @@ class HRConfig(AppConfig):
         from .approval import register_hr_approval_adapters
         from .attendance_engine import ensure_default_attendance_statuses
         from .pivots import register_hr_pivots
+        from .payroll_documents import register_hr_payroll_reports
         from .schedules import register_hr_beat_schedule
         from .security import ensure_hr_roles
         from .overtime import flag_overtime_for_attendance_change
@@ -22,14 +23,17 @@ class HRConfig(AppConfig):
             register_hr_attendance_workspace,
             register_hr_leave_workspace,
             register_hr_lifecycle_workspace,
+            register_hr_payroll_workspace,
         )
 
         register_hr_approval_adapters()
         register_hr_pivots()
+        register_hr_payroll_reports()
         register_hr_beat_schedule()
         register_hr_lifecycle_workspace()
         register_hr_attendance_workspace()
         register_hr_leave_workspace()
+        register_hr_payroll_workspace()
         post_save.connect(
             ensure_default_attendance_statuses,
             sender=Company,

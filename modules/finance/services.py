@@ -3864,6 +3864,10 @@ def post_cash_advance_accounting(cash_advance, actor=None):
 
     validate_cash_advance_lines(locked)
     company_id = locked.employee.company_id
+    if locked.disbursement_method == "payroll":
+        from modules.hr.payroll_transactions import stage_cash_advance_payroll
+
+        return stage_cash_advance_payroll(locked, actor)
     try:
         config = ExpenseAdvanceAccountingSettings.objects.get(company_id=company_id)
     except ExpenseAdvanceAccountingSettings.DoesNotExist as exc:
@@ -3887,6 +3891,14 @@ def post_expense_claim_accounting(expense, action, actor=None):
     locked = ExpenseClaim.objects.select_for_update().select_related("cash_advance__employee", "product").get(
         pk=expense.pk
     )
+    if action == "schedule-payroll":
+        from modules.hr.payroll_transactions import stage_expense_reimbursement_payroll
+
+        return stage_expense_reimbursement_payroll(locked, actor)
+    if action == "cancel-payroll":
+        from modules.hr.payroll_transactions import cancel_expense_reimbursement_payroll
+
+        return cancel_expense_reimbursement_payroll(locked, actor)
     if action == "approve":
         from .expense_lines import validate_expense_claim_lines
 
@@ -5597,7 +5609,9 @@ def handle_accounting_workflow(entity, instance, action, actor=None):
         return reverse_pos_order_accounting(instance, actor)
     if entity == "sale-order-localizations" and action == "confirm_taxes":
         return confirm_sale_order_localization(instance, actor)
-    if entity == "expenses" and action in {"approve", "pay", "return", "reverse"}:
+    if entity == "expenses" and action in {
+        "approve", "pay", "return", "reverse", "schedule-payroll", "cancel-payroll",
+    }:
         return post_expense_claim_accounting(instance, action, actor)
     if entity == "tax-middleware-connectors" and action == "validate":
         return validate_tax_connector(instance, actor)

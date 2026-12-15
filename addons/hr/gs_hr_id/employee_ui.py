@@ -1,5 +1,8 @@
 from django.urls import reverse
 
+from core.models import Employee
+from modules.hr.access import scope_hr_queryset
+
 from .models import EmployeeIndonesiaTaxProfile
 
 
@@ -87,3 +90,19 @@ def employee_tax_profile_create_initial(request):
     if employee_id.isdecimal() and int(employee_id) > 0:
         return {"employee": int(employee_id)}
     return {}
+
+
+def ptkp_change_create_initial(request):
+    employee = (
+        scope_hr_queryset(
+            request.user,
+            "indonesia-ptkp-change-statuses",
+            Employee.objects.filter(
+                user=request.user,
+                indonesia_tax_profile__isnull=False,
+            ),
+        )
+        .order_by("pk")
+        .first()
+    )
+    return {"employee": employee.pk} if employee else {}

@@ -11,6 +11,7 @@ class ApprovalAdapter:
     company_id: object = None
     decision_url: object = None
     direct_decision: bool = True
+    legacy_pending: object = None
 
 
 _REGISTERED_ADAPTERS = {}
@@ -25,6 +26,7 @@ def register_approval_adapter(
     company_id=None,
     decision_url=None,
     direct_decision=True,
+    legacy_pending=None,
 ):
     """Register one installed module's domain transitions with the shared engine."""
     key = str(model_label).strip().lower()
@@ -37,6 +39,7 @@ def register_approval_adapter(
         company_id=company_id,
         decision_url=decision_url,
         direct_decision=direct_decision,
+        legacy_pending=legacy_pending,
     )
     existing = _REGISTERED_ADAPTERS.get(key)
     if existing is not None and existing != adapter:
@@ -67,6 +70,14 @@ def registered_approval_decision_url(target):
 def registered_approval_allows_direct_decision(target):
     adapter = _registered_adapter(target)
     return adapter is None or adapter.direct_decision
+
+
+def registered_approval_allows_legacy_pending(target):
+    """Validate domain state before backfilling a pre-integration approval."""
+    adapter = _registered_adapter(target)
+    if adapter is None or adapter.legacy_pending is None:
+        return True
+    return bool(adapter.legacy_pending(target))
 
 
 GENERIC_HR_TARGETS = {

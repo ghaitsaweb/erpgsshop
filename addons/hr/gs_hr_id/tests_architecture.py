@@ -64,8 +64,24 @@ class IndonesiaPayrollModuleBoundaryTests(SimpleTestCase):
         from .entity_config import ENTITY_CONFIG
 
         definition = HR_ACCESS_EXTENSIONS["gs_hr_id"]
-        self.assertEqual(definition["payroll_entities"], frozenset(ENTITY_CONFIG))
+        self.assertEqual(
+            definition["payroll_entities"],
+            frozenset(set(ENTITY_CONFIG) - {"indonesia-ptkp-change-statuses"}),
+        )
         self.assertEqual(definition["scoped_entities"], frozenset(ENTITY_CONFIG))
+        self.assertEqual(
+            definition["self_service_entities"],
+            frozenset(
+                {
+                    "indonesia-ptkp-change-statuses",
+                    "indonesia-tax-ptkp-daily",
+                }
+            ),
+        )
+        self.assertEqual(
+            definition["self_deletable_entities"],
+            frozenset({"indonesia-ptkp-change-statuses"}),
+        )
         self.assertTrue(
             {"taxfacility", "taxdocument", "taxobjectcode", "taxptkpdaily"}.issubset(
                 definition["global_models"]

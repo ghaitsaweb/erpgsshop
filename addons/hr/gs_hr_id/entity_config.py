@@ -2,13 +2,14 @@ from django.urls import reverse
 
 from .forms import (
     EmployeeIndonesiaTaxProfileForm,
+    PTKPChangeStatusForm,
     PesangonPayslipForm,
     PesangonSettingLineForm,
     PreviousEmployerTaxInputForm,
     TaxTERRateForm,
     UpmkSettingLineForm,
 )
-from .employee_ui import employee_tax_profile_create_initial
+from .employee_ui import employee_tax_profile_create_initial, ptkp_change_create_initial
 from .models import (
     EmployeeIndonesiaTaxProfile,
     GeneratedSPT,
@@ -20,6 +21,7 @@ from .models import (
     PayrollBankTransferExport,
     PayrollBankTransferExportLine,
     PayrollBankTransferSourceAccount,
+    PTKPChangeStatus,
     PesangonCalculationVersion,
     PesangonOverrideLog,
     PesangonPayslip,
@@ -314,6 +316,79 @@ ENTITY_CONFIG = {
             "tax_facility", "tax_document", "kpp",
         ],
     },
+    "indonesia-ptkp-change-statuses": {
+        "model": PTKPChangeStatus,
+        "title": "PTKP Change Status",
+        "singular": "PTKP Change Status",
+        "columns": [
+            ("reference", "Reference"),
+            ("hr_year", "HR Year"),
+            ("employee", "Employee"),
+            ("department", "Department"),
+            ("job_position", "Job Position"),
+            ("current_ptkp", "PTKP Status"),
+            ("new_ptkp", "New PTKP Status"),
+            ("status", "Status"),
+        ],
+        "search": [
+            "reference",
+            "employee__employee_id",
+            "employee__name",
+            "hr_year__name",
+            "current_ptkp__name",
+            "new_ptkp__name",
+        ],
+        "form": PTKPChangeStatusForm,
+        "form_fields": PTKPChangeStatusForm.Meta.fields,
+        "create_initial": ptkp_change_create_initial,
+        "select_related": [
+            "company",
+            "employee",
+            "employee__department_record",
+            "employee__job_position",
+            "hr_year",
+            "current_ptkp",
+            "new_ptkp",
+        ],
+        "workflow_field": "status",
+        "workflow": {
+            "submit": {
+                "label": "Confirm",
+                "from": [PTKPChangeStatus.Status.DRAFT],
+                "to": PTKPChangeStatus.Status.TO_APPROVE,
+                "primary": True,
+                "approval_action": "submit",
+            },
+            "approve": {
+                "label": "Approve",
+                "from": [PTKPChangeStatus.Status.TO_APPROVE],
+                "to": PTKPChangeStatus.Status.WAITING_UPDATE,
+                "primary": True,
+                "approval_action": "approve",
+            },
+            "reject": {
+                "label": "Reject",
+                "from": [PTKPChangeStatus.Status.TO_APPROVE],
+                "to": PTKPChangeStatus.Status.REJECTED,
+                "approval_action": "reject",
+                "request_fields": {"reason": "reason"},
+            },
+        },
+        "workflow_locked_statuses": {
+            PTKPChangeStatus.Status.TO_APPROVE,
+            PTKPChangeStatus.Status.WAITING_UPDATE,
+            PTKPChangeStatus.Status.UPDATED,
+            PTKPChangeStatus.Status.REJECTED,
+        },
+        "list_exact_filters": {
+            "status": {value for value, _label in PTKPChangeStatus.Status.choices},
+        },
+        "delete_blocker": lambda instance: (
+            "Only Draft PTKP Change Status records can be deleted."
+            if instance.status != PTKPChangeStatus.Status.DRAFT
+            else ""
+        ),
+    },
     "indonesia-tax-ptkp": {
         "model": TaxPTKP,
         "title": "PTKP Configurations",
@@ -415,6 +490,15 @@ ENTITY_CONFIG = {
             ("tax_penalty_rate", "Tax Penalty Rate (%)"),
         ],
         "search": ["daily_income_ptkp", "cumulative_income_start", "cumulative_income_end"],
+        "form_fields": [
+            "daily_income_ptkp",
+            "cumulative_income_start",
+            "cumulative_income_end",
+            "tax_rate",
+            "tax_penalty_rate",
+        ],
+        "view_modes": ("list", "form"),
+        "readonly_detail": True,
         "creatable": False,
         "editable": False,
         "deletable": False,
@@ -470,20 +554,22 @@ ENTITY_CONFIG = {
     },
     "indonesia-previous-employer-tax-inputs": {
         "model": PreviousEmployerTaxInput,
-        "title": "Previous Employer Tax Inputs",
-        "singular": "Previous Employer Tax Input",
+        "title": "Previous Employer Income",
+        "singular": "Previous Employer Income",
         "columns": [
             ("name", "Document Number"),
             ("employee", "Employee"),
+            ("company", "Company"),
             ("tax_year", "Tax Year"),
             ("previous_employer_name", "Previous Employer"),
             ("previous_net_income", "Previous Net Income"),
             ("previous_tax_withheld", "Previous Tax Withheld"),
+            ("tax_certificate_no", "Tax Certificate No."),
             ("status", "Status"),
         ],
         "search": [
             "employee__employee_id", "employee__name", "previous_employer_name",
-            "previous_employer_npwp", "tax_certificate_no",
+            "previous_employer_npwp", "tax_certificate_no", "tax_year", "status",
         ],
         "form_fields": PreviousEmployerTaxInputForm.Meta.fields,
         "form": PreviousEmployerTaxInputForm,
@@ -512,7 +598,11 @@ ENTITY_CONFIG = {
         },
         "workflow_handler_receives_action": True,
         "workflow_locked_statuses": {"confirmed", "cancelled"},
-        "deletable": False,
+        "delete_blocker": lambda instance: (
+            "Previous Employer Income can only be deleted while it is Draft."
+            if instance.status != PreviousEmployerTaxInput.Status.DRAFT
+            else ""
+        ),
     },
     "indonesia-tax-brackets": {
         "model": IndonesiaTaxBracket,

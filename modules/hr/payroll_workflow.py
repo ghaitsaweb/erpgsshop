@@ -4,7 +4,7 @@ from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.utils import timezone
 
-from .models import PayrollDisbursement, PayrollRun, Payslip
+from .models import CompensationBenefit, PayrollDisbursement, PayrollRun, Payslip
 from .payroll_hooks import run_payroll_hook
 from .payroll_payments import prepare_payroll_disbursement, post_payroll_disbursement
 from .payroll_runs import (
@@ -15,6 +15,38 @@ from .payroll_runs import (
     start_payroll_generation,
     start_payroll_preview,
 )
+
+
+def _lock_approved_compensation(run, now):
+    """Lock every C&B snapshot paid by one approved run in one SQL update."""
+    return CompensationBenefit.objects.filter(
+        payslips__payroll_run=run,
+        payroll_locked_at__isnull=True,
+    ).update(
+        payroll_locked_at=now,
+        payroll_locked_by_run=run,
+        updated_at=now,
+    )
+
+
+def _finalize_payslips_for_approval(run, now):
+    """Finalize the approved run's payslips and lock their C&B snapshots."""
+    slips = Payslip.objects.filter(payroll_run=run)
+    if not slips.exists() or slips.exclude(
+        status__in={Payslip.Status.GENERATED, Payslip.Status.APPROVED, Payslip.Status.FINALIZED}
+    ).exists():
+        raise ValidationError("Only unchanged generated payslips can be approved.")
+    finalized = slips.filter(
+        status__in={Payslip.Status.GENERATED, Payslip.Status.APPROVED}
+    ).update(
+        status=Payslip.Status.FINALIZED,
+        locked=True,
+        approved_at=now,
+        finalized_at=now,
+        updated_at=now,
+    )
+    locked_compensations = _lock_approved_compensation(run, now)
+    return finalized, locked_compensations
 
 
 @transaction.atomic
@@ -48,12 +80,16 @@ def transition_payroll_run(record, action, actor, request=None):
     if action == "generate":
         return start_payroll_generation(run, actor)
     if action == "submit":
+        if run.status != PayrollRun.Status.GENERATED:
+            raise ValidationError("Only a generated Payroll Run can be submitted.")
         if run.generated_count == 0 or run.generated_count != run.employee_count:
             raise ValidationError("Generate every employee payslip before submission.")
-        if Payslip.objects.filter(payroll_run=run).exclude(
+        slips = Payslip.objects.filter(payroll_run=run)
+        if slips.exclude(
             status__in={Payslip.Status.GENERATED, Payslip.Status.APPROVED, Payslip.Status.FINALIZED}
         ).exists():
             raise ValidationError("Generated payslips changed before submission.")
+        slips.update(locked=True, updated_at=now)
         run.status = PayrollRun.Status.SUBMITTED
         run.approval_status = "pending"
         run.save(update_fields=["status", "approval_status", "updated_at"])
@@ -61,23 +97,27 @@ def transition_payroll_run(record, action, actor, request=None):
     if action == "approve":
         from .payroll_hooks import run_payroll_extension_hooks
 
+        if run.status != PayrollRun.Status.SUBMITTED:
+            raise ValidationError("Only a submitted Payroll Run can be approved.")
         run_payroll_extension_hooks("before_approve", run)
         result = run_payroll_hook("approve", run, actor)
         run.refresh_from_db()
         if run.status != PayrollRun.Status.SUBMITTED:
             raise ValidationError("Payroll status changed during approval.")
-        Payslip.objects.filter(payroll_run=run, status=Payslip.Status.GENERATED).update(
-            status=Payslip.Status.APPROVED,
-            approved_at=now,
-            updated_at=now,
-        )
+        finalized, locked_compensations = _finalize_payslips_for_approval(run, now)
         run.status = PayrollRun.Status.APPROVED
         run.approval_status = "approved"
         run.approved_at = now
         run.save(update_fields=["status", "approval_status", "approved_at", "updated_at"])
-        run._workflow_audit_details = result or {}
+        run._workflow_audit_details = {
+            **(result or {}),
+            "finalized_payslips": finalized,
+            "locked_compensations": locked_compensations,
+        }
         return run
     if action == "reject":
+        if run.status != PayrollRun.Status.SUBMITTED:
+            raise ValidationError("Only a submitted Payroll Run can be rejected.")
         reason = (request.POST.get("reason", "") if request is not None else "").strip()
         if not reason:
             raise ValidationError("A rejection reason is required for Payroll Runs.")
@@ -86,6 +126,7 @@ def transition_payroll_run(record, action, actor, request=None):
             status__in={Payslip.Status.GENERATED, Payslip.Status.APPROVED, Payslip.Status.FINALIZED},
         ).update(
             status=Payslip.Status.REJECTED,
+            locked=True,
             updated_at=now,
         )
         run.status = PayrollRun.Status.REJECTED
@@ -99,6 +140,8 @@ def transition_payroll_run(record, action, actor, request=None):
         release_generated_payroll_sources(run)
         return run
     if action == "finalize":
+        if run.status != PayrollRun.Status.APPROVED:
+            raise ValidationError("Only an approved Payroll Run can be finalized.")
         slips = Payslip.objects.filter(payroll_run=run)
         if not slips.exists() or slips.exclude(
             status__in={Payslip.Status.APPROVED, Payslip.Status.FINALIZED}
@@ -107,6 +150,7 @@ def transition_payroll_run(record, action, actor, request=None):
         slips.filter(status=Payslip.Status.APPROVED).update(
             status=Payslip.Status.FINALIZED, locked=True, finalized_at=now, updated_at=now
         )
+        _lock_approved_compensation(run, now)
         run.status = PayrollRun.Status.FINALIZED
         run.save(update_fields=["status", "updated_at"])
         return run

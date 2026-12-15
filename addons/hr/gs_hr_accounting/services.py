@@ -239,13 +239,15 @@ def approve_payroll_accrual(record, actor):
     gross = deductions = contributions = ZERO
     for row in grouped:
         amount = row["amount"] or ZERO
-        if amount <= 0:
+        if not amount:
             continue
         component = components.get(row["salary_component_id"])
         mapping = mappings.get(row["salary_component_id"])
         group = row["line_group"]
         employer_borne = row["is_employer_borne"]
         if group == PayslipLine.LineGroup.EARNING:
+            if amount < 0:
+                continue
             gross += amount
             debit_account_id = mapping.debit_account_id if mapping and mapping.debit_account_id else config.salary_expense_account_id
             _add_account_total(totals, debit_account_id, debit=amount)
@@ -253,9 +255,14 @@ def approve_payroll_accrual(record, actor):
             deductions += amount
             role = mapping.payable_role if mapping else _default_role(row, component)
             account_id = mapping.credit_account_id if mapping and mapping.credit_account_id else config.payable_account_id(role)
-            _add_account_total(totals, account_id, credit=amount)
-            credit_roles[account_id] = role
+            if amount > 0:
+                _add_account_total(totals, account_id, credit=amount)
+                credit_roles[account_id] = role
+            else:
+                _add_account_total(totals, account_id, debit=-amount)
         elif group == PayslipLine.LineGroup.CONTRIBUTION or employer_borne:
+            if amount < 0:
+                continue
             contributions += amount
             debit_account_id = (
                 mapping.debit_account_id if mapping and mapping.debit_account_id

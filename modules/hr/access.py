@@ -178,6 +178,7 @@ SELF_MUTABLE_ENTITIES = {
     "training-requests",
     "employee-lifecycle-tasks",
 }
+SELF_DELETABLE_ENTITIES = set()
 HR_SCOPED_ENTITIES = {
     "employees",
     "attendance",
@@ -344,6 +345,9 @@ def register_hr_access_extension(
     *,
     payroll_entities=(),
     scoped_entities=(),
+    self_service_entities=(),
+    self_mutable_entities=(),
+    self_deletable_entities=(),
     global_models=(),
     model_scope_lookups=None,
 ):
@@ -353,18 +357,37 @@ def register_hr_access_extension(
     definition = {
         "payroll_entities": frozenset(payroll_entities),
         "scoped_entities": frozenset(scoped_entities),
+        "self_service_entities": frozenset(self_service_entities),
+        "self_mutable_entities": frozenset(self_mutable_entities),
+        "self_deletable_entities": frozenset(self_deletable_entities),
         "global_models": frozenset(global_models),
         "model_scope_lookups": tuple(sorted((model_scope_lookups or {}).items())),
     }
+    if not definition["self_mutable_entities"].issubset(definition["self_service_entities"]):
+        raise ValueError("Mutable self-service entities must also be registered for self-service viewing.")
+    if not definition["self_deletable_entities"].issubset(definition["self_mutable_entities"]):
+        raise ValueError("Deletable self-service entities must also be registered as mutable.")
     existing = HR_ACCESS_EXTENSIONS.get(owner)
     if existing is not None:
         if existing != definition:
             raise ValueError(f"HR access extension '{owner}' is already registered differently.")
         return
     for other_owner, other_definition in HR_ACCESS_EXTENSIONS.items():
-        entity_overlap = (
-            definition["payroll_entities"] | definition["scoped_entities"]
-        ).intersection(other_definition["payroll_entities"] | other_definition["scoped_entities"])
+        definition_entities = set().union(
+            definition["payroll_entities"],
+            definition["scoped_entities"],
+            definition["self_service_entities"],
+            definition["self_mutable_entities"],
+            definition["self_deletable_entities"],
+        )
+        other_entities = set().union(
+            other_definition["payroll_entities"],
+            other_definition["scoped_entities"],
+            other_definition["self_service_entities"],
+            other_definition["self_mutable_entities"],
+            other_definition["self_deletable_entities"],
+        )
+        entity_overlap = definition_entities.intersection(other_entities)
         if entity_overlap:
             raise ValueError(
                 f"HR access entities already owned by '{other_owner}': {', '.join(sorted(entity_overlap))}."
@@ -376,15 +399,18 @@ def register_hr_access_extension(
             )
     scope_lookup_definitions = dict(model_scope_lookups or {})
     for model_name, lookup_definition in scope_lookup_definitions.items():
-        if lookup_definition[1] not in {"employee", "company", "company_or_global"}:
+        if lookup_definition[1] not in {"employee", "self_employee", "company", "company_or_global"}:
             raise ValueError(
-                "HR model scope lookup must use employee, company, or company_or_global scope."
+                "HR model scope lookup must use employee, self_employee, company, or company_or_global scope."
             )
         existing = HR_MODEL_SCOPE_LOOKUPS.get(model_name)
         if existing is not None and existing != lookup_definition:
             raise ValueError(f"HR model scope lookup already registered for {model_name}.")
     PAYROLL_ENTITIES.update(payroll_entities)
     HR_SCOPED_ENTITIES.update(scoped_entities)
+    SELF_SERVICE_ENTITIES.update(self_service_entities)
+    SELF_MUTABLE_ENTITIES.update(self_mutable_entities)
+    SELF_DELETABLE_ENTITIES.update(self_deletable_entities)
     HR_GLOBAL_SCOPE_MODELS.update(global_models)
     HR_MODEL_SCOPE_LOOKUPS.update(scope_lookup_definitions)
     HR_ACCESS_EXTENSIONS[owner] = definition
@@ -421,11 +447,15 @@ def can_hr_entity_action(user, entity, action):
     if groups & {HR_SUPERVISOR, CAREER_SUPERVISOR}:
         if action == "view":
             return entity in SELF_SERVICE_ENTITIES
-        return action in {"add", "change"} and entity in SELF_MUTABLE_ENTITIES
+        if action in {"add", "change"}:
+            return entity in SELF_MUTABLE_ENTITIES
+        return action == "delete" and entity in SELF_DELETABLE_ENTITIES
     if groups & {HR_USER, CAREER_USER}:
         if action == "view":
             return entity in SELF_SERVICE_ENTITIES
-        return action in {"add", "change"} and entity in SELF_MUTABLE_ENTITIES
+        if action in {"add", "change"}:
+            return entity in SELF_MUTABLE_ENTITIES
+        return action == "delete" and entity in SELF_DELETABLE_ENTITIES
     return action == "view" and entity in SELF_SERVICE_ENTITIES
 
 
@@ -587,9 +617,12 @@ def scope_hr_queryset(user, entity, queryset):
                 Q(**{f"{lookup}__isnull": True})
                 | Q(**{f"{lookup}__in": company_ids})
             )
+        scoped_employee_ids = employee_ids
+        if scope_kind == "self_employee" and not (_group_names(user) & FULL_HR_GROUPS):
+            scoped_employee_ids = Employee.objects.filter(user=user).values("pk")
         model_lookups[model._meta.model_name] = (
             lookup,
-            employee_ids if scope_kind == "employee" else company_ids,
+            scoped_employee_ids if scope_kind in {"employee", "self_employee"} else company_ids,
         )
     model_lookup = model_lookups.get(model._meta.model_name)
     if model_lookup:
@@ -640,6 +673,10 @@ def scope_hr_form(form, user, entity):
                 field.disabled = True
 
     employee_queryset = accessible_employees(user, entity=entity)
+    form_model = getattr(getattr(form, "_meta", None), "model", None)
+    form_scope = HR_MODEL_SCOPE_LOOKUPS.get(form_model._meta.model_name) if form_model else None
+    if form_scope and form_scope[1] == "self_employee" and not (_group_names(user) & FULL_HR_GROUPS):
+        employee_queryset = Employee.objects.filter(user=user)
     company_ids = _company_ids(user)
     # scale-guard: allow SG001 — form fields are fixed by schema and never grow with tenant records.
     for field in form.fields.values():

@@ -1,7 +1,17 @@
 from modules.apphub.workspaces import register_workspace_contribution
 
+from .security import HR_INDONESIA_AUTHORITY_GROUPS
+
 
 def register_hr_indonesia_workspace():
+    register_workspace_contribution(
+        "hr",
+        group_label="Employees",
+        group_icon="E",
+        items=[
+            {"label": "PTKP Change Status", "entity": "indonesia-ptkp-change-statuses"},
+        ],
+    )
     register_workspace_contribution(
         "hr",
         group_label="Payroll",
@@ -37,7 +47,11 @@ def register_hr_indonesia_workspace():
                 {"label": "Employee Tax Information", "entity": "indonesia-employee-tax-profiles"},
                 {"label": "Indonesia Payroll Tax Settings", "entity": "indonesia-payroll-tax-settings"},
                 {"label": "PTKP", "entity": "indonesia-tax-ptkp"},
-                {"label": "PTKP Harian Lepas", "entity": "indonesia-tax-ptkp-daily"},
+                {
+                    "label": "PTKP Harian Lepas",
+                    "entity": "indonesia-tax-ptkp-daily",
+                    "required_groups": HR_INDONESIA_AUTHORITY_GROUPS,
+                },
                 {"label": "Tax Bracket", "entity": "indonesia-tax-brackets"},
                 {"label": "PPH21 TER Category", "entity": "indonesia-tax-ter-rates"},
                 {"label": "SPT Type", "entity": "indonesia-tax-spt-types"},

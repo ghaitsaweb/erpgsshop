@@ -1,4 +1,10 @@
-<div class="payroll-hero"><div><p class="payroll-eyebrow">Indonesia PPh21</p><h2>Tax Information</h2><p>Immutable payroll-tax values captured when this payslip was generated.</p></div><span class="payroll-status-pill">{% if indonesia_tax_snapshot.tax_calculation_method == 'gross_up' %}Gross-Up{% else %}{{ indonesia_tax_snapshot.tax_calculation_method|title }}{% endif %}</span></div>
+<section data-payroll-panel="indonesia-tax-information">
+<div class="payroll-hero">
+  <div><p class="payroll-eyebrow">Indonesia PPh21</p><h2>Tax Information</h2><p>Immutable payroll-tax values captured when this payslip was generated.</p></div>
+  {% if indonesia_tax_snapshot %}<div class="payroll-tax-method"><span>Calculation Method</span><strong>{% if indonesia_tax_snapshot.tax_calculation_method == 'gross_up' %}Gross-Up{% else %}{{ indonesia_tax_snapshot.tax_calculation_method|title }}{% endif %}</strong></div>{% endif %}
+</div>
+{% if indonesia_tax_snapshot or indonesia_natura_snapshots %}
+{% if indonesia_tax_snapshot %}
 <div class="metric-grid">
   <article class="metric-card"><p>PTKP Status</p><strong>{{ indonesia_tax_snapshot.ptkp_status }}</strong></article>
   {% if indonesia_tax_snapshot.tax_calculation_method == 'mix' %}
@@ -19,18 +25,28 @@
     {% if indonesia_tax_snapshot.tax_calculation_method == 'nett' %}<article class="metric-card"><p>Employer-Borne Tax</p><strong>{{ object.currency }} {{ indonesia_tax_snapshot.employer_tax|floatformat:2 }}</strong></article>{% endif %}
   {% endif %}
 </div>
-{% if indonesia_natura_snapshots %}
-<h3>Natura Tax Snapshot</h3>
-<div class="metric-grid">
-  <article class="metric-card"><p>Natura Gross</p><strong>{{ object.currency }} {{ indonesia_tax_snapshot.calculation_trace.natura.gross|floatformat:2 }}</strong></article>
-  <article class="metric-card"><p>Natura Exempt</p><strong>{{ object.currency }} {{ indonesia_tax_snapshot.calculation_trace.natura.exempt|floatformat:2 }}</strong></article>
-  <article class="metric-card"><p>Natura Taxable</p><strong>{{ object.currency }} {{ indonesia_tax_snapshot.calculation_trace.natura.taxable|floatformat:2 }}</strong></article>
-</div>
-<div class="line-table-wrap"><table class="line-table"><thead><tr><th>Component</th><th>Natura Category</th><th>SPT Category</th><th>Period</th><th>Gross</th><th>Exempt</th><th>Taxable</th><th>Limit After</th></tr></thead><tbody>{% for row in indonesia_natura_snapshots %}<tr><td>{{ row.component_name }}</td><td>{{ row.natura_category_name }}</td><td>{{ row.spt_category|default:'—' }}</td><td>{{ row.get_limit_period_display|default:row.limit_period|title }}</td><td>{{ object.currency }} {{ row.gross_amount|floatformat:2 }}</td><td>{{ object.currency }} {{ row.exempt_amount|floatformat:2 }}</td><td>{{ object.currency }} {{ row.taxable_amount|floatformat:2 }}</td><td>{{ object.currency }} {{ row.limit_after|floatformat:2 }}</td></tr>{% endfor %}</tbody></table></div>
-{% if indonesia_natura_snapshots_has_more %}<p>Showing the first 100 Natura snapshot rows.</p>{% endif %}
 {% endif %}
-{% if indonesia_tax_component_breakdown %}<h3>Component Tax Treatment</h3><div class="line-table-wrap"><table class="line-table"><thead><tr><th>Component</th><th>Code</th><th>Tax Treatment</th><th>Amount</th></tr></thead><tbody>{% for row in indonesia_tax_component_breakdown %}<tr><td>{{ row.component }}</td><td>{{ row.component_code }}</td><td><span class="payroll-status-pill status-{{ row.treatment_key }}">{{ row.treatment_label }}</span></td><td>{{ object.currency }} {{ row.amount|floatformat:2 }}</td></tr>{% endfor %}</tbody></table></div>{% endif %}
-<h3>Previous Employer Snapshot</h3>
+{% if indonesia_tax_component_breakdown %}
+<section class="payroll-subsection" data-payroll-tax-components>
+<div class="payroll-subsection-head"><div><p class="payroll-eyebrow">Gross vs Gross-Up</p><h3>Component Tax Treatment</h3></div></div>
+<div class="line-table-wrap"><table class="line-table payroll-tax-table"><thead><tr><th>Component</th><th>Code</th><th>Tax Treatment</th><th class="payroll-num">Amount</th></tr></thead><tbody>{% for row in indonesia_tax_component_breakdown %}<tr><td>{{ row.component }}</td><td>{{ row.component_code }}</td><td><span class="payroll-status-pill status-{{ row.treatment_key }}">{{ row.treatment_label }}</span></td><td class="payroll-num">{{ object.currency }} {{ row.amount|floatformat:2 }}</td></tr>{% endfor %}</tbody></table></div>
+</section>
+{% endif %}
+{% if indonesia_natura_snapshots %}
+<section class="payroll-subsection" data-payroll-natura-breakdown>
+<div class="payroll-subsection-head"><div><p class="payroll-eyebrow">Benefits in kind</p><h3>Natura Breakdown</h3></div><span class="payroll-status-pill">Taxable {{ object.currency }} {{ indonesia_natura_summary.taxable|floatformat:2 }}</span></div>
+<div class="metric-grid">
+  <article class="metric-card"><p>Natura Gross</p><strong>{{ object.currency }} {{ indonesia_natura_summary.gross|floatformat:2 }}</strong></article>
+  <article class="metric-card"><p>Natura Exempt</p><strong>{{ object.currency }} {{ indonesia_natura_summary.exempt|floatformat:2 }}</strong></article>
+  <article class="metric-card"><p>Natura Taxable</p><strong>{{ object.currency }} {{ indonesia_natura_summary.taxable|floatformat:2 }}</strong></article>
+</div>
+<div class="line-table-wrap"><table class="line-table payroll-tax-table"><thead><tr><th>Component</th><th>Natura Category</th><th class="payroll-num">Gross</th><th class="payroll-num">Exempt</th><th class="payroll-num">Taxable</th><th class="payroll-num">Limit After</th><th>SPT Category</th></tr></thead><tbody>{% for row in indonesia_natura_snapshots %}<tr><td><strong>{{ row.component_name }}</strong><small>{{ row.component_code|default:'—' }}</small></td><td><strong>{{ row.natura_category_name }}</strong><small>{{ row.natura_category_code|default:'—' }} · {{ row.get_limit_period_display|default:row.limit_period|title }}</small></td><td class="payroll-num">{{ object.currency }} {{ row.gross_amount|floatformat:2 }}</td><td class="payroll-num">{{ object.currency }} {{ row.exempt_amount|floatformat:2 }}</td><td class="payroll-num"><strong>{{ object.currency }} {{ row.taxable_amount|floatformat:2 }}</strong></td><td class="payroll-num">{{ object.currency }} {{ row.limit_after|floatformat:2 }}</td><td>{{ row.spt_category|default:'—' }}</td></tr>{% endfor %}</tbody></table></div>
+{% if indonesia_natura_snapshots_has_more %}<p>Showing the first 100 Natura snapshot rows.</p>{% endif %}
+</section>
+{% endif %}
+{% if indonesia_tax_snapshot %}
+<section class="payroll-subsection" data-payroll-previous-employer>
+<div class="payroll-subsection-head"><div><p class="payroll-eyebrow">Carry-forward evidence</p><h3>Previous Employer Snapshot</h3></div></div>
 <div class="payroll-context-grid">
   <article><span>Previous Employer</span><strong>{{ indonesia_tax_snapshot.previous_employer_name|default:'—' }}</strong></article>
   <article><span>NPWP / NIK</span><strong>{{ indonesia_tax_snapshot.previous_employer_npwp|default:'—' }}</strong></article>
@@ -38,3 +54,9 @@
   <article><span>Previous Tax Withheld</span><strong>{{ object.currency }} {{ indonesia_tax_snapshot.previous_tax_withheld|floatformat:2 }}</strong></article>
   <article><span>Tax Certificate</span><strong>{{ indonesia_tax_snapshot.previous_tax_certificate_no|default:'—' }}</strong></article>
 </div>
+</section>
+{% endif %}
+{% else %}
+<div class="payroll-empty-state" role="status" data-payroll-tax-empty><strong>No Indonesia tax information for this payslip.</strong><span>Tax evidence will appear here after payroll calculation creates its immutable snapshot.</span></div>
+{% endif %}
+</section>

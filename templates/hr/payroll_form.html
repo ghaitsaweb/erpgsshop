@@ -10,6 +10,7 @@
         <a class="{% if payroll_tab == 'checklist' %}active{% endif %}" href="?tab=checklist">Checklist</a>
         <a class="{% if payroll_tab == 'preview' %}active{% endif %}" href="?tab=preview">Payroll Preview</a>
         <a class="{% if payroll_tab == 'payslips' %}active{% endif %}" href="?tab=payslips">Payslips</a>
+        <a class="{% if payroll_tab == 'approval' %}active{% endif %}" href="?tab=approval">Approval Lines</a>
       </div>
       {% if payroll_tab == 'overview' %}
         <div class="payroll-state-track" aria-label="Payroll workflow status">
@@ -66,6 +67,8 @@
           <tbody>{% for row in payroll_previews %}<tr><td>{{ row.employee }}</td><td>{{ row.basic_salary|floatformat:2 }}</td><td>{{ row.allowance_amount|floatformat:2 }}</td><td>{{ row.encashment_amount|floatformat:2 }}</td><td>{{ row.overtime_amount|floatformat:2 }}</td><td>{{ row.deduction_amount|floatformat:2 }}</td><td>{{ row.gross_amount|floatformat:2 }}</td><td>{{ row.net_amount|floatformat:2 }}</td><td><span class="status-{{ row.state }}">{{ row.get_state_display }}</span>{% if row.issue %}<br><small>{{ row.issue }}</small>{% endif %}</td></tr>{% empty %}<tr><td colspan="9">Run “Preview Payroll” after the checklist passes.</td></tr>{% endfor %}</tbody>
         </table></div>
         {% if payroll_previews_has_more %}<p>Showing the first 100 employees. Open Payroll Preview for the full list.</p>{% endif %}
+      {% elif payroll_tab == 'approval' %}
+        {% include "core/document_tabs/approval.html" %}
       {% else %}
         <div class="metric-grid">
           <article class="metric-card"><p>Generated Payslips</p><strong>{{ payroll_payslip_summary.count|default:0 }}</strong></article>
@@ -173,6 +176,6 @@
   {% elif entity == 'salary-packages' and object %}
     <section class="panel document-lines payroll-detail"><h2>Ordered Salary Components</h2><div class="line-table-wrap"><table class="line-table"><thead><tr><th>Sequence</th><th>Code</th><th>Component</th><th>Category</th><th>Computation</th></tr></thead><tbody>{% for row in salary_package_lines %}<tr><td>{{ row.sequence }}</td><td>{{ row.component.code }}</td><td>{{ row.component.name }}</td><td>{{ row.component.get_category_display }}</td><td>{{ row.component.get_computation_mode_display }}</td></tr>{% empty %}<tr><td colspan="5">No components. Add Salary Package Lines from Payroll configuration.</td></tr>{% endfor %}</tbody></table></div></section>
   {% elif entity == 'compensation-benefits' and object %}
-    <section class="panel document-lines payroll-detail"><h2>Monthly Component Snapshot</h2><div class="line-table-wrap"><table class="line-table"><thead><tr><th>Sequence</th><th>Category</th><th>Component</th><th>Amount</th></tr></thead><tbody>{% for row in compensation_lines %}<tr><td>{{ row.sequence }}</td><td>{{ row.get_category_display }}</td><td>{{ row.label }}</td><td>{{ row.amount|floatformat:2 }}</td></tr>{% empty %}<tr><td colspan="4">No detailed component snapshot; legacy summary amounts will be used.</td></tr>{% endfor %}</tbody></table></div></section>
+    <section class="panel document-lines payroll-detail"><h2>Monthly Component Snapshot</h2>{% if object.payroll_locked %}<div class="info-strip">Locked by approved Payroll Run {{ object.payroll_locked_by_run }} at {{ object.payroll_locked_at|date:'Y-m-d H:i' }}. Create a new effective-date compensation version for later changes.</div>{% endif %}<div class="line-table-wrap"><table class="line-table"><thead><tr><th>Sequence</th><th>Category</th><th>Component</th><th>Amount</th></tr></thead><tbody>{% for row in compensation_lines %}<tr><td>{{ row.sequence }}</td><td>{{ row.get_category_display }}</td><td>{{ row.label }}</td><td>{{ row.amount|floatformat:2 }}</td></tr>{% empty %}<tr><td colspan="4">No detailed component snapshot; legacy summary amounts will be used.</td></tr>{% endfor %}</tbody></table></div></section>
   {% endif %}
 {% endblock %}

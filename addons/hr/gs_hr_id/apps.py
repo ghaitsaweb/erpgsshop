@@ -1,4 +1,5 @@
 from django.apps import AppConfig
+from django.db.models.signals import post_migrate
 
 
 class GSHRIndonesiaConfig(AppConfig):
@@ -15,7 +16,10 @@ class GSHRIndonesiaConfig(AppConfig):
 
         from .entity_config import ENTITY_CONFIG
         from .employee_ui import employee_indonesia_detail_context
+        from .approval import register_hr_indonesia_approval_adapters
         from .payroll_ui import payslip_indonesia_detail_context
+        from .schedules import register_hr_indonesia_beat_schedule
+        from .security import ensure_hr_indonesia_roles
         from .services import (
             apply_indonesia_tax,
             create_indonesia_tax_snapshots,
@@ -24,15 +28,22 @@ class GSHRIndonesiaConfig(AppConfig):
         )
         from .workspace import register_hr_indonesia_workspace
 
+        register_hr_indonesia_approval_adapters()
+        register_hr_indonesia_beat_schedule()
         register_payroll_extension_hook("gs_hr_id", "pre_preview", validate_indonesia_tax_preflight)
         register_payroll_extension_hook("gs_hr_id", "calculate_batch", apply_indonesia_tax)
         register_payroll_extension_hook("gs_hr_id", "generated_batch", create_indonesia_tax_snapshots)
         register_payroll_extension_hook("gs_hr_id", "before_approve", settle_indonesia_annual_tax)
         entities = set(ENTITY_CONFIG)
+        ptkp_change_entities = {"indonesia-ptkp-change-statuses"}
+        read_only_self_service_entities = {"indonesia-tax-ptkp-daily"}
         register_hr_access_extension(
             "gs_hr_id",
-            payroll_entities=entities,
+            payroll_entities=entities - ptkp_change_entities,
             scoped_entities=entities,
+            self_service_entities=ptkp_change_entities | read_only_self_service_entities,
+            self_mutable_entities=ptkp_change_entities,
+            self_deletable_entities=ptkp_change_entities,
             global_models={
                 "taxptkp", "taxptkpdaily", "taxtercategory", "taxterrate", "indonesiataxbracket",
                 "taxfacility", "taxdocument", "taxobjectcode", "taxspttype", "taxsptcategory",
@@ -58,6 +69,7 @@ class GSHRIndonesiaConfig(AppConfig):
                 "pesangontaxbracketline": ("payslip__company_id", "company"),
                 "pesangoncalculationversion": ("payslip__company_id", "company"),
                 "pesangonoverridelog": ("payslip__company_id", "company"),
+                "ptkpchangestatus": ("employee_id", "self_employee"),
             },
         )
         register_payslip_ui_extension(
@@ -68,7 +80,6 @@ class GSHRIndonesiaConfig(AppConfig):
                     "key": "indonesia-tax",
                     "label": "Tax Information",
                     "template": "gs_hr_id/payslip_tax_information.html",
-                    "visibility_key": "indonesia_tax_snapshot",
                 },
                 {
                     "key": "annual-tax",
@@ -84,3 +95,8 @@ class GSHRIndonesiaConfig(AppConfig):
             employee_indonesia_detail_context,
         )
         register_hr_indonesia_workspace()
+        post_migrate.connect(
+            ensure_hr_indonesia_roles,
+            sender=self,
+            dispatch_uid="gs_hr_id.ensure_roles",
+        )

@@ -1,5 +1,7 @@
 """HR-owned adapters that connect domain transitions to Approval Workflow."""
 
+from types import SimpleNamespace
+
 from django.urls import reverse
 
 from modules.approval_workflow.adapters import register_approval_adapter
@@ -7,6 +9,7 @@ from modules.approval_workflow.adapters import register_approval_adapter
 from .contracts import transition_employment_contract
 from .leave_allocation_requests import transition_leave_allocation_request
 from .leave_requests import transition_leave_request
+from .payroll_workflow import transition_payroll_run
 
 
 def submit_contract_for_approval(contract, actor):
@@ -30,6 +33,27 @@ def contract_company_id(contract):
 
 def contract_decision_url(contract):
     return reverse("entity_edit", kwargs={"entity": "contracts", "pk": contract.pk})
+
+
+def _payroll_run_submit(run, actor):
+    return transition_payroll_run(run, "submit", actor)
+
+
+def _payroll_run_lifecycle(run, action, actor, reason=""):
+    request = SimpleNamespace(POST={"reason": reason}) if reason else None
+    return transition_payroll_run(run, action, actor, request=request)
+
+
+def _payroll_run_result(run, action, actor, reason=""):
+    return _payroll_run_lifecycle(run, action, actor, reason=reason)
+
+
+def _payroll_run_decision_url(run):
+    return reverse("entity_edit", kwargs={"entity": "payroll-runs", "pk": run.pk})
+
+
+def _payroll_run_is_legacy_pending(run):
+    return run.status == run.Status.SUBMITTED and run.approval_status == "pending"
 
 
 def _apply_leave_transition(request, action, actor, transition, reason=""):
@@ -132,4 +156,13 @@ def register_hr_approval_adapters():
         decision_url=lambda request: reverse(
             "entity_edit", kwargs={"entity": "leave-allocation-requests", "pk": request.pk}
         ),
+    )
+    register_approval_adapter(
+        "gsshop_hr.payrollrun",
+        submit=_payroll_run_submit,
+        lifecycle=_payroll_run_lifecycle,
+        result=_payroll_run_result,
+        company_id=lambda run: run.company_id,
+        decision_url=_payroll_run_decision_url,
+        legacy_pending=_payroll_run_is_legacy_pending,
     )

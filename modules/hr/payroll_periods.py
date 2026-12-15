@@ -1,21 +1,29 @@
-from calendar import monthrange
-from datetime import date, timedelta
+from datetime import timedelta
 
 from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.utils import timezone
 
+from .disciplinary import add_calendar_months
 from .models import PayrollPeriod, PayrollPeriodLine
 
 
+def monthly_period_bounds(date_start, date_end):
+    """Yield anchor-based monthly ranges that cover the configured dates once."""
+    index = 0
+    while True:
+        start = add_calendar_months(date_start, index)
+        if start > date_end:
+            return
+        next_start = add_calendar_months(date_start, index + 1)
+        yield start, min(next_start - timedelta(days=1), date_end)
+        index += 1
+
+
 def _monthly_ranges(period):
-    current = period.date_start
-    while current <= period.date_end:
-        natural_end = date(current.year, current.month, monthrange(current.year, current.month)[1])
-        end = min(natural_end, period.date_end)
-        reference = current if period.period_based_on == PayrollPeriod.BasedOn.START_DATE else end
-        yield reference.year, reference.month, current, end
-        current = end + timedelta(days=1)
+    for start, end in monthly_period_bounds(period.date_start, period.date_end):
+        reference = start if period.period_based_on == PayrollPeriod.BasedOn.START_DATE else end
+        yield reference.year, reference.month, start, end
 
 
 @transaction.atomic
@@ -27,23 +35,10 @@ def transition_payroll_period(record, action, actor, request=None):
         if period.status != PayrollPeriod.Status.DRAFT:
             raise ValidationError("Monthly periods can only be generated while the period is Draft.")
         expected = list(_monthly_ranges(period))
-        existing = {
-            (row.year, row.month): row
-            for row in PayrollPeriodLine.objects.select_for_update()
-            .filter(period=period)
-            .order_by("pk")
-            .iterator(chunk_size=200)
-        }
-        conflicts = [
-            f"{year:04d}-{month:02d}"
-            for year, month, start, end in expected
-            if (year, month) in existing
-            and (existing[(year, month)].date_start, existing[(year, month)].date_end) != (start, end)
-        ]
-        if conflicts:
-            raise ValidationError(
-                "Existing monthly periods have different dates: " + ", ".join(conflicts[:5])
-            )
+        # HMX regeneration replaces generated Draft children. The parent lock,
+        # Draft-only guard, transaction, and PROTECT relations keep the target
+        # exact and make a failed replacement roll back completely.
+        PayrollPeriodLine.objects.select_for_update().filter(period=period).delete()
         PayrollPeriodLine.objects.bulk_create([
             PayrollPeriodLine(
                 period=period,
@@ -54,7 +49,6 @@ def transition_payroll_period(record, action, actor, request=None):
                 status=PayrollPeriodLine.Status.DRAFT,
             )
             for year, month, start, end in expected
-            if (year, month) not in existing
         ])
         return period
     if action == "confirm":

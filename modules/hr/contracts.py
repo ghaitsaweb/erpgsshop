@@ -183,9 +183,20 @@ def _basic_salary(contract):
     return contract.base_salary or package_salary
 
 
+@transaction.atomic
 def refresh_contract_compensation(contract, actor, effective_date=None):
     """Create a traceable compensation snapshot from the effective contract terms."""
     effective_date = effective_date or contract.start_date
+    existing_snapshot = (
+        CompensationBenefit.objects.select_for_update()
+        .filter(contract=contract, effective_date=effective_date)
+        .only("pk", "payroll_locked_at")
+        .first()
+    )
+    if existing_snapshot and existing_snapshot.payroll_locked_at:
+        raise ValidationError(
+            "This compensation snapshot is locked by approved payroll; create a new effective-date version."
+        )
     allowances = list(
         ContractAllowance.objects.filter(
             contract=contract,

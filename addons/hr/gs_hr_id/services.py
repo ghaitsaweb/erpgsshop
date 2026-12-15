@@ -6,6 +6,7 @@ from django.db import transaction
 from django.db.models import Q, Sum
 from django.utils import timezone
 
+from modules.hr.access import can_hr_entity_action
 from modules.hr.models import PayrollRun, Payslip, PayslipLine, SalaryComponent
 from modules.hr.payroll_engine import money
 from modules.hr.payroll_runs import _cohort, payroll_run_dates
@@ -367,6 +368,19 @@ def _taxable_incomes(components):
     return gross_income, gross_up_income
 
 
+def _apply_nett_statutory_treatment(profile, components):
+    """Keep statutory employee deductions off THP for Nett employees."""
+    if profile.tax_calculation_method != EmployeeIndonesiaTaxProfile.TaxCalculationMethod.NETT:
+        return
+    for row in components:
+        if (
+            row["component_category"] == SalaryComponent.Category.DEDUCTION
+            and row["payslip_category"] == SalaryComponent.PayslipCategory.DEDUCTION
+            and row["contribution_category"] != SalaryComponent.ContributionCategory.NONE
+        ):
+            row["is_employer_borne"] = True
+
+
 def _tax_line(component, *, amount, line_group, category, payslip_category, trace, employer_borne=False):
     return {
         "component": component,
@@ -414,6 +428,7 @@ def apply_indonesia_tax(run, employee_ids, results):
         if profile is None:
             result["issues"].append("Indonesia tax profile is missing.")
             continue
+        _apply_nett_statutory_treatment(profile, result["components"])
         rates = rates_by_ptkp.get(profile.ptkp_id, [])
         try:
             gross_income, gross_up_income = _taxable_incomes(result["components"])
@@ -711,20 +726,28 @@ def _settle_indonesia_annual_tax_batch(
     components,
 ):
     employee_ids = list(candidate_reason)
+    final_slips = current_slips
+    final_slip_ids = [slip.pk for slip in final_slips]
     ytd_slips = list(
         Payslip.objects.filter(
             employee_id__in=employee_ids,
             company_id=run.company_id,
             period_end__year=date_end.year,
-            status__in={
-                Payslip.Status.GENERATED,
-                Payslip.Status.APPROVED,
-                Payslip.Status.FINALIZED,
-                Payslip.Status.DISBURSED,
-                Payslip.Status.CONFIRMED,
-                Payslip.Status.PAID,
-            },
-        ).select_related("employee").order_by("employee_id", "period_end", "pk")
+        )
+        .filter(
+            Q(
+                status__in={
+                    Payslip.Status.APPROVED,
+                    Payslip.Status.FINALIZED,
+                    Payslip.Status.DISBURSED,
+                    Payslip.Status.CONFIRMED,
+                    Payslip.Status.PAID,
+                }
+            )
+            | Q(pk__in=final_slip_ids)
+        )
+        .select_related("employee")
+        .order_by("employee_id", "period_end", "pk")
     )
     slips_by_employee = defaultdict(list)
     for slip in ytd_slips:
@@ -759,7 +782,6 @@ def _settle_indonesia_annual_tax_batch(
     monthly_cap = setting.biaya_jabatan_monthly_cap or Decimal("500000")
     annual_cap = setting.biaya_jabatan_annualized_cap or Decimal("6000000")
 
-    final_slips = current_slips
     existing_summaries = {
         row.employee_id: row
         for row in IndonesiaAnnualTaxSummary.objects.select_for_update().filter(
@@ -768,16 +790,6 @@ def _settle_indonesia_annual_tax_batch(
             tax_year=date_end.year,
         )
     }
-    finalized_employee_ids = {
-        employee_id
-        for employee_id, summary in existing_summaries.items()
-        if summary.status == IndonesiaAnnualTaxSummary.Status.FINALIZED
-    }
-    if finalized_employee_ids:
-        names = ", ".join(
-            slip.employee.name for slip in final_slips if slip.employee_id in finalized_employee_ids
-        )
-        raise ValidationError(f"Annual tax is already finalized for: {names}.")
     IndonesiaAnnualTaxSummary.objects.bulk_create([
         IndonesiaAnnualTaxSummary(
             employee_id=slip.employee_id,
@@ -982,6 +994,8 @@ def settle_indonesia_annual_tax(run):
     """Replace final-period TER with annual tax in bounded, transaction-safe batches."""
     if not run.final_run or not _enabled_for(run):
         return
+    if run.status != PayrollRun.Status.SUBMITTED:
+        raise ValidationError("Annual tax settlement requires a submitted Payroll Run.")
 
     date_start, date_end = payroll_run_dates(run)
     current_slips = (
@@ -1038,6 +1052,14 @@ def settle_indonesia_annual_tax(run):
 @transaction.atomic
 def transition_previous_employer_tax(record, action, actor, request=None):
     del request
+    entity = "indonesia-previous-employer-tax-inputs"
+    if (
+        not actor
+        or not actor.is_authenticated
+        or not actor.has_perm("gs_hr_id.change_previousemployertaxinput")
+        or not can_hr_entity_action(actor, entity, "change")
+    ):
+        raise ValidationError("You are not authorized to update Previous Employer Income workflow.")
     row = PreviousEmployerTaxInput.objects.select_for_update().get(pk=record.pk)
     if action == "confirm" and row.status == PreviousEmployerTaxInput.Status.DRAFT:
         row.full_clean()
@@ -1052,8 +1074,7 @@ def transition_previous_employer_tax(record, action, actor, request=None):
         row.save(update_fields=["status", "cancelled_by", "cancelled_at", "updated_at"])
     elif action == "reset" and row.status == PreviousEmployerTaxInput.Status.CANCELLED:
         row.status = PreviousEmployerTaxInput.Status.DRAFT
-        row.confirmed_at = None
-        row.save(update_fields=["status", "confirmed_at", "updated_at"])
+        row.save(update_fields=["status", "updated_at"])
     else:
         raise ValidationError("That Previous Employer Tax transition is not available.")
     return row

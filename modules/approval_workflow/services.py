@@ -680,7 +680,11 @@ def pending_approval_for(record):
 
 def execute_registered_approval_action(record, actor, *, entity, action, reason=""):
     """Run a document action through the adapter registered by its owning module."""
-    from .adapters import apply_approval_result, apply_approval_submit
+    from .adapters import (
+        apply_approval_result,
+        apply_approval_submit,
+        registered_approval_allows_legacy_pending,
+    )
 
     if action == "submit":
         instance = submit_for_approval(
@@ -695,6 +699,8 @@ def execute_registered_approval_action(record, actor, *, entity, action, reason=
 
     instance = pending_approval_for(record)
     if instance is None:
+        if not registered_approval_allows_legacy_pending(record):
+            raise ValidationError("This approval is no longer pending.")
         instance = ensure_legacy_pending_approval(record, actor, entity=entity)
     outcome = perform_approval_action(
         instance,

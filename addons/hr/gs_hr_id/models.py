@@ -7,7 +7,7 @@ from django.db import models, transaction
 from django.utils import timezone
 
 from core.models import Company, Employee, TimeStampedModel
-from modules.hr.models import PayrollPeriod, Payslip, PayslipLine, SalaryComponent
+from modules.hr.models import HRYear, PayrollPeriod, Payslip, PayslipLine, SalaryComponent
 
 
 def current_tax_year():
@@ -614,6 +614,13 @@ class TaxPTKP(TimeStampedModel):
         value = (name or "").upper().replace("/", "_").replace(" ", "_")
         return re.sub(r"[^A-Z0-9_]", "", value)
 
+    @classmethod
+    def from_db(cls, db, field_names, values):
+        instance = super().from_db(db, field_names, values)
+        if "name" in field_names:
+            instance._loaded_name = instance.name
+        return instance
+
     def clean(self):
         super().clean()
         errors = {}
@@ -628,12 +635,184 @@ class TaxPTKP(TimeStampedModel):
 
     def save(self, *args, **kwargs):
         self.name = (self.name or "").strip().upper()
-        self.code = self.format_code(self.name)
+        name_changed = (
+            not self._state.adding
+            and hasattr(self, "_loaded_name")
+            and self.name != self._loaded_name
+        )
+        if not self.code or name_changed:
+            self.code = self.format_code(self.name)
         self.full_clean()
         super().save(*args, **kwargs)
+        self._loaded_name = self.name
 
     def __str__(self):
         return self.name
+
+
+class PTKPChangeStatusSequence(TimeStampedModel):
+    company = models.ForeignKey(
+        Company,
+        on_delete=models.PROTECT,
+        related_name="indonesia_ptkp_change_sequences",
+    )
+    year = models.PositiveSmallIntegerField()
+    month = models.PositiveSmallIntegerField(
+        validators=[MinValueValidator(1), MaxValueValidator(12)]
+    )
+    next_number = models.PositiveBigIntegerField(default=1)
+
+    class Meta:
+        ordering = ["company__code", "year", "month"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["company", "year", "month"],
+                name="gs_hr_id_unique_ptkp_change_sequence",
+            ),
+        ]
+
+    def __str__(self):
+        return f"PCS/{self.company.code}/{self.year % 100:02d}/{self.month:02d} → {self.next_number}"
+
+
+class PTKPChangeStatus(TimeStampedModel):
+    class Status(models.TextChoices):
+        DRAFT = "draft", "Draft"
+        TO_APPROVE = "to_approve", "To Approve"
+        WAITING_UPDATE = "waiting_update", "Waiting Update"
+        UPDATED = "updated", "Updated"
+        REJECTED = "rejected", "Rejected"
+
+    reference = models.CharField(max_length=64, unique=True, editable=False, db_index=True)
+    hr_year = models.ForeignKey(
+        HRYear,
+        on_delete=models.PROTECT,
+        related_name="indonesia_ptkp_change_statuses",
+    )
+    employee = models.ForeignKey(
+        Employee,
+        on_delete=models.PROTECT,
+        related_name="indonesia_ptkp_change_statuses",
+    )
+    current_ptkp = models.ForeignKey(
+        TaxPTKP,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="previous_change_statuses",
+        editable=False,
+    )
+    new_ptkp = models.ForeignKey(
+        TaxPTKP,
+        on_delete=models.PROTECT,
+        related_name="requested_change_statuses",
+    )
+    company = models.ForeignKey(
+        Company,
+        on_delete=models.PROTECT,
+        related_name="indonesia_ptkp_change_statuses",
+        editable=False,
+    )
+    status = models.CharField(
+        max_length=16,
+        choices=Status.choices,
+        default=Status.DRAFT,
+        db_index=True,
+        editable=False,
+    )
+    rejection_reason = models.TextField(blank=True, editable=False)
+
+    class Meta:
+        ordering = ["-pk"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["employee", "hr_year"],
+                name="gs_hr_id_unique_employee_ptkp_change_year",
+            ),
+        ]
+        indexes = [
+            models.Index(
+                fields=["company", "status", "hr_year"],
+                name="gs_hr_id_ptkp_due_idx",
+            ),
+            models.Index(
+                fields=["employee", "status"],
+                name="gs_hr_id_ptkp_employee_idx",
+            ),
+        ]
+
+    @property
+    def department(self):
+        return self.employee.department_record if self.employee_id else None
+
+    @property
+    def job_position(self):
+        return self.employee.job_position if self.employee_id else None
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.employee_id and self.company_id and self.employee.company_id != self.company_id:
+            errors["employee"] = "Employee must belong to the selected company."
+        if self.hr_year_id and self.company_id and self.hr_year.company_id != self.company_id:
+            errors["hr_year"] = "HR Year must belong to the employee company."
+        if self.new_ptkp_id and not self.new_ptkp.active:
+            errors["new_ptkp"] = "Select an active PTKP configuration."
+        if self._state.adding and self.status != self.Status.DRAFT:
+            errors["status"] = "A PTKP Change Status must be created in Draft."
+        if errors:
+            raise ValidationError(errors)
+
+    @transaction.atomic
+    def save(self, *args, **kwargs):
+        previous = None
+        if self.pk:
+            previous = type(self).objects.filter(pk=self.pk).values(
+                "reference",
+                "hr_year_id",
+                "employee_id",
+                "current_ptkp_id",
+                "new_ptkp_id",
+                "company_id",
+                "status",
+            ).first()
+        if previous:
+            if self.reference != previous["reference"]:
+                raise ValidationError("PTKP Change Status references are immutable.")
+            if self.status != previous["status"]:
+                raise ValidationError("PTKP Change Status must use its workflow actions.")
+            locked_fields = ("hr_year_id", "employee_id", "current_ptkp_id", "new_ptkp_id", "company_id")
+            if previous["status"] != self.Status.DRAFT and any(
+                getattr(self, field_name) != previous[field_name] for field_name in locked_fields
+            ):
+                raise ValidationError("PTKP Change Status details can only be changed while Draft.")
+        if self.employee_id:
+            self.company_id = self.employee.company_id
+            profile = EmployeeIndonesiaTaxProfile.objects.filter(employee_id=self.employee_id).only("ptkp_id").first()
+            if profile is None:
+                raise ValidationError({"employee": "Configure Indonesia Tax Information for this employee first."})
+            if self._state.adding or (previous and self.employee_id != previous["employee_id"]):
+                self.current_ptkp_id = profile.ptkp_id
+        if self.hr_year_id and (
+            self._state.adding or (previous and self.hr_year_id != previous["hr_year_id"])
+        ):
+            expected_year = timezone.localdate().year + 1
+            if self.hr_year.date_start.year != expected_year:
+                raise ValidationError({"hr_year": f"HR Year must start in {expected_year}."})
+        if not self.reference:
+            from .ptkp_changes import allocate_ptkp_change_reference
+
+            self.reference = allocate_ptkp_change_reference(self.company_id)
+        self.full_clean()
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        if self.status != self.Status.DRAFT:
+            raise ValidationError("Only Draft PTKP Change Status records can be deleted.")
+        return super().delete(*args, **kwargs)
+
+    def __str__(self):
+        return self.reference or "New"
 
 
 class TaxPTKPDaily(TimeStampedModel):
@@ -1088,7 +1267,23 @@ class EmployeeIndonesiaTaxProfile(TimeStampedModel):
         return f"{self.employee} · {ptkp} · {self.get_tax_calculation_method_display()}"
 
 
+INDONESIA_TAX_SNAPSHOT_IMMUTABLE_ERROR = "Indonesia payslip tax snapshots are immutable."
+
+
+class PayslipIndonesiaTaxSnapshotQuerySet(models.QuerySet):
+    def update(self, **kwargs):
+        raise ValidationError(INDONESIA_TAX_SNAPSHOT_IMMUTABLE_ERROR)
+
+    def bulk_update(self, objs, fields, batch_size=None):
+        raise ValidationError(INDONESIA_TAX_SNAPSHOT_IMMUTABLE_ERROR)
+
+    def delete(self):
+        raise ValidationError(INDONESIA_TAX_SNAPSHOT_IMMUTABLE_ERROR)
+
+
 class PayslipIndonesiaTaxSnapshot(TimeStampedModel):
+    objects = PayslipIndonesiaTaxSnapshotQuerySet.as_manager()
+
     payslip = models.OneToOneField(
         Payslip,
         on_delete=models.PROTECT,
@@ -1125,11 +1320,11 @@ class PayslipIndonesiaTaxSnapshot(TimeStampedModel):
 
     def save(self, *args, **kwargs):
         if self.pk:
-            raise ValidationError("Indonesia payslip tax snapshots are immutable.")
+            raise ValidationError(INDONESIA_TAX_SNAPSHOT_IMMUTABLE_ERROR)
         super().save(*args, **kwargs)
 
     def delete(self, *args, **kwargs):
-        raise ValidationError("Indonesia payslip tax snapshots are immutable.")
+        raise ValidationError(INDONESIA_TAX_SNAPSHOT_IMMUTABLE_ERROR)
 
     def __str__(self):
         return f"{self.payslip} · PPh21 {self.tax_amount}"
@@ -1154,7 +1349,11 @@ class PreviousEmployerTaxInput(TimeStampedModel):
     )
     tax_year = models.PositiveSmallIntegerField(default=current_tax_year)
     previous_employer_name = models.CharField(max_length=255)
-    previous_employer_npwp = models.CharField(max_length=20, blank=True)
+    previous_employer_npwp = models.CharField(
+        max_length=64,
+        blank=True,
+        verbose_name="Previous Employer NPWP/NIK",
+    )
     previous_net_income = models.DecimalField(max_digits=18, decimal_places=2, default=0)
     previous_tax_withheld = models.DecimalField(max_digits=18, decimal_places=2, default=0)
     tax_certificate_no = models.CharField(max_length=128, blank=True)
@@ -1184,7 +1383,7 @@ class PreviousEmployerTaxInput(TimeStampedModel):
     cancelled_at = models.DateTimeField(blank=True, null=True, editable=False)
 
     class Meta:
-        ordering = ["-tax_year", "employee__name"]
+        ordering = ["-tax_year", "-id"]
         constraints = [
             models.UniqueConstraint(
                 fields=["employee", "company", "tax_year"],

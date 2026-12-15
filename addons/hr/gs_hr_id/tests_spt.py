@@ -1,6 +1,8 @@
 from datetime import date
 from decimal import Decimal
+from importlib import import_module
 
+from django.apps import apps
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
 from django.db import connection, models
@@ -253,6 +255,20 @@ class IndonesiaSPTGenerationTests(TestCase):
 
 
 class IndonesiaSPTModelTests(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        # Focused fast-schema tests bypass migrations, so exercise the same
+        # idempotent production seed helper used by migration 0005.
+        migration = import_module(
+            "addons.hr.gs_hr_id.migrations.0005_indonesia_payroll_tax_master_data"
+        )
+        migration.seed_indonesia_payroll_tax_masters(apps, _schema_editor=None)
+        cls.actor = get_user_model().objects.create_superuser(
+            username="ptkp-master-admin",
+            email="ptkp-master-admin@example.test",
+            password="safe-test-password",
+        )
+
     def test_official_payroll_tax_masters_are_seeded(self):
         self.assertEqual(TaxPTKP.objects.filter(active=True).count(), 12)
         self.assertEqual(TaxPTKPDaily.objects.filter(active=True).count(), 2)
@@ -267,6 +283,84 @@ class IndonesiaSPTModelTests(TestCase):
             ),
             {"A": 44, "B": 40, "C": 41},
         )
+
+    def test_ptkp_seed_matches_hmx_rows_exactly(self):
+        expected = {
+            ("TK_0", "TK/0", Decimal("54000000.00"), True),
+            ("TK_1", "TK/1", Decimal("58500000.00"), True),
+            ("TK_2", "TK/2", Decimal("63000000.00"), True),
+            ("TK_3", "TK/3", Decimal("67500000.00"), True),
+            ("K_0", "K/0", Decimal("58500000.00"), True),
+            ("K_1", "K/1", Decimal("63000000.00"), True),
+            ("K_2", "K/2", Decimal("67500000.00"), True),
+            ("K_3", "K/3", Decimal("72000000.00"), True),
+            ("KI_0", "K/I/0", Decimal("112500000.00"), True),
+            ("KI_1", "K/I/1", Decimal("117000000.00"), True),
+            ("KI_2", "K/I/2", Decimal("121500000.00"), True),
+            ("KI_3", "K/I/3", Decimal("126000000.00"), True),
+        }
+
+        self.assertEqual(
+            set(TaxPTKP.objects.values_list("code", "name", "amount", "active")),
+            expected,
+        )
+
+    def test_ptkp_seed_replay_is_idempotent(self):
+        before = list(
+            TaxPTKP.objects.order_by("code").values_list(
+                "pk", "code", "name", "amount", "active"
+            )
+        )
+        migration = import_module(
+            "addons.hr.gs_hr_id.migrations.0005_indonesia_payroll_tax_master_data"
+        )
+
+        migration.seed_indonesia_payroll_tax_masters(apps, _schema_editor=None)
+
+        self.assertEqual(
+            list(
+                TaxPTKP.objects.order_by("code").values_list(
+                    "pk", "code", "name", "amount", "active"
+                )
+            ),
+            before,
+        )
+
+    def test_ptkp_model_rejects_duplicate_name_and_negative_amount(self):
+        with self.assertRaises(ValidationError):
+            TaxPTKP.objects.create(name="TK/0", amount=Decimal("54000000"))
+        with self.assertRaisesMessage(ValidationError, "Amount cannot be less than zero"):
+            TaxPTKP.objects.create(name="NEGATIVE/PTKP", amount=Decimal("-1"))
+
+    def test_ptkp_model_preserves_seed_code_and_regenerates_it_after_name_change(self):
+        row = TaxPTKP.objects.create(
+            name="K/I/SEED",
+            code="KI_SEED",
+            amount=Decimal("1"),
+        )
+        self.assertEqual(row.code, "KI_SEED")
+
+        row = TaxPTKP.objects.get(pk=row.pk)
+        row.name = "K/I/RENAMED"
+        row.save()
+
+        self.assertEqual(row.code, "K_I_RENAMED")
+
+    def test_ptkp_entity_is_visible_but_cannot_be_created_or_deleted(self):
+        row = TaxPTKP.objects.get(code="TK_0")
+        self.client.force_login(self.actor)
+
+        listing = self.client.get(reverse("entity_list", args=["indonesia-tax-ptkp"]))
+        self.assertEqual(listing.status_code, 200)
+        self.assertContains(listing, "TK/0")
+
+        create = self.client.get(reverse("entity_create", args=["indonesia-tax-ptkp"]))
+        self.assertRedirects(create, reverse("entity_list", args=["indonesia-tax-ptkp"]))
+        delete = self.client.post(
+            reverse("entity_delete", args=["indonesia-tax-ptkp", row.pk])
+        )
+        self.assertRedirects(delete, reverse("entity_list", args=["indonesia-tax-ptkp"]))
+        self.assertTrue(TaxPTKP.objects.filter(pk=row.pk).exists())
 
     def test_generated_spt_version_is_read_only_in_the_entity_catalog(self):
         from .entity_config import ENTITY_CONFIG

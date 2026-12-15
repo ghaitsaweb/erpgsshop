@@ -64,12 +64,17 @@ def _initial_payroll_period(user, today):
 
 @login_required
 def previous_employer_attachment(request, pk):
+    entity = "indonesia-previous-employer-tax-inputs"
     permission = "gs_hr_id.view_previousemployertaxinput"
-    if not request.user.has_perm(permission):
+    if not request.user.has_perm(permission) or not can_hr_entity_action(
+        request.user,
+        entity,
+        "view",
+    ):
         return HttpResponse(status=403)
     queryset = scope_hr_queryset(
         request.user,
-        "indonesia-previous-employer-tax-inputs",
+        entity,
         PreviousEmployerTaxInput.objects.all(),
     )
     record = get_object_or_404(queryset, pk=pk)

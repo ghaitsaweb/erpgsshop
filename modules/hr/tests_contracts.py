@@ -200,7 +200,7 @@ class EmploymentContractWorkflowTests(TestCase):
     def test_activation_generates_compensation_snapshot_and_rendered_letter(self):
         package = SalaryPackage.objects.create(
             company=self.company,
-            code="PKG-1",
+            code="PKG_1",
             name="Standard Package",
             base_salary=Decimal("6000000.00"),
         )

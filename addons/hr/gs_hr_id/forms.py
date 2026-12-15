@@ -1,12 +1,14 @@
 from django import forms
 from django.core.exceptions import ValidationError
 from django.db.models import Q
+from django.utils import timezone
 
 from core.forms import StyledModelForm
 from core.models import Company, Employee
 from modules.hr.access import scope_hr_queryset
 from modules.hr.models import (
     EmploymentContract,
+    HRYear,
     PayrollPeriod,
     PayrollPeriodLine,
     Payslip,
@@ -18,6 +20,7 @@ from modules.organization.models import Branch
 from .bank_transfer import BANK_CHOICES
 from .models import (
     EmployeeIndonesiaTaxProfile,
+    PTKPChangeStatus,
     PayrollBankTransferSourceAccount,
     PesangonPayslip,
     PesangonSettingLine,
@@ -534,6 +537,71 @@ class EmployeeIndonesiaTaxProfileForm(StyledModelForm):
         else:
             kpp_queryset = kpp_queryset.none()
         self.fields["kpp"].queryset = kpp_queryset.order_by("name")
+
+
+class PTKPChangeStatusForm(StyledModelForm):
+    current_ptkp = forms.ModelChoiceField(
+        queryset=TaxPTKP.objects.none(),
+        required=False,
+        disabled=True,
+        label="PTKP Status",
+    )
+
+    class Meta:
+        model = PTKPChangeStatus
+        fields = ["hr_year", "employee", "new_ptkp"]
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        next_year = timezone.localdate().year + 1
+        self.fields["hr_year"].queryset = HRYear.objects.filter(
+            active=True,
+            date_start__year=next_year,
+        ).order_by("company__name", "date_start", "pk")
+        self.fields["employee"].queryset = Employee.objects.filter(
+            status=Employee.Status.ACTIVE,
+            indonesia_tax_profile__isnull=False,
+        ).order_by("name", "pk")
+        self.fields["current_ptkp"].queryset = TaxPTKP.objects.order_by("name")
+        self.fields["new_ptkp"].queryset = TaxPTKP.objects.filter(active=True).order_by("name")
+        self.order_fields(["hr_year", "employee", "current_ptkp", "new_ptkp"])
+
+        employee_id = self.instance.employee_id if self.instance.pk else None
+        if self.instance.pk:
+            self.fields["current_ptkp"].initial = self.instance.current_ptkp_id
+            self.fields["hr_year"].queryset = self.fields["hr_year"].queryset.filter(
+                company_id=self.instance.employee.company_id
+            )
+        elif self.is_bound:
+            raw_employee_id = self.data.get(self.add_prefix("employee"))
+            employee_id = int(raw_employee_id) if raw_employee_id and str(raw_employee_id).isdecimal() else None
+        else:
+            initial_employee = self.initial.get("employee")
+            employee_id = getattr(initial_employee, "pk", initial_employee)
+        if employee_id and not self.instance.pk:
+            profile = EmployeeIndonesiaTaxProfile.objects.select_related("employee").filter(
+                employee_id=employee_id
+            ).only(
+                "ptkp_id",
+                "employee__company_id",
+            ).first()
+            if profile:
+                self.fields["current_ptkp"].initial = profile.ptkp_id
+                self.fields["hr_year"].queryset = self.fields["hr_year"].queryset.filter(
+                    company_id=profile.employee.company_id
+                )
+
+    def clean(self):
+        cleaned = super().clean()
+        employee = cleaned.get("employee")
+        hr_year = cleaned.get("hr_year")
+        if employee and hr_year and employee.company_id != hr_year.company_id:
+            self.add_error("hr_year", "HR Year must belong to the employee company.")
+        if hr_year and hr_year.date_start.year != timezone.localdate().year + 1:
+            self.add_error("hr_year", f"HR Year must start in {timezone.localdate().year + 1}.")
+        if employee and not EmployeeIndonesiaTaxProfile.objects.filter(employee=employee).exists():
+            self.add_error("employee", "Configure Indonesia Tax Information for this employee first.")
+        return cleaned
 
 
 class TaxTERRateForm(StyledModelForm):

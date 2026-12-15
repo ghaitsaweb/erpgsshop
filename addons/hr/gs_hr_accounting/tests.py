@@ -210,7 +210,7 @@ class PayrollParityFlowTests(TestCase):
         self.run.refresh_from_db()
         payslip.refresh_from_db()
         self.assertEqual(self.run.status, PayrollRun.Status.APPROVED)
-        self.assertEqual(payslip.status, Payslip.Status.APPROVED)
+        self.assertEqual(payslip.status, Payslip.Status.FINALIZED)
         event = PayrollAccountingEvent.objects.get(
             payroll_run=self.run,
             event_type=PayrollAccountingEvent.EventType.ACCRUAL,
@@ -402,3 +402,54 @@ class PayrollParityFlowTests(TestCase):
         self.assertEqual(bridge.status, AccountingIntegrationEvent.Status.POSTED)
         self.assertEqual(event.payload["lines"], retained_lines)
         self.assertEqual(self.run.status, PayrollRun.Status.DISBURSED)
+
+    def test_signed_tax_refund_reverses_tax_payable_and_balances_accrual(self):
+        """Test Case: AUTO-GS-HR-ACCOUNTING-001 | signed tax refund remains balanced."""
+        payslip = self._generate()
+        refund_component = SalaryComponent.objects.create(
+            company=self.company,
+            code="PPH21_FINAL_CORRECTION",
+            name="PPh21 Final Correction",
+            component_type=SalaryComponent.ComponentType.DEDUCTION,
+            category=SalaryComponent.Category.TAX,
+            payslip_category=SalaryComponent.PayslipCategory.DEDUCTION,
+            source_type=SalaryComponent.SourceType.SYSTEM_CALCULATED,
+            computation_mode=SalaryComponent.ComputationMode.PAYROLL_RUN,
+        )
+        PayslipLine.objects.create(
+            payslip=payslip,
+            employee=self.employee,
+            salary_component=refund_component,
+            sequence=9020,
+            component_code=refund_component.code,
+            name=refund_component.name,
+            line_group=PayslipLine.LineGroup.TAX,
+            component_category=SalaryComponent.Category.TAX,
+            payslip_category=SalaryComponent.PayslipCategory.DEDUCTION,
+            source_model="tests.annual_tax_summary",
+            source_id=payslip.pk,
+            amount=Decimal("-50"),
+        )
+        payslip.deductions = Decimal("50")
+        payslip.save(update_fields=["deductions", "net_salary", "updated_at"])
+        self.run.deduction_amount = Decimal("50")
+        self.run.net_amount = Decimal("950")
+        self.run.save(update_fields=["deduction_amount", "net_amount", "updated_at"])
+
+        transition_payroll_run(self.run, "submit", self.actor)
+        transition_payroll_run(self.run, "approve", self.actor)
+
+        event = PayrollAccountingEvent.objects.get(
+            payroll_run=self.run,
+            event_type=PayrollAccountingEvent.EventType.ACCRUAL,
+        )
+        lines = {row["account_id"]: row for row in event.payload["lines"]}
+        self.assertEqual(lines[self.tax_payable.pk]["debit"], "50.00")
+        self.assertEqual(lines[self.tax_payable.pk]["credit"], "0.00")
+        self.assertEqual(
+            PayrollLiability.objects.get(
+                payroll_run=self.run,
+                account=self.salary_payable,
+            ).original_amount,
+            Decimal("950"),
+        )

@@ -5587,6 +5587,15 @@ class CompensationBenefit(TimeStampedModel):
     deduction_amount = models.DecimalField(max_digits=18, decimal_places=2, default=0)
     status = models.CharField(max_length=16, choices=ApprovalStatus.choices, default=ApprovalStatus.DRAFT)
     approver = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, blank=True, null=True, related_name="compensation_approvals")
+    payroll_locked_at = models.DateTimeField(blank=True, null=True, editable=False)
+    payroll_locked_by_run = models.ForeignKey(
+        PayrollRun,
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="locked_compensation_snapshots",
+        editable=False,
+    )
     notes = models.TextField(blank=True)
 
     class Meta:
@@ -5613,6 +5622,43 @@ class CompensationBenefit(TimeStampedModel):
     @property
     def total_compensation(self):
         return self.basic_salary + self.allowance_amount - self.deduction_amount
+
+    @property
+    def payroll_locked(self):
+        return self.payroll_locked_at is not None
+
+    def save(self, *args, **kwargs):
+        if self.pk:
+            previous = type(self).objects.filter(pk=self.pk).values(
+                "employee_id",
+                "contract_id",
+                "effective_date",
+                "basic_salary",
+                "allowance_amount",
+                "deduction_amount",
+                "status",
+                "payroll_locked_at",
+            ).first()
+            immutable_fields = (
+                "employee_id",
+                "contract_id",
+                "effective_date",
+                "basic_salary",
+                "allowance_amount",
+                "deduction_amount",
+                "status",
+            )
+            if previous and previous["payroll_locked_at"] and any(
+                getattr(self, field_name) != previous[field_name]
+                for field_name in immutable_fields
+            ):
+                raise ValidationError("A compensation snapshot locked by approved payroll is immutable.")
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        if self.payroll_locked_at:
+            raise ValidationError("A compensation snapshot locked by approved payroll cannot be deleted.")
+        return super().delete(*args, **kwargs)
 
     def __str__(self):
         return f"{self.employee} - {self.effective_date}"
@@ -5643,6 +5689,21 @@ class CompensationBenefitLine(TimeStampedModel):
     class Meta:
         ordering = ["sequence", "pk"]
         indexes = [models.Index(fields=["benefit", "sequence"], name="hr_comp_benefit_line_idx")]
+
+    def _assert_payroll_unlocked(self):
+        if self.benefit_id and CompensationBenefit.objects.filter(
+            pk=self.benefit_id,
+            payroll_locked_at__isnull=False,
+        ).exists():
+            raise ValidationError("Compensation lines locked by approved payroll are immutable.")
+
+    def save(self, *args, **kwargs):
+        self._assert_payroll_unlocked()
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        self._assert_payroll_unlocked()
+        return super().delete(*args, **kwargs)
 
     def __str__(self):
         return f"{self.benefit} · {self.label}"

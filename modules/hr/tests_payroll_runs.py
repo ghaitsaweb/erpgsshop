@@ -1,5 +1,7 @@
 from datetime import timedelta
 from decimal import Decimal
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Group
@@ -21,6 +23,7 @@ from .models import (
     BonusPayslip,
     BonusPayslipLine,
     CompensationBenefit,
+    CompensationBenefitLine,
     ContractType,
     EmploymentContract,
     LeaveRequest,
@@ -37,6 +40,7 @@ from .models import (
     PayrollDisbursementLine,
     Payslip,
 )
+from .contracts import refresh_contract_compensation
 from .payroll_payments import (
     mark_payroll_disbursement_failed,
     prepare_payroll_disbursement,
@@ -152,6 +156,138 @@ class PayrollRunChecklistTests(TestCase):
         post_generated_payroll_accrual(self.run, self.manager)
         self.run.refresh_from_db()
         return payable_account, bank_account
+
+    def _approval_ready_run(self, suffix, employee_count):
+        run = PayrollRun.objects.create(
+            company=self.company,
+            period=self.period,
+            number=f"RUN-APPROVAL-{suffix}",
+            status=PayrollRun.Status.GENERATED,
+            employee_count=employee_count,
+            generated_count=employee_count,
+        )
+        compensations = []
+        payslips = []
+        for index in range(employee_count):
+            employee = self._employee(f"APP-{suffix}-{index}")
+            compensation = CompensationBenefit.objects.get(employee=employee)
+            CompensationBenefitLine.objects.create(
+                benefit=compensation,
+                category=CompensationBenefitLine.Category.BASIC,
+                label="Basic salary",
+                amount=compensation.basic_salary,
+                sequence=10,
+            )
+            payslip = Payslip.objects.create(
+                employee=employee,
+                contract=compensation.contract,
+                payroll_run=run,
+                compensation=compensation,
+                number=f"PS-APPROVAL-{suffix}-{index}",
+                period_start=self.period.date_start,
+                period_end=self.period.date_end,
+                basic_salary=compensation.basic_salary,
+                status=Payslip.Status.GENERATED,
+            )
+            compensations.append(compensation)
+            payslips.append(payslip)
+        return run, compensations, payslips
+
+    def _approve_run_without_optional_addons(self, run):
+        with (
+            patch("modules.hr.payroll_hooks.run_payroll_extension_hooks"),
+            patch("modules.hr.payroll_workflow.run_payroll_hook", return_value={}),
+        ):
+            return transition_payroll_run(run, "approve", self.manager)
+
+    def test_submit_locks_payslip_and_approval_finalizes_payslip_and_compensation(self):
+        run, compensations, payslips = self._approval_ready_run("LIFECYCLE", 1)
+
+        transition_payroll_run(run, "submit", self.manager)
+        payslips[0].refresh_from_db()
+        compensations[0].refresh_from_db()
+        self.assertEqual(payslips[0].status, Payslip.Status.GENERATED)
+        self.assertTrue(payslips[0].locked)
+        self.assertIsNone(compensations[0].payroll_locked_at)
+
+        self._approve_run_without_optional_addons(run)
+        run.refresh_from_db()
+        payslips[0].refresh_from_db()
+        compensations[0].refresh_from_db()
+        self.assertEqual(run.status, PayrollRun.Status.APPROVED)
+        self.assertEqual(payslips[0].status, Payslip.Status.FINALIZED)
+        self.assertTrue(payslips[0].locked)
+        self.assertIsNotNone(payslips[0].approved_at)
+        self.assertIsNotNone(payslips[0].finalized_at)
+        self.assertIsNotNone(compensations[0].payroll_locked_at)
+        self.assertEqual(compensations[0].payroll_locked_by_run, run)
+
+        transition_payroll_run(run, "finalize", self.manager)
+        run.refresh_from_db()
+        self.assertEqual(run.status, PayrollRun.Status.FINALIZED)
+
+    def test_rejection_keeps_compensation_unlocked_and_payslip_terminal(self):
+        run, compensations, payslips = self._approval_ready_run("REJECT", 1)
+        transition_payroll_run(run, "submit", self.manager)
+
+        transition_payroll_run(
+            run,
+            "reject",
+            self.manager,
+            request=SimpleNamespace(POST={"reason": "Incorrect payroll population"}),
+        )
+
+        run.refresh_from_db()
+        payslips[0].refresh_from_db()
+        compensations[0].refresh_from_db()
+        self.assertEqual(run.status, PayrollRun.Status.REJECTED)
+        self.assertEqual(payslips[0].status, Payslip.Status.REJECTED)
+        self.assertTrue(payslips[0].locked)
+        self.assertIsNone(compensations[0].payroll_locked_at)
+
+    def test_payroll_locked_compensation_rejects_snapshot_and_line_rewrites(self):
+        run, compensations, _payslips = self._approval_ready_run("IMMUTABLE", 1)
+        transition_payroll_run(run, "submit", self.manager)
+        self._approve_run_without_optional_addons(run)
+        compensation = compensations[0]
+        compensation.refresh_from_db()
+        line = compensation.component_lines.get()
+
+        compensation.basic_salary += Decimal("1")
+        with self.assertRaisesMessage(ValidationError, "immutable"):
+            compensation.save()
+        line.amount += Decimal("1")
+        with self.assertRaisesMessage(ValidationError, "immutable"):
+            line.save()
+        with self.assertRaisesMessage(ValidationError, "cannot be deleted"):
+            compensation.delete()
+        with self.assertRaisesMessage(ValidationError, "create a new effective-date version"):
+            refresh_contract_compensation(
+                compensation.contract,
+                self.manager,
+                effective_date=compensation.effective_date,
+            )
+
+    def test_approval_query_count_does_not_grow_with_payslip_count(self):
+        small, _small_compensations, _small_payslips = self._approval_ready_run("SMALL", 2)
+        large, _large_compensations, _large_payslips = self._approval_ready_run("LARGE", 12)
+        transition_payroll_run(small, "submit", self.manager)
+        transition_payroll_run(large, "submit", self.manager)
+
+        with (
+            patch("modules.hr.payroll_hooks.run_payroll_extension_hooks"),
+            patch("modules.hr.payroll_workflow.run_payroll_hook", return_value={}),
+            CaptureQueriesContext(connection) as small_queries,
+        ):
+            transition_payroll_run(small, "approve", self.manager)
+        with (
+            patch("modules.hr.payroll_hooks.run_payroll_extension_hooks"),
+            patch("modules.hr.payroll_workflow.run_payroll_hook", return_value={}),
+            CaptureQueriesContext(connection) as large_queries,
+        ):
+            transition_payroll_run(large, "approve", self.manager)
+
+        self.assertEqual(len(small_queries), len(large_queries))
 
     def test_checklist_scopes_company_and_promotes_only_when_clear(self):
         self._employee(1)

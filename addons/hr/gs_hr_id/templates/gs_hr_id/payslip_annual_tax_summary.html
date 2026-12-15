@@ -1,25 +1,39 @@
-<div class="payroll-hero"><div><p class="payroll-eyebrow">Tax Year {{ indonesia_tax_summary.tax_year }}</p><h2>Annual Tax Summary</h2><p>YTD as of {{ indonesia_tax_summary.current_month_name }}.</p></div>{% if indonesia_tax_summary.is_final %}<span class="payroll-status-pill status-finalized">Final Tax Period</span>{% else %}<span class="payroll-status-pill status-generated">Regular TER</span>{% endif %}</div>
+<section data-payroll-panel="indonesia-annual-tax-summary">
+<div class="payroll-hero"><div><p class="payroll-eyebrow">Tax Year {{ indonesia_tax_summary.tax_year }}</p><h2>Annual Tax Summary</h2><p>YTD as of {{ indonesia_tax_summary.current_month_name }}.</p></div><div class="payroll-status-group">{% if indonesia_tax_summary.is_final %}<span class="payroll-status-pill status-finalized">Final Tax Period</span>{% else %}<span class="payroll-status-pill status-generated">Regular TER</span>{% endif %}{% if indonesia_tax_summary.final_reason_label %}<span class="payroll-status-pill">{{ indonesia_tax_summary.final_reason_label }}</span>{% endif %}</div></div>
 {% if indonesia_tax_summary.is_final and indonesia_tax_summary.summary %}
   {% with summary=indonesia_tax_summary.summary %}
-    <div class="line-table-wrap"><table class="line-table"><thead><tr><th>Annual Equalization Statement</th><th>Amount</th></tr></thead><tbody>
-      <tr><td>Gross Income (YTD)</td><td>{{ object.currency }} {{ summary.gross_total|floatformat:2 }}</td></tr>
-      <tr><td>Less: Occupational Expense (5%, capped monthly)</td><td>− {{ object.currency }} {{ summary.occupational_expense_total|floatformat:2 }}</td></tr>
-      <tr><td>Less: Deductible Contributions (employee JHT &amp; JP)</td><td>− {{ object.currency }} {{ summary.deductible_contribution_total|floatformat:2 }}</td></tr>
-      <tr><td>Less: PTKP ({{ summary.ptkp_status_snapshot }} · {{ summary.months_count }}/12)</td><td>− {{ object.currency }} {{ summary.ptkp_amount_snapshot|floatformat:2 }}</td></tr>
-      <tr><td><strong>Taxable Income (PKP)</strong></td><td><strong>{{ object.currency }} {{ summary.pkp_amount|floatformat:2 }}</strong></td></tr>
-      <tr><td>Annual Tax Due (Pasal 17)</td><td>{{ object.currency }} {{ summary.final_tax_due|floatformat:2 }}</td></tr>
-      <tr><td>Tax Withheld Prior Months</td><td>{{ object.currency }} {{ summary.current_tax_paid_before_final|floatformat:2 }}</td></tr>
-      <tr><td><strong>Settlement ({% if summary.final_period_tax_correction < 0 %}overpayment refunded{% else %}additional withholding{% endif %})</strong></td><td><strong>{{ object.currency }} {{ summary.final_period_tax_correction|floatformat:2 }}</strong></td></tr>
+    <div class="line-table-wrap" data-payroll-equalization><table class="line-table payroll-tax-table"><thead><tr><th>Annual Equalization Statement</th><th class="payroll-num">Amount</th></tr></thead><tbody>
+      <tr><td>Gross Income (YTD)</td><td class="payroll-num">{{ object.currency }} {{ summary.gross_total|floatformat:2 }}</td></tr>
+      <tr><td>Less: Occupational Expense (5%, capped monthly)</td><td class="payroll-num">− {{ object.currency }} {{ summary.occupational_expense_total|floatformat:2 }}</td></tr>
+      <tr><td>Less: Deductible Contributions (employee JHT &amp; JP)</td><td class="payroll-num">− {{ object.currency }} {{ summary.deductible_contribution_total|floatformat:2 }}</td></tr>
+      <tr><td>Less: PTKP ({{ summary.ptkp_status_snapshot }} · {{ summary.months_count }}/12)</td><td class="payroll-num">− {{ object.currency }} {{ summary.ptkp_amount_snapshot|floatformat:2 }}</td></tr>
+      <tr><td><strong>Taxable Income (PKP)</strong></td><td class="payroll-num"><strong>{{ object.currency }} {{ summary.pkp_amount|floatformat:2 }}</strong></td></tr>
+      <tr><td>Annual Tax Due (Pasal 17)</td><td class="payroll-num">{{ object.currency }} {{ summary.final_tax_due|floatformat:2 }}</td></tr>
+      <tr><td>Tax Withheld Prior Months</td><td class="payroll-num">{{ object.currency }} {{ summary.current_tax_paid_before_final|floatformat:2 }}</td></tr>
+      <tr><td><strong>Settlement ({% if summary.final_period_tax_correction < 0 %}overpayment refunded{% else %}additional withholding{% endif %})</strong></td><td class="payroll-num"><strong>{{ object.currency }} {{ summary.final_period_tax_correction|floatformat:2 }}</strong></td></tr>
     </tbody></table></div>
     <div class="info-strip">Net fiscal income: {{ object.currency }} {{ summary.net_fiscal_income|floatformat:2 }} · Previous employer income: {{ object.currency }} {{ summary.previous_employer_net_income|floatformat:2 }} · Previous employer tax: {{ object.currency }} {{ summary.previous_employer_tax_withheld|floatformat:2 }}{% if summary.tax_overpayment %} · Refund: {{ object.currency }} {{ summary.tax_overpayment|floatformat:2 }}{% endif %}</div>
+    <section class="payroll-subsection" data-payroll-annual-breakdown>
+      <div class="payroll-subsection-head"><div><p class="payroll-eyebrow">Settlement evidence</p><h3>Annual Tax Computation Breakdown</h3></div><span class="payroll-status-pill status-{{ summary.status }}">State: {{ summary.get_status_display }}</span></div>
+      <div class="payroll-context-grid">
+        <article><span>Previous Employer Net Income</span><strong>{{ object.currency }} {{ summary.previous_employer_net_income|floatformat:2 }}</strong></article>
+        <article><span>Previous Employer Tax Withheld</span><strong>{{ object.currency }} {{ summary.previous_employer_tax_withheld|floatformat:2 }}</strong></article>
+        <article><span>Tax Withheld Prior Months</span><strong>{{ object.currency }} {{ summary.current_tax_paid_before_final|floatformat:2 }}</strong></article>
+        <article><span>Final Period Correction / Settlement</span><strong>{{ object.currency }} {{ summary.final_period_tax_correction|floatformat:2 }}</strong></article>
+      </div>
+    </section>
   {% endwith %}
 {% else %}
   <div class="metric-grid">
     <article class="metric-card"><p>Accumulated Gross (YTD)</p><strong>{{ object.currency }} {{ indonesia_tax_summary.ytd_gross|floatformat:2 }}</strong></article>
     <article class="metric-card"><p>Total PPh21 TER Withheld</p><strong>{{ object.currency }} {{ indonesia_tax_summary.ytd_tax|floatformat:2 }}</strong></article>
-    <article class="metric-card"><p>Tax Profile (PTKP)</p><strong>{{ indonesia_tax_snapshot.ptkp_status }}</strong></article>
+    <article class="metric-card"><p>Tax Profile (PTKP)</p><strong>{{ indonesia_tax_summary.ptkp_status|default:'—' }}</strong><small>Annual PTKP: {{ object.currency }} {{ indonesia_tax_summary.ptkp_amount|floatformat:2 }}</small></article>
     <article class="metric-card"><p>Period Status</p><strong>Month {{ indonesia_tax_summary.current_month }} of 12</strong></article>
   </div>
 {% endif %}
-<h3>Monthly Tax Progression (Jan to {{ indonesia_tax_summary.current_month_name }})</h3>
-<div class="line-table-wrap"><table class="line-table"><thead><tr><th>Month</th><th>Payslip Ref</th><th>Gross Income</th><th>Tax Withheld</th><th>Note / Status</th></tr></thead><tbody>{% for row in indonesia_tax_summary.monthly_slips %}<tr{% if row.is_current %} class="selected-row"{% endif %}><td>{{ row.month_name }}{% if row.is_current %} · Current{% endif %}</td><td>{{ row.number }}</td><td>{{ object.currency }} {{ row.gross|floatformat:2 }}</td><td>{{ object.currency }} {{ row.tax|floatformat:2 }}</td><td>{% if row.is_final %}<span class="payroll-status-pill status-finalized">Final Computation</span>{% else %}Regular TER{% endif %}</td></tr>{% empty %}<tr><td colspan="5">No payslip history found for this tax year up to this month.</td></tr>{% endfor %}</tbody></table></div>
+<section class="payroll-subsection" data-payroll-monthly-progression>
+<div class="payroll-subsection-head"><div><p class="payroll-eyebrow">Year to date</p><h3>Monthly Tax Progression (Jan to {{ indonesia_tax_summary.current_month_name }})</h3></div></div>
+<div class="line-table-wrap"><table class="line-table payroll-tax-table"><thead><tr><th>Month</th><th>Payslip Ref</th><th class="payroll-num">Gross Income</th><th class="payroll-num">Tax Withheld</th><th>Note / Status</th></tr></thead><tbody>{% for row in indonesia_tax_summary.monthly_slips %}<tr{% if row.is_current %} class="selected-row"{% endif %}><td>{{ row.month_name }}{% if row.is_current %} · Current{% endif %}</td><td>{{ row.number }}</td><td class="payroll-num">{{ object.currency }} {{ row.gross|floatformat:2 }}</td><td class="payroll-num">{{ object.currency }} {{ row.tax|floatformat:2 }}</td><td>{% if row.is_final %}<span class="payroll-status-pill status-finalized">Final Computation</span>{% else %}Regular TER{% endif %}</td></tr>{% empty %}<tr><td colspan="5" class="empty">No payslip history found for this tax year up to this month.</td></tr>{% endfor %}</tbody></table></div>
+{% if indonesia_tax_summary.monthly_slips_has_more %}<p class="info-strip">Showing the first 100 payslips in this tax-year progression. YTD totals include all eligible payslips.</p>{% endif %}
+</section>
+</section>

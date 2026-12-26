@@ -192,6 +192,7 @@ from modules.hr.change_requests import (
     transition_employee_change_request,
 )
 from modules.hr.career_transitions import transition_career_request
+from modules.hr.recruitment import transition_candidate_stage
 from modules.hr.forms import (
     CareerTransitionRequestForm,
     EmployeeChangeRequestForm,

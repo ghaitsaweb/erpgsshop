@@ -59,6 +59,8 @@ The Compose stack contains `web`, `db`, `redis`, and `worker` services. Database
 
 The ERP serves native Django models and routes. Applications integrate through documented registries and extension points so modules remain independently installable and maintainable.
 
+The payroll parity layer follows HMX master-data behavior for Salary Package and Salary Component company changes: an unused master can be reassigned, while a master referenced by a contract, payslip, compensation line, or severance payslip line is protected and must be duplicated instead.
+
 ## Add-on development
 
 New modules can be discovered without editing the built-in catalog. Create

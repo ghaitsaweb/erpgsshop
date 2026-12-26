@@ -4,6 +4,7 @@ from datetime import timedelta
 import re
 import uuid
 
+from django.apps import apps
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.core.validators import MaxValueValidator, MinValueValidator
@@ -11,6 +12,41 @@ from django.db import models, transaction
 from django.utils import timezone
 
 from core.models import Company, Employee, TimeStampedModel
+
+
+_SALARY_COMPONENT_REFERENCES = (
+    ("gsshop_hr", "CompensationBenefitLine", "component_id"),
+    ("gsshop_hr", "PayslipLine", "salary_component_id"),
+    ("gs_hr_id", "PesangonPayslipLine", "salary_component_id"),
+)
+
+_SALARY_PACKAGE_REFERENCES = (
+    ("gsshop_hr", "EmploymentContract", "salary_package_id"),
+    ("gsshop_hr", "EmploymentContract", "pesangon_package_id"),
+    ("gsshop_hr", "Payslip", "salary_package_id"),
+)
+
+
+def _reference_model_if_used(references, record_id):
+    """Return the first transaction model that references one exact master row."""
+    for app_label, model_name, field_name in references:
+        try:
+            model = apps.get_model(app_label, model_name)
+        except LookupError:
+            continue
+        try:
+            model._meta.get_field(field_name)
+        except LookupError:
+            if not field_name.endswith("_id"):
+                continue
+            try:
+                model._meta.get_field(field_name[:-3])
+            except LookupError:
+                continue
+        # scale-guard: allow SG001 — fixed references use one bounded exists query each.
+        if model._base_manager.filter(**{field_name: record_id}).exists():
+            return model
+    return None
 
 
 def current_year():
@@ -1258,6 +1294,19 @@ class Candidate(TimeStampedModel):
 
     class Meta:
         ordering = ["-created_at"]
+
+    def save(self, *args, **kwargs):
+        if self.pk:
+            previous_status = type(self).objects.filter(pk=self.pk).values_list("status", flat=True).first()
+            if (
+                previous_status is not None
+                and previous_status != self.status
+                and not getattr(self, "_candidate_status_transition", False)
+            ):
+                raise ValidationError(
+                    {"status": "Use a recruitment stage action to move a candidate through the pipeline."}
+                )
+        return super().save(*args, **kwargs)
 
     def __str__(self):
         return f"{self.name} · {self.job_title}"
@@ -4441,6 +4490,16 @@ class SalaryComponent(TimeStampedModel):
         if errors:
             raise ValidationError(errors)
 
+    def _check_company_change_guard(self):
+        reference_model = _reference_model_if_used(_SALARY_COMPONENT_REFERENCES, self.pk)
+        if reference_model is not None:
+            raise ValidationError({
+                "company": (
+                    "Salary component company cannot be changed because it is already used in "
+                    f"{reference_model._meta.verbose_name}. Duplicate the component instead."
+                )
+            })
+
     @transaction.atomic
     def save(self, *args, **kwargs):
         normalized = (self.code or "").strip().upper().replace(" ", "_")
@@ -4472,6 +4531,8 @@ class SalaryComponent(TimeStampedModel):
                 "formula",
                 "advanced_script",
             }
+            if original and original["company_id"] != self.company_id:
+                self._check_company_change_guard()
             if original and original["is_system_managed"] and any(
                 original[field_name] != getattr(self, field_name)
                 for field_name in protected_fields
@@ -7383,7 +7444,14 @@ class SalaryPackage(TimeStampedModel):
         if self.pk:
             original_company_id = type(self).objects.filter(pk=self.pk).values_list("company_id", flat=True).first()
             if original_company_id is not None and original_company_id != self.company_id:
-                raise ValidationError({"company": "Salary package company cannot be changed after creation."})
+                reference_model = _reference_model_if_used(_SALARY_PACKAGE_REFERENCES, self.pk)
+                if reference_model is not None:
+                    raise ValidationError({
+                        "company": (
+                            "Salary package company cannot be changed because it is already used in "
+                            f"{reference_model._meta.verbose_name}. Duplicate the package instead."
+                        )
+                    })
         self.code = normalized
         self.full_clean()
         super().save(*args, **kwargs)

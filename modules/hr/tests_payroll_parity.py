@@ -11,6 +11,7 @@ from core.models import Company, Employee
 
 from .models import (
     EmployeeCategory,
+    EmploymentContract,
     PayrollPeriod,
     PayrollPeriodLine,
     PayrollReportTemplate,
@@ -443,19 +444,80 @@ class PayrollConfigurationParityTests(TestCase):
         )
         valid_line.full_clean()
 
-    def test_salary_package_company_is_immutable_after_creation(self):
+    def test_salary_package_company_can_change_before_transaction_use(self):
         package = SalaryPackage.objects.create(
             company=self.company,
-            code="IMMUTABLE",
-            name="Immutable Company Package",
+            code="REASSIGNABLE",
+            name="Reassignable Company Package",
         )
 
         package.company = self.other_company
-        with self.assertRaises(ValidationError):
+        package.save()
+
+        package.refresh_from_db()
+        self.assertEqual(package.company, self.other_company)
+
+    def test_salary_package_company_cannot_change_after_contract_use(self):
+        package = SalaryPackage.objects.create(
+            company=self.company,
+            code="CONTRACT_PACKAGE",
+            name="Contract Package",
+        )
+        EmploymentContract.objects.create(
+            employee=self.tagged_employee,
+            company=self.company,
+            salary_package=package,
+            contract_type=EmploymentContract.ContractType.PERMANENT,
+            start_date=date(2026, 1, 1),
+        )
+
+        package.company = self.other_company
+        with self.assertRaisesMessage(ValidationError, "already used"):
             package.save()
 
         package.refresh_from_db()
         self.assertEqual(package.company, self.company)
+
+    def test_salary_component_company_can_change_before_transaction_use(self):
+        component = SalaryComponent.objects.create(
+            company=self.company,
+            code="REASSIGNABLE_COMPONENT",
+            name="Reassignable Component",
+        )
+
+        component.company = self.other_company
+        component.save()
+
+        component.refresh_from_db()
+        self.assertEqual(component.company, self.other_company)
+
+    def test_salary_component_company_cannot_change_after_payslip_line_use(self):
+        component = SalaryComponent.objects.create(
+            company=self.company,
+            code="USED_IN_PAYSLIP",
+            name="Used In Payslip",
+        )
+        payslip = Payslip.objects.create(
+            employee=self.tagged_employee,
+            number="PS-GUARD-001",
+            period_start=date(2026, 1, 1),
+            period_end=date(2026, 1, 31),
+        )
+        PayslipLine.objects.create(
+            payslip=payslip,
+            employee=self.tagged_employee,
+            salary_component=component,
+            component_code=component.code,
+            name=component.name,
+            line_group=PayslipLine.LineGroup.EARNING,
+        )
+
+        component.company = self.other_company
+        with self.assertRaisesMessage(ValidationError, "already used"):
+            component.save()
+
+        component.refresh_from_db()
+        self.assertEqual(component.company, self.company)
 
     def test_salary_package_rejects_inactive_components(self):
         component = SalaryComponent.objects.create(

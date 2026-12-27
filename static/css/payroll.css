@@ -319,6 +319,168 @@
   white-space: pre-wrap;
 }
 
+.formula-builder {
+  border: 1px solid var(--border-color, #d9dee7);
+  border-radius: .65rem;
+  display: grid;
+  gap: .7rem;
+  margin-top: .55rem;
+  padding: .75rem;
+}
+
+.formula-builder[aria-disabled="true"] {
+  opacity: .68;
+}
+
+.formula-builder-header {
+  align-items: baseline;
+  display: flex;
+  gap: .5rem;
+  justify-content: space-between;
+}
+
+.formula-builder-header strong {
+  font-size: .78rem;
+}
+
+.formula-builder-header span,
+.formula-builder-note {
+  color: var(--muted-color, #667085);
+  font-size: .72rem;
+}
+
+.formula-builder-search {
+  display: flex;
+  gap: .45rem;
+}
+
+.formula-builder-search input {
+  flex: 1;
+  min-width: 0;
+}
+
+.formula-builder-groups {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .8rem;
+}
+
+.formula-builder-group {
+  display: grid;
+  gap: .35rem;
+}
+
+.formula-builder-group-title {
+  color: var(--muted-color, #667085);
+  font-size: .65rem;
+  font-weight: 800;
+  letter-spacing: .06em;
+  text-transform: uppercase;
+}
+
+.formula-builder-tokens {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .35rem;
+}
+
+.formula-builder-token,
+.formula-builder-chip-remove {
+  border: 1px solid var(--border-color, #d9dee7);
+  border-radius: .4rem;
+  cursor: pointer;
+  font: .72rem ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.formula-builder-token {
+  background: var(--surface-muted, #f8f9fb);
+  color: var(--text-color, #1f2937);
+  padding: .3rem .48rem;
+}
+
+.formula-builder-token:hover:not(:disabled) {
+  border-color: var(--payroll-brand, #5240c2);
+  color: var(--payroll-brand, #5240c2);
+}
+
+.formula-builder-token:disabled,
+.formula-builder-chip-remove:disabled {
+  cursor: not-allowed;
+}
+
+.formula-builder-canvas {
+  align-items: center;
+  border: 1px dashed var(--border-color, #b8c0cc);
+  border-radius: .5rem;
+  display: flex;
+  flex-wrap: wrap;
+  gap: .35rem;
+  min-height: 2.2rem;
+  padding: .45rem;
+}
+
+.formula-builder-empty {
+  color: var(--muted-color, #667085);
+  font-size: .72rem;
+}
+
+.formula-builder-chip {
+  align-items: center;
+  background: var(--payroll-brand-soft, #f6f4ff);
+  border: 1px solid var(--payroll-brand-border, #d6cffb);
+  border-radius: .4rem;
+  color: var(--payroll-brand, #5240c2);
+  display: inline-flex;
+  font: .72rem ui-monospace, SFMono-Regular, Menlo, monospace;
+  gap: .2rem;
+  padding: .25rem .35rem .25rem .48rem;
+}
+
+.formula-builder-chip-remove {
+  background: transparent;
+  border: 0;
+  color: currentColor;
+  line-height: 1;
+  padding: 0 .1rem;
+}
+
+.formula-builder-preview {
+  background: var(--surface-muted, #f8f9fb);
+  border-radius: .4rem;
+  color: var(--text-color, #1f2937);
+  display: block;
+  font: .72rem ui-monospace, SFMono-Regular, Menlo, monospace;
+  overflow-wrap: anywhere;
+  padding: .5rem;
+}
+
+.formula-builder-examples {
+  border-top: 1px solid var(--border-color, #d9dee7);
+  padding-top: .55rem;
+}
+
+.formula-builder-examples summary {
+  color: var(--payroll-brand, #5240c2);
+  cursor: pointer;
+  font-size: .72rem;
+  font-weight: 700;
+}
+
+.formula-builder-example {
+  display: grid;
+  gap: .18rem;
+  margin-top: .5rem;
+}
+
+.formula-builder-example code {
+  font-size: .72rem;
+}
+
+.formula-builder-example span {
+  color: var(--muted-color, #667085);
+  font-size: .7rem;
+}
+
 @media (max-width: 900px) {
   .payroll-preparation-steps {
     grid-template-columns: repeat(5, 9rem);

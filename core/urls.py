@@ -1,6 +1,7 @@
 from django.urls import path
 
 from . import views
+from .import_wizard import import_wizard_view
 
 
 urlpatterns = [
@@ -49,6 +50,7 @@ urlpatterns = [
     ),
     path("app/invoices/<int:pk>/add-payment/", views.invoice_add_payment, name="invoice_add_payment"),
     path("app/sales/merge/", views.sales_merge, name="sales_merge"),
+    path("app/import/<slug:key>/", import_wizard_view, name="core_import_wizard"),
     path("app/<slug:entity>/bulk-delete/", views.entity_bulk_delete, name="entity_bulk_delete"),
     path("app/<slug:entity>/<int:pk>/edit/", views.entity_edit, name="entity_edit"),
     path("app/<slug:entity>/<int:pk>/print.pdf", views.document_pdf, name="document_pdf"),

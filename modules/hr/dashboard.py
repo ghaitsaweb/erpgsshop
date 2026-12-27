@@ -6,6 +6,7 @@ from urllib.parse import urlencode
 
 from django.core.paginator import Paginator
 from django.db.models import (
+    Avg,
     BigIntegerField,
     Case,
     CharField,
@@ -57,6 +58,7 @@ from modules.organization.models import Branch
 from .access import scope_hr_queryset
 from .models import (
     CareerTransitionRequest,
+    Department,
     EmployeeLifecycleTask,
     EmployeeOffboarding,
     EmployeeOnboarding,
@@ -68,6 +70,7 @@ from .models import (
     OvertimeRequest,
     Payslip,
     PayslipLine,
+    RecruitmentApplication,
     TravelRequest,
     LifecycleStatus,
     AttendanceStatusLine,
@@ -99,7 +102,42 @@ ANALYTIC_FEATURES = {
     "leave-movement",
     "my-leave-balance",
     "payroll-analysis",
+    "recruitment-analytics",
 }
+
+ANALYTIC_BUILDERS = {}
+ANALYTIC_ACTIONS = {}
+
+
+def register_hr_analytics_builder(feature_slug, builder):
+    """Register an add-on-owned HR analytics feature without core branching."""
+    if not isinstance(feature_slug, str) or not feature_slug.strip():
+        raise ValueError("HR analytics feature slug must be a non-empty string.")
+    if not callable(builder):
+        raise TypeError("HR analytics builder must be callable.")
+    existing = ANALYTIC_BUILDERS.get(feature_slug)
+    if existing is not None and existing is not builder:
+        raise ValueError(f"HR analytics feature '{feature_slug}' is already registered.")
+    ANALYTIC_FEATURES.add(feature_slug)
+    ANALYTIC_BUILDERS[feature_slug] = builder
+
+
+def register_hr_analytics_action(feature_slug, handler):
+    """Register an add-on-owned POST action for an HR analytics feature."""
+    if not isinstance(feature_slug, str) or not feature_slug.strip():
+        raise ValueError("HR analytics action feature slug must be a non-empty string.")
+    if not callable(handler):
+        raise TypeError("HR analytics action handler must be callable.")
+    existing = ANALYTIC_ACTIONS.get(feature_slug)
+    if existing is not None and existing is not handler:
+        raise ValueError(f"HR analytics action '{feature_slug}' is already registered.")
+    ANALYTIC_ACTIONS[feature_slug] = handler
+
+
+def dispatch_hr_analytics_action(feature_slug, request):
+    """Dispatch a registered feature action without coupling HR to an add-on."""
+    handler = ANALYTIC_ACTIONS.get(feature_slug)
+    return handler(request) if handler is not None else None
 
 
 def _scoped(user, entity, model):
@@ -113,6 +151,99 @@ def _status_rows(queryset):
 
 def _metric(label, value, detail, tone="blue"):
     return {"label": label, "value": value or 0, "detail": detail, "tone": tone}
+
+
+def _recruitment_period(params):
+    params = params or {}
+    period = str(params.get("period", "month")).strip().lower()
+    today = timezone.localdate()
+    if period == "week":
+        start = today - timedelta(days=today.weekday())
+        label = "This week"
+    elif period == "quarter":
+        start = today.replace(month=((today.month - 1) // 3) * 3 + 1, day=1)
+        label = "This quarter"
+    else:
+        period = "month"
+        start = today.replace(day=1)
+        label = "This month"
+    return period, start, today, label
+
+
+def _recruitment_analytics(user, params=None):
+    """Build company-scoped recruitment KPIs with bounded aggregate queries."""
+    period, period_start, period_end, period_label_value = _recruitment_period(params)
+    applications = _scoped(user, "recruitment-applications", RecruitmentApplication)
+    departments = _scoped(user, "departments", Department)
+    department_options = list(departments.values("pk", "name").order_by("name", "pk")[:100])
+    department_value = str((params or {}).get("department", "")).strip()
+    department_filter = None
+    filter_error = ""
+    if department_value:
+        if not department_value.isdigit() or not departments.filter(pk=int(department_value)).exists():
+            filter_error = "Choose a department in your access scope."
+            applications = applications.none()
+        else:
+            department_filter = int(department_value)
+            applications = applications.filter(job_position__department_id=department_filter)
+
+    cohort = applications.filter(applied_date__range=(period_start, period_end))
+    status_counts = {row["status"]: row["total"] for row in cohort.values("status").annotate(total=Count("pk"))}
+    status_labels = dict(RecruitmentApplication.Status.choices)
+    funnel = [
+        {"key": status, "label": status_labels[status], "count": status_counts.get(status, 0)}
+        for status in status_labels
+    ]
+    active_statuses = {
+        RecruitmentApplication.Status.APPLIED,
+        RecruitmentApplication.Status.SCREENING,
+        RecruitmentApplication.Status.INTERVIEW,
+        RecruitmentApplication.Status.OFFER,
+    }
+    active_candidates = applications.filter(status__in=active_statuses).count()
+    hired_count = status_counts.get(RecruitmentApplication.Status.HIRED, 0)
+    cohort_count = sum(status_counts.values())
+    hire_rate = round(hired_count / cohort_count * 100, 2) if cohort_count else 0
+    average_score = cohort.aggregate(value=Avg("score"))["value"]
+    source_rows = list(
+        cohort.values("source").annotate(total=Count("pk")).order_by("-total", "source")[:12]
+    )
+    recruiter_rows = list(
+        cohort.values("recruiter__username").annotate(total=Count("pk")).order_by("-total", "recruiter__username")[:12]
+    )
+    return {
+        "template_name": "hr/recruitment_analytics.html",
+        "view_type": "recruitment_analytics",
+        "period": period,
+        "period_label": period_label_value,
+        "period_start": period_start,
+        "period_end": period_end,
+        "period_options": (("week", "This week"), ("month", "This month"), ("quarter", "This quarter")),
+        "department_filter": department_filter,
+        "departments": department_options,
+        "filter_error": filter_error,
+        "metrics": [
+            _metric("Applications", cohort_count, "Applications received in the selected period", "blue"),
+            _metric("Active Candidates", active_candidates, "Candidates still moving through the pipeline", "violet"),
+            _metric("Hired", hired_count, "Applications currently marked as hired", "green"),
+            _metric("Hire Rate", f"{hire_rate:.2f}%", "Hired divided by applications in the selected period", "amber"),
+        ],
+        "average_score": round(float(average_score), 2) if average_score is not None else None,
+        "time_to_hire_available": False,
+        "historical_kpis": {
+            "application_count": cohort_count,
+            "hired_count": hired_count,
+            "time_to_hire_days": None,
+            "hire_rate": hire_rate,
+        },
+        "funnel": funnel,
+        "source_rows": [{"label": row["source"] or "Other", "total": row["total"]} for row in source_rows],
+        "recruiter_rows": [
+            {"label": row["recruiter__username"] or "Unassigned", "total": row["total"]}
+            for row in recruiter_rows
+        ],
+        "record_count": cohort_count,
+    }
 
 
 def _people_dashboard(user):
@@ -1228,6 +1359,10 @@ def build_hr_analytics(feature_slug, user, params=None):
     if feature_slug not in ANALYTIC_FEATURES:
         return None
 
+    builder = ANALYTIC_BUILDERS.get(feature_slug)
+    if builder is not None:
+        return builder(user, params)
+
     if feature_slug == "dashboard":
         return _hr_dashboard(user, params)
 
@@ -1242,6 +1377,9 @@ def build_hr_analytics(feature_slug, user, params=None):
 
     if feature_slug == "payroll-analysis":
         return _payroll_analysis(user, params)
+
+    if feature_slug == "recruitment-analytics":
+        return _recruitment_analytics(user, params)
 
     if feature_slug in {"onboarding-dashboard", "offboarding-dashboard"}:
         return _lifecycle_dashboard(feature_slug, user, params)

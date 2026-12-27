@@ -1,0 +1,15 @@
+{
+  "slug": "gs-hr-talent-management",
+  "name": "GS HR Talent Management",
+  "category": "People Add-ons",
+  "summary": "Performance cycles, employee goals, and structured reviews.",
+  "icon": "TM",
+  "version": "1.0.0",
+  "status": "beta",
+  "enabled": true,
+  "sequence": 26,
+  "dependencies": ["hr"],
+  "route": "/app/performance-cycles/",
+  "django_app": "addons.hr.gs_hr_talent_management.apps.GSHRTalentManagementConfig",
+  "urlconf": "addons.hr.gs_hr_talent_management.urls"
+}

@@ -206,6 +206,10 @@ CELERY_BEAT_SCHEDULE = {
         "task": "purchase.refresh_vendor_legal_document_expiry",
         "schedule": 86400.0,
     },
+    "hr-interview-notifications": {
+        "task": "hr.process_interview_notifications",
+        "schedule": 300.0,
+    },
 }
 
 SECURE_CONTENT_TYPE_NOSNIFF = True

@@ -1,7 +1,7 @@
 {% extends "core/entity_form.html" %}
 {% load static %}
 {% block extra_css %}<link rel="stylesheet" href="{% static 'css/payroll.css' %}">{% endblock %}
-{% block extra_js %}{{ block.super }}<script src="{% static 'js/payroll-form.js' %}" defer></script>{% endblock %}
+{% block extra_js %}{{ block.super }}<script src="{% static 'js/payroll-form.js' %}" defer></script><script src="{% static 'js/payroll-formula-builder.js' %}" defer></script>{% endblock %}
 {% block entity_extra %}
   {% if entity == 'payroll-runs' and object %}
     <section class="panel document-lines payroll-detail" aria-label="Payroll Run detail">

@@ -3,6 +3,7 @@ from decimal import Decimal, ROUND_HALF_UP
 from datetime import timedelta
 import re
 import uuid
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from django.apps import apps
 from django.conf import settings
@@ -10,6 +11,7 @@ from django.core.exceptions import ValidationError
 from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models, transaction
 from django.utils import timezone
+from django.utils.text import slugify
 
 from core.models import Company, Employee, TimeStampedModel
 
@@ -1291,9 +1293,184 @@ class Candidate(TimeStampedModel):
     source = models.CharField(max_length=80, blank=True)
     status = models.CharField(max_length=16, choices=Status.choices, default=Status.APPLIED)
     notes = models.TextField(blank=True)
+    active = models.BooleanField(default=True, editable=False)
+    merged_into = models.ForeignKey(
+        "self",
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        editable=False,
+        related_name="merged_candidates",
+    )
+    merged_at = models.DateTimeField(blank=True, null=True, editable=False)
+    merged_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        editable=False,
+        related_name="merged_candidate_profiles",
+    )
+    merge_reason = models.TextField(blank=True, editable=False)
 
     class Meta:
         ordering = ["-created_at"]
+        indexes = [
+            models.Index(fields=["company", "active"], name="hr_candidate_active_idx"),
+        ]
+
+    def save(self, *args, **kwargs):
+        if self.pk:
+            previous = type(self).objects.filter(pk=self.pk).values(
+                "status", "active", "merged_into_id", "merged_at", "merged_by_id", "merge_reason"
+            ).first()
+            if previous:
+                errors = {}
+                if not previous["active"] and not getattr(self, "_candidate_merge_transition", False):
+                    errors["active"] = "Archived merged candidates cannot be edited."
+                if (
+                    previous["status"] != self.status
+                    and not getattr(self, "_candidate_status_transition", False)
+                ):
+                    errors["status"] = "Use a recruitment stage action to move a candidate through the pipeline."
+                merge_fields_changed = any(
+                    previous[field] != value
+                    for field, value in {
+                        "active": self.active,
+                        "merged_into_id": self.merged_into_id,
+                        "merged_at": self.merged_at,
+                        "merged_by_id": self.merged_by_id,
+                        "merge_reason": self.merge_reason,
+                    }.items()
+                )
+                if merge_fields_changed and not getattr(self, "_candidate_merge_transition", False):
+                    errors["active"] = "Use the candidate merge action to archive a merged candidate."
+                if errors:
+                    raise ValidationError(errors)
+        return super().save(*args, **kwargs)
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.merged_into_id == self.pk and self.pk:
+            errors["merged_into"] = "A candidate cannot be merged into itself."
+        if self.merged_into_id and self.company_id and self.merged_into.company_id != self.company_id:
+            errors["merged_into"] = "Merged candidates must belong to the same company."
+        if not self.active and not self.merged_into_id:
+            errors["active"] = "An inactive candidate must point to its surviving candidate."
+        if errors:
+            raise ValidationError(errors)
+
+    def __str__(self):
+        return f"{self.name} · {self.job_title}"
+
+
+class CandidateMergeAudit(TimeStampedModel):
+    """Immutable record of a primary-wins candidate merge."""
+
+    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="candidate_merge_audits")
+    primary_candidate = models.ForeignKey(
+        Candidate, on_delete=models.PROTECT, related_name="primary_candidate_merges"
+    )
+    secondary_candidate = models.ForeignKey(
+        Candidate, on_delete=models.PROTECT, related_name="secondary_candidate_merges"
+    )
+    merged_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="candidate_merge_audits",
+    )
+    merged_at = models.DateTimeField(default=timezone.now)
+    reason = models.TextField()
+    moved_application_count = models.PositiveIntegerField(default=0)
+    moved_blacklist_count = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        ordering = ["-merged_at", "-pk"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["secondary_candidate"],
+                name="unique_candidate_merge_secondary",
+            ),
+        ]
+        indexes = [
+            models.Index(fields=["company", "merged_at"], name="hr_candidate_merge_idx"),
+        ]
+
+    def save(self, *args, **kwargs):
+        if not self.pk and self.template_id:
+            self.document_content = self.document_content or self.template.document_content
+            self.email_subject = self.email_subject or self.template.email_subject
+            self.email_body = self.email_body or self.template.email_body
+        if self.pk:
+            raise ValidationError("Candidate merge audit records are immutable.")
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise ValidationError("Candidate merge audit records cannot be deleted.")
+
+    def __str__(self):
+        return f"{self.secondary_candidate} → {self.primary_candidate}"
+
+
+class CandidateBlacklistEntry(TimeStampedModel):
+    """A company-scoped block that prevents a candidate from progressing."""
+
+    class Status(models.TextChoices):
+        DRAFT = "draft", "Draft"
+        ACTIVE = "active", "Active"
+        REMOVED = "removed", "Removed"
+
+    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="candidate_blacklist_entries")
+    candidate = models.ForeignKey(Candidate, on_delete=models.PROTECT, related_name="blacklist_entries")
+    reason = models.TextField()
+    blacklisted_until = models.DateField(blank=True, null=True)
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.DRAFT)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="created_candidate_blacklist_entries",
+    )
+    removed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="removed_candidate_blacklist_entries",
+    )
+    removed_at = models.DateTimeField(blank=True, null=True, editable=False)
+    removal_reason = models.TextField(blank=True)
+
+    class Meta:
+        ordering = ["-created_at", "-pk"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["company", "candidate"],
+                condition=models.Q(status="active"),
+                name="unique_active_candidate_blacklist",
+            )
+        ]
+        indexes = [
+            models.Index(fields=["company", "status", "blacklisted_until"], name="hr_candidate_blacklist_idx"),
+        ]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.candidate_id and self.company_id and self.candidate.company_id != self.company_id:
+            errors["candidate"] = "Candidate must belong to the blacklist company."
+        if not self.reason.strip():
+            errors["reason"] = "A blacklist reason is required."
+        if self.blacklisted_until and self.blacklisted_until < timezone.localdate():
+            errors["blacklisted_until"] = "Blacklist expiry cannot be in the past."
+        if self.status == self.Status.REMOVED and not self.removal_reason.strip():
+            errors["removal_reason"] = "A removal reason is required."
+        if errors:
+            raise ValidationError(errors)
 
     def save(self, *args, **kwargs):
         if self.pk:
@@ -1301,15 +1478,1536 @@ class Candidate(TimeStampedModel):
             if (
                 previous_status is not None
                 and previous_status != self.status
-                and not getattr(self, "_candidate_status_transition", False)
+                and not getattr(self, "_blacklist_status_transition", False)
             ):
-                raise ValidationError(
-                    {"status": "Use a recruitment stage action to move a candidate through the pipeline."}
-                )
+                raise ValidationError({"status": "Use a blacklist workflow action to change the status."})
         return super().save(*args, **kwargs)
 
     def __str__(self):
-        return f"{self.name} · {self.job_title}"
+        return f"{self.candidate.name} · {self.status}"
+
+
+class RecruitmentApplication(TimeStampedModel):
+    """One candidate applying to one company job position."""
+
+    class Status(models.TextChoices):
+        APPLIED = "applied", "Applied"
+        SCREENING = "screening", "Screening"
+        INTERVIEW = "interview", "Interview"
+        OFFER = "offer", "Offer"
+        HIRED = "hired", "Hired"
+        REJECTED = "rejected", "Rejected"
+        WITHDRAWN = "withdrawn", "Withdrawn"
+
+    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="recruitment_applications")
+    candidate = models.ForeignKey(Candidate, on_delete=models.PROTECT, related_name="applications")
+    job_position = models.ForeignKey("JobPosition", on_delete=models.PROTECT, related_name="recruitment_applications")
+    reference = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
+    applied_date = models.DateField(default=timezone.localdate)
+    source = models.CharField(max_length=20, default="other", blank=True)
+    recruiter = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="recruitment_applications",
+    )
+    score = models.PositiveSmallIntegerField(blank=True, null=True)
+    screening_notes = models.TextField(blank=True)
+    expected_salary = models.DecimalField(max_digits=18, decimal_places=2, blank=True, null=True)
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.APPLIED)
+    disposition_reason = models.TextField(blank=True, editable=False)
+    disposition_at = models.DateTimeField(blank=True, null=True, editable=False)
+    disposition_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        editable=False,
+        related_name="recruitment_application_dispositions",
+    )
+    employee = models.ForeignKey(
+        Employee,
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        editable=False,
+        related_name="recruitment_application_handoffs",
+    )
+    employee_handoff = models.BooleanField(default=False, editable=False)
+    employee_handoff_at = models.DateTimeField(blank=True, null=True, editable=False)
+    employee_handoff_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        editable=False,
+        related_name="recruitment_application_handoff_actions",
+    )
+    employee_handoff_note = models.TextField(blank=True, editable=False)
+
+    class Meta:
+        ordering = ["-applied_date", "-pk"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["candidate", "job_position"],
+                condition=models.Q(status__in=["applied", "screening", "interview", "offer"]),
+                name="unique_active_recruitment_application",
+            ),
+            models.UniqueConstraint(
+                fields=["employee"],
+                condition=models.Q(employee__isnull=False),
+                name="unique_recruitment_handoff_employee",
+            ),
+        ]
+        indexes = [
+            models.Index(fields=["company", "status", "applied_date"], name="hr_recruit_app_status_idx"),
+            models.Index(fields=["job_position", "status"], name="hr_recruit_app_job_idx"),
+        ]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.candidate_id and self.company_id and self.candidate.company_id != self.company_id:
+            errors["candidate"] = "Candidate must belong to the application company."
+        if self.job_position_id and self.company_id and self.job_position.company_id != self.company_id:
+            errors["job_position"] = "Job position must belong to the application company."
+        if self.employee_id and self.company_id and self.employee.company_id != self.company_id:
+            errors["employee"] = "Employee must belong to the application company."
+        if self.employee_handoff and not self.employee_id:
+            errors["employee"] = "An Employee is required when the handoff is completed."
+        if self.score is not None and not 0 <= self.score <= 100:
+            errors["score"] = "Score must be between 0 and 100."
+        if errors:
+            raise ValidationError(errors)
+
+    def save(self, *args, **kwargs):
+        if self.pk:
+            previous_status = type(self).objects.filter(pk=self.pk).values_list("status", flat=True).first()
+            if (
+                previous_status is not None
+                and previous_status != self.status
+                and not getattr(self, "_application_status_transition", False)
+            ):
+                raise ValidationError({"status": "Use a recruitment stage action to move the application."})
+        return super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.candidate.name} · {self.job_position.name}"
+
+
+class ManpowerRequisition(TimeStampedModel):
+    """Approval-controlled demand request that can open a recruitment need."""
+
+    class RequestType(models.TextChoices):
+        PLAN = "plan", "Planned Hiring"
+        REPLACEMENT = "replacement", "Replacement"
+
+    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="manpower_requisitions")
+    reference = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
+    request_type = models.CharField(max_length=16, choices=RequestType.choices, default=RequestType.PLAN)
+    department = models.ForeignKey(
+        "Department", on_delete=models.SET_NULL, blank=True, null=True, related_name="manpower_requisitions"
+    )
+    job_position = models.ForeignKey("JobPosition", on_delete=models.PROTECT, related_name="manpower_requisitions")
+    requested_headcount = models.PositiveIntegerField(default=1, validators=[MinValueValidator(1)])
+    expected_join_date = models.DateField()
+    reason = models.TextField()
+    requested_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        editable=False,
+        related_name="manpower_requisitions",
+    )
+    source_application = models.ForeignKey(
+        RecruitmentApplication,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="source_manpower_requisitions",
+    )
+    plan = models.ForeignKey(
+        "ManpowerPlan",
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="requisitions",
+    )
+    plan_line = models.ForeignKey(
+        "ManpowerPlanLine",
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="requisitions",
+    )
+    status = models.CharField(max_length=16, choices=ApprovalStatus.choices, default=ApprovalStatus.DRAFT)
+    fulfilled_headcount = models.PositiveIntegerField(default=0, editable=False)
+    fulfilled_at = models.DateTimeField(blank=True, null=True, editable=False)
+    fulfilled_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        editable=False,
+        related_name="fulfilled_manpower_requisitions",
+    )
+    submitted_at = models.DateTimeField(blank=True, null=True, editable=False)
+    decided_at = models.DateTimeField(blank=True, null=True, editable=False)
+    approver = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        editable=False,
+        related_name="approved_manpower_requisitions",
+    )
+    decision_note = models.TextField(blank=True, editable=False)
+
+    class Meta:
+        ordering = ["-created_at", "-pk"]
+        indexes = [
+            models.Index(fields=["company", "status", "expected_join_date"], name="hr_manpower_req_idx"),
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["plan_line"],
+                condition=models.Q(status__in=["draft", "submitted", "approved"]),
+                name="unique_active_manpower_plan_line",
+            ),
+        ]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.department_id and self.department.company_id != self.company_id:
+            errors["department"] = "Department must belong to the requisition company."
+        if self.job_position_id and self.job_position.company_id != self.company_id:
+            errors["job_position"] = "Job position must belong to the requisition company."
+        if self.department_id and self.job_position_id and self.job_position.department_id != self.department_id:
+            errors["job_position"] = "Job position must belong to the selected department."
+        if self.source_application_id and self.source_application.company_id != self.company_id:
+            errors["source_application"] = "Source application must belong to the requisition company."
+        if self.request_type == self.RequestType.PLAN:
+            if not self.plan_id:
+                errors["plan"] = "Planned requisitions require an approved manpower plan."
+            if not self.plan_line_id:
+                errors["plan_line"] = "Planned requisitions require a manpower plan line."
+            if self.plan_id and self.plan.company_id != self.company_id:
+                errors["plan"] = "Plan must belong to the requisition company."
+            if self.plan_line_id and self.plan_line.plan_id != self.plan_id:
+                errors["plan_line"] = "Plan line must belong to the selected manpower plan."
+            if self.plan_id and self.plan.status != ApprovalStatus.APPROVED:
+                errors["plan"] = "A requisition may only source an approved manpower plan."
+            if self.plan_line_id and self.plan_line.job_position_id != self.job_position_id:
+                errors["job_position"] = "Job position must match the selected manpower plan line."
+            if self.plan_line_id and self.requested_headcount > self.plan_line.expected_new:
+                errors["requested_headcount"] = "Requested headcount exceeds the available plan-line demand."
+        elif self.plan_id or self.plan_line_id:
+            errors["plan"] = "Replacement requisitions cannot use a manpower plan line."
+        if not (self.reason or "").strip():
+            errors["reason"] = "A requisition reason is required."
+        if self.requested_headcount < 1:
+            errors["requested_headcount"] = "Requested headcount must be at least one."
+        if errors:
+            raise ValidationError(errors)
+
+    def save(self, *args, **kwargs):
+        if self.pk:
+            previous_status = type(self).objects.filter(pk=self.pk).values_list("status", flat=True).first()
+            if (
+                previous_status is not None
+                and previous_status != self.status
+                and not getattr(self, "_manpower_requisition_status_transition", False)
+            ):
+                raise ValidationError({"status": "Use the manpower requisition approval workflow to change status."})
+        return super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.job_position.name} · {self.reference}"
+
+
+class ManpowerRequisitionFulfillment(TimeStampedModel):
+    """Immutable employee fulfillment entry for an approved requisition."""
+
+    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="manpower_requisition_fulfillments")
+    requisition = models.ForeignKey(
+        ManpowerRequisition, on_delete=models.PROTECT, related_name="fulfillments"
+    )
+    employee = models.ForeignKey(Employee, on_delete=models.PROTECT, related_name="manpower_requisition_fulfillments")
+    fulfilled_at = models.DateTimeField(default=timezone.now, editable=False)
+    fulfilled_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        editable=False,
+        related_name="manpower_requisition_fulfillment_actions",
+    )
+    note = models.TextField(blank=True)
+
+    class Meta:
+        ordering = ["-fulfilled_at", "-pk"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["requisition", "employee"],
+                name="unique_manpower_requisition_employee",
+            ),
+        ]
+        indexes = [
+            models.Index(fields=["company", "requisition", "fulfilled_at"], name="hr_manpower_fulfillment_idx"),
+        ]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.requisition_id and self.requisition.company_id != self.company_id:
+            errors["requisition"] = "Requisition must belong to the fulfillment company."
+        if self.employee_id and self.employee.company_id != self.company_id:
+            errors["employee"] = "Employee must belong to the fulfillment company."
+        if self.employee_id and self.employee.status != Employee.Status.ACTIVE:
+            errors["employee"] = "Only active employees can fulfill a manpower requisition."
+        if (
+            self.requisition_id
+            and self.employee_id
+            and self.requisition.job_position_id
+            and self.requisition.job_position_id != self.employee.job_position_id
+        ):
+            errors["employee"] = "Employee job position must match the requisition job position."
+        if errors:
+            raise ValidationError(errors)
+
+    def save(self, *args, **kwargs):
+        if self.pk:
+            raise ValidationError("Manpower requisition fulfillment records are immutable.")
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise ValidationError("Manpower requisition fulfillment records cannot be deleted.")
+
+    def __str__(self):
+        return f"{self.requisition} · {self.employee.name}"
+
+
+class ManpowerPlanPeriod(TimeStampedModel):
+    """A bounded planning window inside one HR year."""
+
+    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="manpower_plan_periods")
+    planning_year = models.ForeignKey("HRYear", on_delete=models.PROTECT, related_name="manpower_plan_periods")
+    name = models.CharField(max_length=128)
+    start_date = models.DateField()
+    end_date = models.DateField()
+    active = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ["-start_date", "-pk"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["company", "planning_year", "start_date", "end_date"],
+                name="unique_manpower_plan_period",
+            ),
+        ]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.planning_year_id and self.planning_year.company_id != self.company_id:
+            errors["planning_year"] = "Planning year must belong to the period company."
+        if self.end_date < self.start_date:
+            errors["end_date"] = "Period end date cannot be before the start date."
+        if self.planning_year_id:
+            if self.start_date < self.planning_year.date_start or self.end_date > self.planning_year.date_end:
+                errors["start_date"] = "Planning period must stay inside the selected HR year."
+        if errors:
+            raise ValidationError(errors)
+
+    def __str__(self):
+        return self.name
+
+
+class ManpowerPlan(TimeStampedModel):
+    """Approval-controlled headcount plan for a bounded HR planning period."""
+
+    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="manpower_plans")
+    name = models.CharField(max_length=128)
+    planning_year = models.ForeignKey("HRYear", on_delete=models.PROTECT, related_name="manpower_plans")
+    planning_period = models.ForeignKey(ManpowerPlanPeriod, on_delete=models.PROTECT, related_name="manpower_plans")
+    notes = models.TextField(blank=True)
+    status = models.CharField(max_length=16, choices=ApprovalStatus.choices, default=ApprovalStatus.DRAFT)
+    requested_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        editable=False,
+        related_name="manpower_plans",
+    )
+    submitted_at = models.DateTimeField(blank=True, null=True, editable=False)
+    decided_at = models.DateTimeField(blank=True, null=True, editable=False)
+    approver = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        editable=False,
+        related_name="approved_manpower_plans",
+    )
+    decision_note = models.TextField(blank=True, editable=False)
+
+    class Meta:
+        ordering = ["-planning_year", "-created_at", "-pk"]
+        indexes = [
+            models.Index(fields=["company", "planning_year", "status"], name="hr_manpower_plan_idx"),
+        ]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.planning_year_id and self.planning_year.company_id != self.company_id:
+            errors["planning_year"] = "Planning year must belong to the plan company."
+        if self.planning_period_id:
+            if self.planning_period.company_id != self.company_id:
+                errors["planning_period"] = "Planning period must belong to the plan company."
+            if self.planning_period.planning_year_id != self.planning_year_id:
+                errors["planning_period"] = "Planning period must belong to the selected planning year."
+        if not (self.name or "").strip():
+            errors["name"] = "A plan name is required."
+        if errors:
+            raise ValidationError(errors)
+
+    def save(self, *args, **kwargs):
+        if self.pk:
+            previous_status = type(self).objects.filter(pk=self.pk).values_list("status", flat=True).first()
+            if (
+                previous_status is not None
+                and previous_status != self.status
+                and not getattr(self, "_manpower_plan_status_transition", False)
+            ):
+                raise ValidationError({"status": "Use the manpower plan approval workflow to change status."})
+        return super().save(*args, **kwargs)
+
+    def __str__(self):
+        return self.name
+
+
+class ManpowerPlanLine(TimeStampedModel):
+    """One department/job demand line inside a draft manpower plan."""
+
+    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="manpower_plan_lines")
+    plan = models.ForeignKey(ManpowerPlan, on_delete=models.CASCADE, related_name="lines")
+    department = models.ForeignKey(
+        Department, on_delete=models.SET_NULL, blank=True, null=True, related_name="manpower_plan_lines"
+    )
+    job_position = models.ForeignKey(
+        "JobPosition", on_delete=models.SET_NULL, blank=True, null=True, related_name="manpower_plan_lines"
+    )
+    planned_add = models.PositiveIntegerField(default=0)
+    planned_replace = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        ordering = ["plan_id", "department_id", "job_position_id", "pk"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["plan", "department", "job_position"],
+                name="unique_manpower_plan_line_scope",
+            ),
+        ]
+        indexes = [
+            models.Index(fields=["company", "plan"], name="hr_manpower_plan_line_idx"),
+        ]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if not self.department_id and not self.job_position_id:
+            errors["job_position"] = "Select a department or job position for each plan line."
+        if self.department_id and self.department.company_id != self.company_id:
+            errors["department"] = "Department must belong to the line company."
+        if self.job_position_id and self.job_position.company_id != self.company_id:
+            errors["job_position"] = "Job position must belong to the line company."
+        if self.department_id and self.job_position_id and self.job_position.department_id != self.department_id:
+            errors["job_position"] = "Job position must belong to the selected department."
+        if self.plan_id and self.plan.company_id != self.company_id:
+            errors["plan"] = "Plan must belong to the line company."
+        if self.planned_add + self.planned_replace < 1:
+            errors["planned_add"] = "Plan line demand must be at least one."
+        if errors:
+            raise ValidationError(errors)
+
+    def save(self, *args, **kwargs):
+        if self.plan_id and self.plan.status != ApprovalStatus.DRAFT:
+            raise ValidationError("Only draft manpower plans can be edited.")
+        return super().save(*args, **kwargs)
+
+    @property
+    def expected_new(self):
+        return self.planned_add + self.planned_replace
+
+    def __str__(self):
+        scope = self.job_position or self.department or "General"
+        return f"{self.plan} · {scope}"
+
+
+class RecruitmentInterviewerAvailability(TimeStampedModel):
+    """Opt-in weekly working windows for recruitment interviewers."""
+
+    class AvailabilityType(models.TextChoices):
+        WEEKLY = "weekly", "Weekly"
+        DATE_SPECIFIC = "date_specific", "Date Specific"
+
+    class Status(models.TextChoices):
+        ACTIVE = "active", "Active"
+        INACTIVE = "inactive", "Inactive"
+
+    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="recruitment_interviewer_availability")
+    interviewer = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="recruitment_interviewer_availability",
+    )
+    availability_type = models.CharField(max_length=16, choices=AvailabilityType.choices, default=AvailabilityType.WEEKLY)
+    weekday = models.PositiveSmallIntegerField(blank=True, null=True, help_text="Monday=0 through Sunday=6")
+    availability_date = models.DateField(blank=True, null=True)
+    start_time = models.TimeField()
+    end_time = models.TimeField()
+    timezone_name = models.CharField(max_length=64, default="Asia/Jakarta")
+    status = models.CharField(max_length=12, choices=Status.choices, default=Status.ACTIVE)
+
+    class Meta:
+        ordering = ["interviewer", "weekday", "start_time", "pk"]
+        indexes = [
+            models.Index(
+                fields=["company", "interviewer", "status", "weekday"],
+                name="hr_interviewer_avail_idx",
+            ),
+        ]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.availability_type == self.AvailabilityType.WEEKLY and self.weekday not in range(7):
+            errors["weekday"] = "Select a weekday from Monday through Sunday for weekly availability."
+        if self.availability_type == self.AvailabilityType.DATE_SPECIFIC and not self.availability_date:
+            errors["availability_date"] = "Select a date for date-specific availability."
+        if self.end_time and self.start_time and self.end_time <= self.start_time:
+            errors["end_time"] = "Availability end time must be later than start time."
+        try:
+            ZoneInfo(self.timezone_name)
+        except (ZoneInfoNotFoundError, TypeError):
+            errors["timezone_name"] = "Enter a valid IANA timezone name."
+        if (
+            self.company_id
+            and self.interviewer_id
+            and self.status == self.Status.ACTIVE
+            and self.start_time
+            and self.end_time
+        ):
+            overlaps = type(self).objects.filter(
+                company_id=self.company_id,
+                interviewer_id=self.interviewer_id,
+                status=self.Status.ACTIVE,
+                availability_type=self.availability_type,
+                start_time__lt=self.end_time,
+                end_time__gt=self.start_time,
+            ).filter(
+                weekday=self.weekday if self.availability_type == self.AvailabilityType.WEEKLY else None,
+                availability_date=self.availability_date if self.availability_type == self.AvailabilityType.DATE_SPECIFIC else None,
+            ).exclude(pk=self.pk)
+            if overlaps.exists():
+                errors["start_time"] = "This interviewer already has an overlapping availability window."
+        if errors:
+            raise ValidationError(errors)
+
+    def save(self, *args, **kwargs):
+        if self.status == self.Status.ACTIVE and self.company_id and self.interviewer_id:
+            if self.end_time and self.start_time and self.end_time <= self.start_time:
+                raise ValidationError({"end_time": "Availability end time must be later than start time."})
+            if type(self).objects.filter(
+                company_id=self.company_id,
+                interviewer_id=self.interviewer_id,
+                status=self.Status.ACTIVE,
+                availability_type=self.availability_type,
+                start_time__lt=self.end_time,
+                end_time__gt=self.start_time,
+            ).filter(
+                weekday=self.weekday if self.availability_type == self.AvailabilityType.WEEKLY else None,
+                availability_date=self.availability_date if self.availability_type == self.AvailabilityType.DATE_SPECIFIC else None,
+            ).exclude(pk=self.pk).exists():
+                raise ValidationError({"start_time": "This interviewer already has an overlapping availability window."})
+        return super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.interviewer} · {self.weekday} {self.start_time}-{self.end_time}"
+
+
+def interviewer_slot_is_available(interview):
+    """Return whether a scheduled interview fits an active weekly window.
+
+    Availability is deliberately opt-in: an interviewer with no active windows
+    retains the existing scheduling behavior until HR configures their planner.
+    """
+    if not (
+        interview.company_id
+        and interview.interviewer_id
+        and interview.scheduled_start
+        and interview.scheduled_end
+        and interview.status in {RecruitmentInterview.Status.SCHEDULED, RecruitmentInterview.Status.COMPLETED}
+    ):
+        return True
+    rows = RecruitmentInterviewerAvailability.objects.filter(
+        company_id=interview.company_id,
+        interviewer_id=interview.interviewer_id,
+        status=RecruitmentInterviewerAvailability.Status.ACTIVE,
+    ).iterator(chunk_size=100)
+    has_windows = False
+    date_specific_matches = []
+    weekly_matches = []
+    for row in rows:
+        has_windows = True
+        try:
+            zone = ZoneInfo(row.timezone_name)
+        except (ZoneInfoNotFoundError, TypeError):
+            continue
+        local_start = timezone.localtime(interview.scheduled_start, zone)
+        local_end = timezone.localtime(interview.scheduled_end, zone)
+        if local_start.date() != local_end.date():
+            continue
+        if (
+            row.availability_type == RecruitmentInterviewerAvailability.AvailabilityType.DATE_SPECIFIC
+            and row.availability_date == local_start.date()
+        ):
+            date_specific_matches.append((row, zone, local_start, local_end))
+        elif (
+            row.availability_type == RecruitmentInterviewerAvailability.AvailabilityType.WEEKLY
+            and row.weekday == local_start.weekday()
+        ):
+            weekly_matches.append((row, zone, local_start, local_end))
+    selected = date_specific_matches or weekly_matches
+    if not selected:
+        return not has_windows
+    return any(
+        local_start.time() >= row.start_time and local_end.time() <= row.end_time
+        for row, _zone, local_start, local_end in selected
+    )
+
+
+class RecruitmentInterview(TimeStampedModel):
+    """Scheduled interview attached to an application."""
+
+    class InterviewType(models.TextChoices):
+        SCREENING = "screening", "Screening"
+        TECHNICAL = "technical", "Technical"
+        PANEL = "panel", "Panel"
+        HR = "hr", "HR"
+        FINAL = "final", "Final"
+        OTHER = "other", "Other"
+
+    class MeetingMethod(models.TextChoices):
+        ONLINE = "online", "Online"
+        IN_PERSON = "in_person", "In Person"
+        PHONE = "phone", "Phone"
+
+    class Status(models.TextChoices):
+        SCHEDULED = "scheduled", "Scheduled"
+        COMPLETED = "completed", "Completed"
+        CANCELLED = "cancelled", "Cancelled"
+
+    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="recruitment_interviews")
+    application = models.ForeignKey(RecruitmentApplication, on_delete=models.PROTECT, related_name="interviews")
+    interviewer = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="recruitment_interviews",
+    )
+    interview_type = models.CharField(max_length=20, choices=InterviewType.choices, default=InterviewType.SCREENING)
+    meeting_method = models.CharField(max_length=20, choices=MeetingMethod.choices, default=MeetingMethod.ONLINE)
+    scheduled_start = models.DateTimeField()
+    scheduled_end = models.DateTimeField()
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.SCHEDULED)
+    score = models.PositiveSmallIntegerField(blank=True, null=True)
+    feedback = models.TextField(blank=True)
+    cancellation_reason = models.TextField(blank=True)
+    schedule_version = models.PositiveIntegerField(default=1, editable=False)
+
+    class Meta:
+        ordering = ["-scheduled_start", "-pk"]
+        indexes = [
+            models.Index(fields=["company", "status", "scheduled_start"], name="hr_recruit_int_status_idx"),
+            models.Index(fields=["interviewer", "status", "scheduled_start"], name="hr_recruit_int_owner_idx"),
+        ]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.application_id and self.company_id and self.application.company_id != self.company_id:
+            errors["application"] = "Application must belong to the interview company."
+        if self.scheduled_start and self.scheduled_end and self.scheduled_end <= self.scheduled_start:
+            errors["scheduled_end"] = "Interview end time must be later than start time."
+        if (
+            self.company_id
+            and self.interviewer_id
+            and self.scheduled_start
+            and self.scheduled_end
+            and self.status in {self.Status.SCHEDULED, self.Status.COMPLETED}
+            and type(self)
+            .objects.filter(
+                company_id=self.company_id,
+                interviewer_id=self.interviewer_id,
+                status__in=[self.Status.SCHEDULED, self.Status.COMPLETED],
+                scheduled_start__lt=self.scheduled_end,
+                scheduled_end__gt=self.scheduled_start,
+            )
+            .exclude(pk=self.pk)
+            .exists()
+        ):
+            errors["interviewer"] = "The interviewer is already booked during this time."
+        if not interviewer_slot_is_available(self):
+            errors["interviewer"] = "The interview is outside the interviewer's configured availability."
+        if self.score is not None and not 0 <= self.score <= 100:
+            errors["score"] = "Score must be between 0 and 100."
+        if self.status == self.Status.CANCELLED and not (self.cancellation_reason or "").strip():
+            errors["cancellation_reason"] = "Cancellation reason is required."
+        if errors:
+            raise ValidationError(errors)
+
+    def save(self, *args, **kwargs):
+        if self.pk and not getattr(self, "_interview_schedule_transition", False):
+            previous = type(self).objects.filter(pk=self.pk).values(
+                "scheduled_start", "scheduled_end", "schedule_version"
+            ).first()
+            if previous and (
+                previous["scheduled_start"] != self.scheduled_start
+                or previous["scheduled_end"] != self.scheduled_end
+                or previous["schedule_version"] != self.schedule_version
+            ):
+                raise ValidationError("Use the Reschedule action to change an interview schedule.")
+        if (
+            self.company_id
+            and self.interviewer_id
+            and self.scheduled_start
+            and self.scheduled_end
+            and self.status in {self.Status.SCHEDULED, self.Status.COMPLETED}
+            and type(self)
+            .objects.filter(
+                company_id=self.company_id,
+                interviewer_id=self.interviewer_id,
+                status__in=[self.Status.SCHEDULED, self.Status.COMPLETED],
+                scheduled_start__lt=self.scheduled_end,
+                scheduled_end__gt=self.scheduled_start,
+            )
+            .exclude(pk=self.pk)
+            .exists()
+        ):
+            raise ValidationError({"interviewer": "The interviewer is already booked during this time."})
+        if not interviewer_slot_is_available(self):
+            raise ValidationError({"interviewer": "The interview is outside the interviewer's configured availability."})
+        return super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.application} · {self.get_interview_type_display()}"
+
+
+class RecruitmentInterviewHistory(TimeStampedModel):
+    """Append-only audit history for interview schedule lifecycle events."""
+
+    class EventType(models.TextChoices):
+        RESCHEDULED = "rescheduled", "Rescheduled"
+        CANCELLED = "cancelled", "Cancelled"
+
+    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="recruitment_interview_histories")
+    interview = models.ForeignKey(
+        RecruitmentInterview,
+        on_delete=models.PROTECT,
+        related_name="schedule_history",
+    )
+    event_type = models.CharField(max_length=16, choices=EventType.choices)
+    old_start = models.DateTimeField(blank=True, null=True)
+    old_end = models.DateTimeField(blank=True, null=True)
+    new_start = models.DateTimeField(blank=True, null=True)
+    new_end = models.DateTimeField(blank=True, null=True)
+    reason = models.TextField(blank=True)
+    changed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="recruitment_interview_history_actions",
+    )
+    changed_at = models.DateTimeField(default=timezone.now, editable=False)
+
+    class Meta:
+        ordering = ["-changed_at", "-pk"]
+        indexes = [
+            models.Index(fields=["company", "interview", "changed_at"], name="hr_recruit_int_hist_idx"),
+        ]
+
+    def clean(self):
+        super().clean()
+        if self.interview_id and self.company_id and self.interview.company_id != self.company_id:
+            raise ValidationError({"interview": "Interview history must belong to the same company."})
+        if self.event_type == self.EventType.RESCHEDULED and (
+            not self.old_start or not self.old_end or not self.new_start or not self.new_end
+        ):
+            raise ValidationError("Reschedule history must contain both old and new schedule times.")
+
+    def save(self, *args, **kwargs):
+        if self.pk:
+            raise ValidationError("Interview schedule history is immutable.")
+        self.full_clean()
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise ValidationError("Interview schedule history cannot be deleted.")
+
+    def __str__(self):
+        return f"{self.interview} · {self.get_event_type_display()}"
+
+
+class RecruitmentInterviewNotification(TimeStampedModel):
+    """Idempotent interview event/reminder outbox row."""
+
+    class EventType(models.TextChoices):
+        SCHEDULED = "scheduled", "Scheduled"
+        RESCHEDULED = "rescheduled", "Rescheduled"
+        CANCELLED = "cancelled", "Cancelled"
+        REMINDER = "reminder", "Reminder"
+
+    class RecipientType(models.TextChoices):
+        CANDIDATE = "candidate", "Candidate"
+        INTERVIEWER = "interviewer", "Interviewer"
+        RECRUITER = "recruiter", "Recruiter / Owner"
+
+    class DeliveryStatus(models.TextChoices):
+        PENDING = "pending", "Pending"
+        SENT = "sent", "Sent"
+        FAILED = "failed", "Failed"
+        SKIPPED = "skipped", "Skipped"
+
+    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="recruitment_interview_notifications")
+    interview = models.ForeignKey(
+        RecruitmentInterview,
+        on_delete=models.PROTECT,
+        related_name="notifications",
+    )
+    event_type = models.CharField(max_length=16, choices=EventType.choices)
+    recipient_type = models.CharField(max_length=16, choices=RecipientType.choices)
+    recipient_email = models.EmailField(blank=True)
+    subject = models.CharField(max_length=255)
+    body = models.TextField()
+    scheduled_for = models.DateTimeField(default=timezone.now)
+    sent_at = models.DateTimeField(blank=True, null=True, editable=False)
+    status = models.CharField(max_length=16, choices=DeliveryStatus.choices, default=DeliveryStatus.PENDING)
+    attempt_count = models.PositiveIntegerField(default=0, editable=False)
+    last_error = models.TextField(blank=True, editable=False)
+    schedule_version = models.PositiveIntegerField(default=1)
+
+    class Meta:
+        ordering = ["scheduled_for", "pk"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["interview", "event_type", "recipient_type", "recipient_email", "schedule_version"],
+                name="unique_recruitment_interview_notification",
+            ),
+        ]
+        indexes = [
+            models.Index(fields=["company", "status", "scheduled_for"], name="hr_recruit_int_notif_idx"),
+            models.Index(fields=["interview", "event_type", "schedule_version"], name="hr_recruit_int_notif_key_idx"),
+        ]
+
+    def clean(self):
+        super().clean()
+        if self.interview_id and self.company_id and self.interview.company_id != self.company_id:
+            raise ValidationError({"interview": "Interview notification must belong to the same company."})
+        if self.status == self.DeliveryStatus.PENDING and not self.recipient_email.strip():
+            raise ValidationError("A pending notification requires a recipient email address.")
+
+    def __str__(self):
+        return f"{self.interview} · {self.get_event_type_display()} · {self.get_status_display()}"
+
+
+class RecruitmentOffer(TimeStampedModel):
+    """Offer record kept separate from application stage transitions."""
+
+    class Status(models.TextChoices):
+        DRAFT = "draft", "Draft"
+        SENT = "sent", "Sent"
+        ACCEPTED = "accepted", "Accepted"
+        REJECTED = "rejected", "Rejected"
+        CANCELLED = "cancelled", "Cancelled"
+
+    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="recruitment_offers")
+    application = models.OneToOneField(RecruitmentApplication, on_delete=models.PROTECT, related_name="offer")
+    offer_number = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
+    offered_salary = models.DecimalField(max_digits=18, decimal_places=2)
+    currency = models.CharField(max_length=3, default="IDR")
+    pay_frequency = models.CharField(max_length=12, default="monthly")
+    offer_date = models.DateField(default=timezone.localdate)
+    expires_on = models.DateField(blank=True, null=True)
+    proposed_start_date = models.DateField(blank=True, null=True)
+    terms = models.TextField(blank=True)
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.DRAFT)
+    sent_at = models.DateTimeField(blank=True, null=True, editable=False)
+    accepted_at = models.DateTimeField(blank=True, null=True, editable=False)
+    rejection_reason = models.TextField(blank=True)
+
+    class Meta:
+        ordering = ["-offer_date", "-pk"]
+        indexes = [
+            models.Index(fields=["company", "status", "offer_date"], name="hr_recruit_offer_status_idx"),
+        ]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.application_id and self.company_id and self.application.company_id != self.company_id:
+            errors["application"] = "Application must belong to the offer company."
+        if self.application_id and self.application.status not in {
+            RecruitmentApplication.Status.OFFER,
+            RecruitmentApplication.Status.HIRED,
+        }:
+            errors["application"] = "An offer can only be created for an application in Offer or Hired stage."
+        if self.expires_on and self.offer_date and self.expires_on < self.offer_date:
+            errors["expires_on"] = "Offer expiry cannot be before the offer date."
+        if errors:
+            raise ValidationError(errors)
+
+    def save(self, *args, **kwargs):
+        if self.pk:
+            previous_status = type(self).objects.filter(pk=self.pk).values_list("status", flat=True).first()
+            if (
+                previous_status is not None
+                and previous_status != self.status
+                and not getattr(self, "_offer_status_transition", False)
+            ):
+                raise ValidationError({"status": "Use an offer workflow action to change the offer status."})
+        return super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.application.candidate.name} · {self.offer_number}"
+
+
+class RecruitmentOfferLetterTemplate(TimeStampedModel):
+    """Company-scoped reusable content for recruitment offering letters."""
+
+    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="recruitment_offer_letter_templates")
+    code = models.CharField(max_length=40)
+    name = models.CharField(max_length=160)
+    description = models.TextField(blank=True)
+    document_content = models.TextField(blank=True)
+    email_subject = models.CharField(max_length=255, blank=True)
+    email_body = models.TextField(blank=True)
+    active = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ["name", "pk"]
+        constraints = [
+            models.UniqueConstraint(fields=["company", "code"], name="unique_recruit_offer_letter_template_code"),
+        ]
+        indexes = [
+            models.Index(fields=["company", "active", "name"], name="hr_offer_letter_tpl_idx"),
+        ]
+
+    def __str__(self):
+        return f"{self.name} · {self.code}"
+
+
+class RecruitmentOfferLetter(TimeStampedModel):
+    """Approval-controlled offering letter with frozen final content."""
+
+    class Status(models.TextChoices):
+        DRAFT = "draft", "Draft"
+        WAITING_APPROVAL = "waiting_approval", "Waiting for Approval"
+        APPROVED = "approved", "Approved"
+        REJECTED = "rejected", "Rejected"
+        FINALIZED = "finalized", "Finalized"
+        SENT = "sent", "Sent"
+        CANCELLED = "cancelled", "Cancelled"
+
+    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="recruitment_offer_letters")
+    application = models.ForeignKey(
+        RecruitmentApplication,
+        on_delete=models.PROTECT,
+        related_name="offer_letters",
+    )
+    template = models.ForeignKey(
+        RecruitmentOfferLetterTemplate,
+        on_delete=models.PROTECT,
+        related_name="offer_letters",
+    )
+    number = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.DRAFT)
+    offered_salary = models.DecimalField(max_digits=18, decimal_places=2, blank=True, null=True)
+    currency = models.CharField(max_length=3, blank=True, default="IDR")
+    pay_frequency = models.CharField(max_length=12, blank=True)
+    proposed_joining_date = models.DateField(blank=True, null=True)
+    contract_type = models.CharField(max_length=20, choices=EmploymentContract.ContractType.choices, blank=True)
+    benefits = models.TextField(blank=True)
+    other_compensation = models.TextField(blank=True)
+    offer_expiration_date = models.DateField(blank=True, null=True)
+    document_content = models.TextField(blank=True)
+    email_subject = models.CharField(max_length=255, blank=True)
+    email_body = models.TextField(blank=True)
+    approval_snapshot = models.JSONField(blank=True, default=dict, editable=False)
+    rejection_reason = models.TextField(blank=True, editable=False)
+    finalized_html_snapshot = models.TextField(blank=True, editable=False)
+    finalized_email_subject = models.CharField(max_length=255, blank=True, editable=False)
+    finalized_email_body = models.TextField(blank=True, editable=False)
+    finalized_at = models.DateTimeField(blank=True, null=True, editable=False)
+    sent_at = models.DateTimeField(blank=True, null=True, editable=False)
+
+    class Meta:
+        ordering = ["-created_at", "-pk"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["application"],
+                condition=models.Q(
+                    status__in=["draft", "waiting_approval", "approved", "finalized", "sent"]
+                ),
+                name="unique_active_recruit_offer_letter_application",
+            ),
+        ]
+        indexes = [
+            models.Index(fields=["company", "status", "created_at"], name="hr_offer_letter_status_idx"),
+        ]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.application_id and self.company_id and self.application.company_id != self.company_id:
+            errors["application"] = "Application must belong to the offering letter company."
+        if self.template_id and self.company_id and self.template.company_id != self.company_id:
+            errors["template"] = "Template must belong to the offering letter company."
+        if self.application_id and self.application.status not in {
+            RecruitmentApplication.Status.OFFER,
+            RecruitmentApplication.Status.HIRED,
+        }:
+            errors["application"] = "An offering letter requires an application in Offer or Hired stage."
+        if self.offered_salary is not None and self.offered_salary < 0:
+            errors["offered_salary"] = "Offered salary cannot be negative."
+        if errors:
+            raise ValidationError(errors)
+
+    def save(self, *args, **kwargs):
+        if self.pk:
+            previous_status = type(self).objects.filter(pk=self.pk).values_list("status", flat=True).first()
+            if (
+                previous_status is not None
+                and previous_status != self.status
+                and not getattr(self, "_offer_letter_status_transition", False)
+            ):
+                raise ValidationError({"status": "Use an offering letter workflow action to change status."})
+            if previous_status in {
+                self.Status.WAITING_APPROVAL,
+                self.Status.APPROVED,
+                self.Status.FINALIZED,
+                self.Status.SENT,
+                self.Status.CANCELLED,
+            } and not getattr(self, "_offer_letter_status_transition", False):
+                editable_fields = {
+                    "application",
+                    "template",
+                    "offered_salary",
+                    "currency",
+                    "pay_frequency",
+                    "proposed_joining_date",
+                    "contract_type",
+                    "benefits",
+                    "other_compensation",
+                    "offer_expiration_date",
+                    "document_content",
+                    "email_subject",
+                    "email_body",
+                }
+                if any(field in kwargs.get("update_fields", editable_fields) for field in editable_fields):
+                    raise ValidationError("Only draft offering letters can be edited.")
+        return super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.application.candidate.name} · {self.number}"
+
+
+class RecruitmentOfferLetterAudit(TimeStampedModel):
+    """Immutable lifecycle history for an offering letter."""
+
+    letter = models.ForeignKey(RecruitmentOfferLetter, on_delete=models.PROTECT, related_name="audits")
+    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="recruitment_offer_letter_audits")
+    event = models.CharField(max_length=40)
+    status_before = models.CharField(max_length=20, blank=True)
+    status_after = models.CharField(max_length=20)
+    actor = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="recruitment_offer_letter_audits",
+    )
+    reason = models.TextField(blank=True)
+    snapshot = models.JSONField(blank=True, default=dict)
+
+    class Meta:
+        ordering = ["-created_at", "-pk"]
+        indexes = [
+            models.Index(fields=["company", "letter", "created_at"], name="hr_offer_letter_audit_idx"),
+        ]
+
+    def save(self, *args, **kwargs):
+        if self.pk:
+            raise ValidationError("Offering letter audit records are immutable.")
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise ValidationError("Offering letter audit records cannot be deleted.")
+
+
+class RecruitmentScorecardTemplate(TimeStampedModel):
+    """Reusable, versioned interview rubric owned by one company."""
+
+    class Status(models.TextChoices):
+        DRAFT = "draft", "Draft"
+        ACTIVE = "active", "Active"
+        ARCHIVED = "archived", "Archived"
+
+    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="recruitment_scorecard_templates")
+    code = models.CharField(max_length=64)
+    name = models.CharField(max_length=160)
+    description = models.TextField(blank=True)
+    version = models.PositiveIntegerField(default=1)
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.DRAFT)
+    superseded_by = models.ForeignKey(
+        "self",
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="supersedes",
+    )
+
+    class Meta:
+        ordering = ["name", "version", "pk"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["company", "code", "version"],
+                name="unique_recruit_scorecard_version",
+            ),
+        ]
+        indexes = [
+            models.Index(fields=["company", "status", "code"], name="hr_recruit_scorecard_idx"),
+        ]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.version < 1:
+            errors["version"] = "Scorecard version must be at least 1."
+        if self.superseded_by_id:
+            successor = self.superseded_by
+            if successor and successor.company_id != self.company_id:
+                errors["superseded_by"] = "The successor scorecard must belong to the same company."
+            if successor and successor.code != self.code:
+                errors["superseded_by"] = "The successor scorecard must keep the same code."
+        if errors:
+            raise ValidationError(errors)
+
+    def save(self, *args, **kwargs):
+        if self.pk:
+            previous_status = type(self).objects.filter(pk=self.pk).values_list("status", flat=True).first()
+            if (
+                previous_status in {self.Status.ACTIVE, self.Status.ARCHIVED}
+                and not getattr(self, "_scorecard_status_transition", False)
+            ):
+                raise ValidationError("Published or archived scorecards are frozen. Create a new version instead.")
+            if (
+                previous_status is not None
+                and previous_status != self.status
+                and not getattr(self, "_scorecard_status_transition", False)
+            ):
+                raise ValidationError({"status": "Use a scorecard workflow action to change the status."})
+        return super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.name} v{self.version}"
+
+
+class RecruitmentScorecardCriterion(TimeStampedModel):
+    """One weighted rubric line; published templates are immutable."""
+
+    template = models.ForeignKey(
+        RecruitmentScorecardTemplate,
+        on_delete=models.CASCADE,
+        related_name="criteria",
+    )
+    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="recruitment_scorecard_criteria")
+    sequence = models.PositiveIntegerField(default=10)
+    label = models.CharField(max_length=160)
+    weight = models.PositiveSmallIntegerField(default=0, validators=[MaxValueValidator(100)])
+    minimum_score = models.PositiveSmallIntegerField(blank=True, null=True, validators=[MinValueValidator(1), MaxValueValidator(5)])
+    is_required = models.BooleanField(default=True)
+    rubric = models.TextField(blank=True)
+
+    class Meta:
+        ordering = ["template", "sequence", "pk"]
+        constraints = [
+            models.UniqueConstraint(fields=["template", "label"], name="unique_recruit_scorecard_criterion"),
+        ]
+        indexes = [
+            models.Index(fields=["company", "template", "sequence"], name="hr_recruit_scorecrit_idx"),
+        ]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.template_id and self.company_id and self.template.company_id != self.company_id:
+            errors["company"] = "The criterion company must match the scorecard company."
+        if self.template_id and self.template.status != RecruitmentScorecardTemplate.Status.DRAFT:
+            errors["template"] = "Published or archived scorecards cannot be edited. Create a new version instead."
+        if self.is_required and not self.rubric.strip():
+            errors["rubric"] = "Required criteria need rubric guidance."
+        if errors:
+            raise ValidationError(errors)
+
+    def save(self, *args, **kwargs):
+        if self.template_id:
+            template_status = RecruitmentScorecardTemplate.objects.filter(pk=self.template_id).values_list(
+                "status", flat=True
+            ).first()
+            if template_status and template_status != RecruitmentScorecardTemplate.Status.DRAFT:
+                raise ValidationError("Published or archived scorecards cannot be edited.")
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        if self.template_id and self.template.status != RecruitmentScorecardTemplate.Status.DRAFT:
+            raise ValidationError("Published or archived scorecards cannot be edited.")
+        return super().delete(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.template} · {self.label}"
+
+
+class RecruitmentInterviewPanel(TimeStampedModel):
+    """One interview review round with a frozen scorecard rubric."""
+
+    class Status(models.TextChoices):
+        DRAFT = "draft", "Draft"
+        WAITING_INPUTS = "waiting_inputs", "Waiting for Interviewer Inputs"
+        READY_FOR_REVIEW = "ready_for_review", "Ready for Review"
+        FINALIZED = "finalized", "Finalized"
+        CANCELLED = "cancelled", "Cancelled"
+
+    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="recruitment_interview_panels")
+    application = models.ForeignKey(
+        RecruitmentApplication,
+        on_delete=models.PROTECT,
+        related_name="scorecard_panels",
+    )
+    interview = models.ForeignKey(
+        RecruitmentInterview,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="scorecard_panels",
+    )
+    template = models.ForeignKey(
+        RecruitmentScorecardTemplate,
+        on_delete=models.PROTECT,
+        related_name="interview_panels",
+    )
+    name = models.CharField(max_length=160)
+    panel_chair = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="recruitment_scorecard_chairs",
+    )
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.DRAFT)
+    shared_note = models.TextField(blank=True)
+    finalized_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="recruitment_scorecard_finalized_panels",
+    )
+    finalized_at = models.DateTimeField(blank=True, null=True, editable=False)
+    cancel_reason = models.TextField(blank=True)
+
+    class Meta:
+        ordering = ["-created_at", "-pk"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["application", "template"],
+                condition=models.Q(status__in=["draft", "waiting_inputs", "ready_for_review"]),
+                name="unique_active_recruit_interview_panel",
+            ),
+        ]
+        indexes = [
+            models.Index(fields=["company", "status", "created_at"], name="hr_recruit_panel_status_idx"),
+        ]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.application_id and self.company_id and self.application.company_id != self.company_id:
+            errors["application"] = "Application must belong to the panel company."
+        if self.interview_id and self.application_id and self.interview.application_id != self.application_id:
+            errors["interview"] = "Interview must belong to the panel application."
+        if self.template_id and self.company_id and self.template.company_id != self.company_id:
+            errors["template"] = "Scorecard template must belong to the panel company."
+        if self.template_id and self.template.status != RecruitmentScorecardTemplate.Status.ACTIVE:
+            errors["template"] = "Only an active scorecard template can be used for an interview panel."
+        if errors:
+            raise ValidationError(errors)
+
+    def save(self, *args, **kwargs):
+        is_new = self.pk is None
+        if is_new and self.template.status != RecruitmentScorecardTemplate.Status.ACTIVE:
+            raise ValidationError("Only an active scorecard template can be used for an interview panel.")
+        if self.pk:
+            previous_status = type(self).objects.filter(pk=self.pk).values_list("status", flat=True).first()
+            if (
+                previous_status is not None
+                and previous_status != self.status
+                and not getattr(self, "_panel_status_transition", False)
+            ):
+                raise ValidationError({"status": "Use a scorecard panel workflow action to change the status."})
+            if previous_status in {self.Status.FINALIZED, self.Status.CANCELLED}:
+                raise ValidationError("Finalized or cancelled scorecard panels are immutable.")
+        super().save(*args, **kwargs)
+        if is_new and not self.criteria.exists():
+            source_rows = list(
+                self.template.criteria.order_by("sequence", "pk").values(
+                    "sequence", "label", "weight", "minimum_score", "is_required", "rubric", "id"
+                )
+            )
+            RecruitmentInterviewPanelCriterion.objects.bulk_create([
+                RecruitmentInterviewPanelCriterion(
+                    panel=self,
+                    source_criterion_id=row["id"],
+                    sequence=row["sequence"],
+                    label=row["label"],
+                    weight=row["weight"],
+                    minimum_score=row["minimum_score"],
+                    is_required=row["is_required"],
+                    rubric=row["rubric"],
+                    company_id=self.company_id,
+                )
+                for row in source_rows
+            ])
+
+    def __str__(self):
+        return f"{self.name} · {self.application}"
+
+
+class RecruitmentInterviewPanelCriterion(TimeStampedModel):
+    """Frozen copy of one template criterion used by a panel."""
+
+    panel = models.ForeignKey(RecruitmentInterviewPanel, on_delete=models.CASCADE, related_name="criteria")
+    source_criterion = models.ForeignKey(
+        RecruitmentScorecardCriterion,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="panel_snapshots",
+    )
+    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="recruitment_panel_criteria")
+    sequence = models.PositiveIntegerField(default=10)
+    label = models.CharField(max_length=160)
+    weight = models.PositiveSmallIntegerField(default=0, validators=[MaxValueValidator(100)])
+    minimum_score = models.PositiveSmallIntegerField(blank=True, null=True, validators=[MinValueValidator(1), MaxValueValidator(5)])
+    is_required = models.BooleanField(default=True)
+    rubric = models.TextField(blank=True)
+
+    class Meta:
+        ordering = ["panel", "sequence", "pk"]
+        constraints = [
+            models.UniqueConstraint(fields=["panel", "label"], name="unique_recruit_panel_criterion"),
+        ]
+
+    def save(self, *args, **kwargs):
+        if self.pk:
+            panel_status = RecruitmentInterviewPanel.objects.filter(pk=self.panel_id).values_list(
+                "status", flat=True
+            ).first()
+            if panel_status in {
+                RecruitmentInterviewPanel.Status.WAITING_INPUTS,
+                RecruitmentInterviewPanel.Status.READY_FOR_REVIEW,
+                RecruitmentInterviewPanel.Status.FINALIZED,
+                RecruitmentInterviewPanel.Status.CANCELLED,
+            }:
+                raise ValidationError("A panel rubric cannot be edited after interviewer inputs start.")
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        panel_status = RecruitmentInterviewPanel.objects.filter(pk=self.panel_id).values_list(
+            "status", flat=True
+        ).first()
+        if panel_status != RecruitmentInterviewPanel.Status.DRAFT:
+            raise ValidationError("A panel rubric cannot be deleted after interviewer inputs start.")
+        return super().delete(*args, **kwargs)
+
+
+class RecruitmentInterviewPanelMember(TimeStampedModel):
+    """One interviewer slot on a scorecard panel."""
+
+    class ParticipationStatus(models.TextChoices):
+        PENDING = "pending", "Pending"
+        SUBMITTED = "submitted", "Submitted"
+        SKIPPED = "skipped", "Skipped"
+        NOT_ATTENDED = "not_attended", "Not Attended"
+        EXCUSED = "excused", "Excused"
+
+    panel = models.ForeignKey(RecruitmentInterviewPanel, on_delete=models.CASCADE, related_name="members")
+    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="recruitment_panel_members")
+    interviewer = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="recruitment_scorecard_memberships",
+    )
+    is_required = models.BooleanField(default=True)
+    participation_status = models.CharField(max_length=20, choices=ParticipationStatus.choices, default=ParticipationStatus.PENDING)
+    participation_reason = models.TextField(blank=True)
+
+    class Meta:
+        ordering = ["panel", "interviewer_id", "pk"]
+        constraints = [
+            models.UniqueConstraint(fields=["panel", "interviewer"], name="unique_recruit_panel_member"),
+        ]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.panel_id and self.company_id and self.panel.company_id != self.company_id:
+            errors["company"] = "Panel member company must match the panel company."
+        if self.participation_status in {
+            self.ParticipationStatus.SKIPPED,
+            self.ParticipationStatus.NOT_ATTENDED,
+            self.ParticipationStatus.EXCUSED,
+        } and not self.participation_reason.strip():
+            errors["participation_reason"] = "A reason is required for this participation status."
+        if errors:
+            raise ValidationError(errors)
+
+    def save(self, *args, **kwargs):
+        if self.panel_id:
+            panel_status = RecruitmentInterviewPanel.objects.filter(pk=self.panel_id).values_list(
+                "status", flat=True
+            ).first()
+            if panel_status in {RecruitmentInterviewPanel.Status.FINALIZED, RecruitmentInterviewPanel.Status.CANCELLED}:
+                raise ValidationError("Finalized or cancelled panels cannot change interviewer membership.")
+        return super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.panel} · {self.interviewer}"
+
+
+class RecruitmentInterviewEvaluation(TimeStampedModel):
+    """One interviewer evaluation, submitted independently from other members."""
+
+    class Status(models.TextChoices):
+        DRAFT = "draft", "Draft"
+        SUBMITTED = "submitted", "Submitted"
+
+    class Recommendation(models.TextChoices):
+        STRONG_HIRE = "strong_hire", "Strong Hire"
+        HIRE = "hire", "Hire"
+        LEAN_HIRE = "lean_hire", "Lean Hire"
+        LEAN_NO_HIRE = "lean_no_hire", "Lean No Hire"
+        NO_HIRE = "no_hire", "No Hire"
+
+    panel = models.ForeignKey(RecruitmentInterviewPanel, on_delete=models.CASCADE, related_name="evaluations")
+    member = models.OneToOneField(RecruitmentInterviewPanelMember, on_delete=models.PROTECT, related_name="evaluation")
+    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="recruitment_interview_evaluations")
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.DRAFT)
+    recommendation = models.CharField(max_length=20, choices=Recommendation.choices, blank=True)
+    overall_note = models.TextField(blank=True)
+    submitted_at = models.DateTimeField(blank=True, null=True, editable=False)
+
+    class Meta:
+        ordering = ["-created_at", "-pk"]
+        indexes = [
+            models.Index(fields=["company", "status", "created_at"], name="hr_recruit_eval_status_idx"),
+        ]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.panel_id and self.member_id and self.member.panel_id != self.panel_id:
+            errors["member"] = "Evaluation member must belong to the selected panel."
+        if self.panel_id and self.company_id and self.panel.company_id != self.company_id:
+            errors["company"] = "Evaluation company must match the panel company."
+        if errors:
+            raise ValidationError(errors)
+
+    def save(self, *args, **kwargs):
+        if self.pk:
+            previous_status = type(self).objects.filter(pk=self.pk).values_list("status", flat=True).first()
+            if previous_status == self.Status.SUBMITTED and not getattr(self, "_evaluation_status_transition", False):
+                raise ValidationError("Submitted evaluations are immutable until a reopen workflow exists.")
+            if self.panel.status in {
+                RecruitmentInterviewPanel.Status.FINALIZED,
+                RecruitmentInterviewPanel.Status.CANCELLED,
+            }:
+                raise ValidationError("Finalized or cancelled panels cannot change evaluations.")
+        return super().save(*args, **kwargs)
+
+    def weighted_score(self):
+        lines = list(self.lines.select_related("criterion"))
+        scored = [line for line in lines if line.score is not None]
+        denominator = sum(line.criterion.weight for line in scored)
+        if not denominator:
+            return None
+        numerator = sum(Decimal(line.score) * Decimal(line.criterion.weight) for line in scored)
+        return (numerator / Decimal(denominator)).quantize(Decimal("0.01"))
+
+    def __str__(self):
+        return f"{self.panel} · {self.member.interviewer}"
+
+
+class RecruitmentInterviewEvaluationLine(TimeStampedModel):
+    """One criterion result inside one interviewer evaluation."""
+
+    class ScoreState(models.TextChoices):
+        NOT_OBSERVED = "not_observed", "Not Observed"
+        NOT_APPLICABLE = "not_applicable", "Not Applicable"
+        RECUSED = "recused", "Recused"
+
+    evaluation = models.ForeignKey(RecruitmentInterviewEvaluation, on_delete=models.CASCADE, related_name="lines")
+    criterion = models.ForeignKey(RecruitmentInterviewPanelCriterion, on_delete=models.PROTECT, related_name="evaluation_lines")
+    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="recruitment_evaluation_lines")
+    score = models.PositiveSmallIntegerField(blank=True, null=True, validators=[MinValueValidator(1), MaxValueValidator(5)])
+    score_state = models.CharField(max_length=20, choices=ScoreState.choices, blank=True)
+    note = models.TextField(blank=True)
+
+    class Meta:
+        ordering = ["criterion__sequence", "pk"]
+        constraints = [
+            models.UniqueConstraint(fields=["evaluation", "criterion"], name="unique_recruit_evaluation_line"),
+        ]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.evaluation_id and self.criterion_id and self.criterion.panel_id != self.evaluation.panel_id:
+            errors["criterion"] = "Evaluation criterion must belong to the evaluation panel."
+        if self.evaluation_id and self.company_id and self.evaluation.company_id != self.company_id:
+            errors["company"] = "Evaluation line company must match the evaluation company."
+        if self.score is not None and self.score_state:
+            errors["score_state"] = "Choose a numeric score or a score state, not both."
+        if self.score is None and not self.score_state:
+            errors["score"] = "Enter a score or choose a score state."
+        if errors:
+            raise ValidationError(errors)
+
+    def save(self, *args, **kwargs):
+        if self.evaluation.status == RecruitmentInterviewEvaluation.Status.SUBMITTED:
+            raise ValidationError("Submitted evaluations are immutable.")
+        if self.evaluation.panel.status in {
+            RecruitmentInterviewPanel.Status.FINALIZED,
+            RecruitmentInterviewPanel.Status.CANCELLED,
+        }:
+            raise ValidationError("Finalized or cancelled panels cannot change evaluation lines.")
+        return super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.evaluation} · {self.criterion.label}"
 
 
 class Appraisal(TimeStampedModel):
@@ -1392,10 +3090,62 @@ class JobPosition(TimeStampedModel):
     planned_headcount = models.PositiveIntegerField(default=1)
     description = models.TextField(blank=True)
     active = models.BooleanField(default=True)
+    recruitment_enabled = models.BooleanField(default=False)
+    portal_slug = models.SlugField(max_length=140, blank=True, default="")
+    portal_published_at = models.DateTimeField(blank=True, null=True)
+    portal_deadline = models.DateField(blank=True, null=True)
+    portal_featured = models.BooleanField(default=False)
+    portal_description = models.TextField(blank=True)
 
     class Meta:
         ordering = ["name"]
-        constraints = [models.UniqueConstraint(fields=["company", "code"], name="unique_job_position_code_per_company")]
+        constraints = [
+            models.UniqueConstraint(fields=["company", "code"], name="unique_job_position_code_per_company"),
+            models.UniqueConstraint(
+                fields=["company", "portal_slug"],
+                condition=~models.Q(portal_slug=""),
+                name="unique_job_position_portal_slug_per_company",
+            ),
+        ]
+        indexes = [
+            models.Index(
+                fields=["company", "active", "recruitment_enabled", "portal_published_at"],
+                name="hr_job_portal_publish_idx",
+            ),
+        ]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.portal_published_at and not self.recruitment_enabled:
+            errors["recruitment_enabled"] = "Enable recruitment before publishing a portal vacancy."
+        if self.portal_published_at and not self.portal_slug:
+            errors["portal_slug"] = "A portal slug is required for a published vacancy."
+        if self.portal_deadline and self.portal_published_at and self.portal_deadline < self.portal_published_at.date():
+            errors["portal_deadline"] = "Portal deadline cannot be before the publish date."
+        if errors:
+            raise ValidationError(errors)
+
+    def save(self, *args, **kwargs):
+        if self.portal_slug or self.recruitment_enabled or self.portal_published_at:
+            self.portal_slug = slugify(self.portal_slug or self.code)[:140]
+        return super().save(*args, **kwargs)
+
+    @property
+    def is_portal_published(self):
+        now = timezone.now()
+        return bool(
+            self.active
+            and self.recruitment_enabled
+            and self.portal_slug
+            and self.portal_published_at
+            and self.portal_published_at <= now
+            and (not self.portal_deadline or self.portal_deadline >= timezone.localdate())
+        )
+
+    @property
+    def public_description(self):
+        return self.portal_description or self.description
 
     def __str__(self):
         return f"{self.code} - {self.name}"
@@ -6537,18 +8287,161 @@ class LiveTrackingSession(TimeStampedModel):
         CANCELLED = "cancelled", "Cancelled"
 
     employee = models.ForeignKey(Employee, on_delete=models.PROTECT, related_name="live_tracking_sessions")
+    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="live_tracking_sessions")
+    policy = models.ForeignKey(
+        "LiveTrackingPolicy",
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="sessions",
+    )
+    attendance = models.ForeignKey(
+        "core.Attendance",
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="live_tracking_sessions",
+    )
+    attendance_raw = models.ForeignKey(
+        "RawAttendance",
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="live_tracking_sessions",
+    )
     started_at = models.DateTimeField(blank=True, null=True)
     stopped_at = models.DateTimeField(blank=True, null=True)
+    start_trigger = models.CharField(max_length=20, default="manual")
+    stop_reason = models.CharField(max_length=30, blank=True)
+    purpose = models.TextField(blank=True)
+    mobile_session_ref = models.CharField(max_length=120, blank=True)
+    device_uuid = models.CharField(max_length=120, blank=True)
+    start_latitude = models.DecimalField(max_digits=10, decimal_places=7, blank=True, null=True)
+    start_longitude = models.DecimalField(max_digits=10, decimal_places=7, blank=True, null=True)
     last_latitude = models.DecimalField(max_digits=10, decimal_places=7, blank=True, null=True)
     last_longitude = models.DecimalField(max_digits=10, decimal_places=7, blank=True, null=True)
+    last_accuracy_meters = models.DecimalField(max_digits=8, decimal_places=2, blank=True, null=True)
+    last_address = models.CharField(max_length=255, blank=True)
+    last_ping_at = models.DateTimeField(blank=True, null=True)
+    location_count = models.PositiveIntegerField(default=0)
     status = models.CharField(max_length=16, choices=Status.choices, default=Status.DRAFT)
     notes = models.TextField(blank=True)
 
     class Meta:
         ordering = ["-created_at"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["employee"],
+                condition=models.Q(status="running"),
+                name="unique_running_live_tracking_employee",
+            )
+        ]
+
+    def clean(self):
+        super().clean()
+        if self.employee_id and self.company_id and self.employee.company_id != self.company_id:
+            raise ValidationError("Live tracking employee must belong to the session company.")
+        if self.policy_id and self.company_id and self.policy.company_id != self.company_id:
+            raise ValidationError("Live tracking policy must belong to the session company.")
 
     def __str__(self):
         return f"{self.employee} - {self.get_status_display()}"
+
+
+class LiveTrackingPolicy(TimeStampedModel):
+    """Company-level policy used by the mobile Live Duty vertical slice."""
+
+    class AccuracyMode(models.TextChoices):
+        WARN_ONLY = "warn_only", "Warn Only"
+        REJECT_PING = "reject_ping", "Reject Ping"
+
+    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="live_tracking_policies")
+    name = models.CharField(max_length=120)
+    active = models.BooleanField(default=True)
+    require_active_attendance = models.BooleanField(default=True)
+    require_purpose = models.BooleanField(default=True)
+    auto_stop_on_checkout = models.BooleanField(default=True)
+    foreground_interval_seconds = models.PositiveIntegerField(default=60)
+    background_interval_seconds = models.PositiveIntegerField(default=180)
+    stale_after_seconds = models.PositiveIntegerField(default=420)
+    min_accuracy_meters = models.PositiveIntegerField(default=100)
+    accuracy_mode = models.CharField(
+        max_length=20,
+        choices=AccuracyMode.choices,
+        default=AccuracyMode.WARN_ONLY,
+    )
+
+    class Meta:
+        ordering = ["company_id", "name", "pk"]
+        constraints = [
+            models.UniqueConstraint(fields=["company", "name"], name="unique_live_tracking_policy_name")
+        ]
+
+    def clean(self):
+        super().clean()
+        if self.stale_after_seconds <= self.background_interval_seconds:
+            raise ValidationError({"stale_after_seconds": "Stale threshold must exceed background interval."})
+
+    def __str__(self):
+        return f"{self.company} - {self.name}"
+
+
+class LiveTrackingLocation(TimeStampedModel):
+    """Immutable GPS ping captured during one Live Tracking session."""
+
+    session = models.ForeignKey(LiveTrackingSession, on_delete=models.CASCADE, related_name="locations")
+    employee = models.ForeignKey(Employee, on_delete=models.PROTECT, related_name="live_tracking_locations")
+    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="live_tracking_locations")
+    policy = models.ForeignKey(
+        LiveTrackingPolicy,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="locations",
+    )
+    client_event_id = models.CharField(max_length=120, blank=True)
+    ping_time = models.DateTimeField(default=timezone.now)
+    received_at = models.DateTimeField(default=timezone.now, editable=False)
+    latitude = models.DecimalField(max_digits=10, decimal_places=7)
+    longitude = models.DecimalField(max_digits=10, decimal_places=7)
+    accuracy_meters = models.DecimalField(max_digits=8, decimal_places=2, blank=True, null=True)
+    altitude_meters = models.DecimalField(max_digits=10, decimal_places=2, blank=True, null=True)
+    speed_mps = models.DecimalField(max_digits=10, decimal_places=3, blank=True, null=True)
+    heading_degrees = models.DecimalField(max_digits=7, decimal_places=2, blank=True, null=True)
+    battery_level = models.DecimalField(max_digits=5, decimal_places=2, blank=True, null=True)
+    is_mock_location = models.BooleanField(default=False)
+    is_low_accuracy = models.BooleanField(default=False)
+    app_state = models.CharField(max_length=20, default="foreground")
+    source = models.CharField(max_length=20, default="mobile_gps")
+    address = models.CharField(max_length=255, blank=True)
+    raw_payload = models.JSONField(default=dict, blank=True)
+
+    class Meta:
+        ordering = ["ping_time", "pk"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["session", "client_event_id"],
+                condition=~models.Q(client_event_id=""),
+                name="unique_live_tracking_client_event",
+            )
+        ]
+        indexes = [
+            models.Index(fields=["employee", "ping_time"], name="hr_live_loc_employee_time_idx"),
+            models.Index(fields=["session", "ping_time"], name="hr_live_loc_session_time_idx"),
+        ]
+
+    def clean(self):
+        super().clean()
+        if self.session_id:
+            if self.employee_id != self.session.employee_id:
+                raise ValidationError("Location employee must match the session employee.")
+            if self.company_id != self.session.company_id:
+                raise ValidationError("Location company must match the session company.")
+        if self.policy_id and self.company_id and self.policy.company_id != self.company_id:
+            raise ValidationError("Location policy must belong to the session company.")
+
+    def __str__(self):
+        return f"{self.session_id} @ {self.ping_time:%Y-%m-%d %H:%M:%S}"
 
 
 class AttendanceRecompute(TimeStampedModel):

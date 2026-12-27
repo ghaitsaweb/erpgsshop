@@ -1,0 +1,59 @@
+{% extends "base.html" %}
+{% block title %}{{ feature.title }} · ERP GSSHOP{% endblock %}
+{% block page_title %}{{ feature.title }}{% endblock %}
+{% block content %}
+  <section class="module-hero">
+    <div class="module-hero-main">
+      <span class="module-mark">T</span>
+      <div>
+        <p class="eyebrow light">{{ app.name }} · {{ feature.group }}</p>
+        <h2>{{ feature.title }}</h2>
+        <p>Performance planning visibility within your permitted company and employee scope.</p>
+      </div>
+    </div>
+  </section>
+
+  <section class="panel accounting-report-filters">
+    <form method="get" class="accounting-filter-grid">
+      <label>
+        <span>Performance cycle</span>
+        <select name="cycle">
+          {% for option in analytics.cycle_options %}
+            <option value="{{ option.pk }}"{% if analytics.cycle.pk == option.pk %} selected{% endif %}>{{ option.code }} · {{ option.name }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <div class="accounting-filter-actions"><button class="btn btn-primary" type="submit">Apply</button></div>
+    </form>
+    {% if analytics.filter_error %}<p class="accounting-filter-error">{{ analytics.filter_error }}</p>{% endif %}
+    {% if analytics.cycle %}<p class="muted">{{ analytics.cycle.planned_start_date|date:"d M Y" }} – {{ analytics.cycle.planned_end_date|date:"d M Y" }} · {{ analytics.cycle.get_status_display }}</p>{% endif %}
+  </section>
+
+  <section class="metric-grid">
+    {% for metric in analytics.metrics %}
+      <article class="metric-card {{ metric.tone }}"><span class="metric-dot"></span><p>{{ metric.label }}</p><strong>{{ metric.value }}</strong><small>{{ metric.detail }}</small></article>
+    {% endfor %}
+  </section>
+
+  <div class="dashboard-grid">
+    <section class="panel">
+      <div class="panel-head"><div><p class="eyebrow">Goal tracking</p><h2>Goal health</h2></div></div>
+      <div class="table-wrap"><table><thead><tr><th>Health</th><th class="align-right">Goals</th></tr></thead><tbody>
+        {% for row in analytics.health_rows %}<tr><td><strong>{{ row.label }}</strong></td><td class="align-right">{{ row.total }}</td></tr>{% empty %}<tr><td colspan="2" class="empty">No active or completed goals in this cycle.</td></tr>{% endfor %}
+      </tbody></table></div>
+    </section>
+    <section class="panel">
+      <div class="panel-head"><div><p class="eyebrow">Planning status</p><h2>Goal status</h2></div></div>
+      <div class="table-wrap"><table><thead><tr><th>Status</th><th class="align-right">Goals</th></tr></thead><tbody>
+        {% for row in analytics.goal_status_rows %}<tr><td><strong>{{ row.label }}</strong></td><td class="align-right">{{ row.total }}</td></tr>{% empty %}<tr><td colspan="2" class="empty">No goals in this cycle.</td></tr>{% endfor %}
+      </tbody></table></div>
+    </section>
+  </div>
+
+  <section class="panel">
+    <div class="panel-head"><div><p class="eyebrow">Review completion</p><h2>Review status</h2></div></div>
+    <div class="table-wrap"><table><thead><tr><th>Status</th><th class="align-right">Reviews</th></tr></thead><tbody>
+      {% for row in analytics.review_status_rows %}<tr><td><strong>{{ row.label }}</strong></td><td class="align-right">{{ row.total }}</td></tr>{% empty %}<tr><td colspan="2" class="empty">No reviews in this cycle.</td></tr>{% endfor %}
+    </tbody></table></div>
+  </section>
+{% endblock %}

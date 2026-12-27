@@ -21,6 +21,64 @@
   const layoutInput = document.querySelector('[data-entity-layout-input]');
   const listControls = document.querySelector('[data-list-layout-control]');
 
+  const importWizardLinks = Array.from(document.querySelectorAll('[data-import-wizard-modal]'));
+  const importWizardDialog = document.querySelector('[data-import-wizard-dialog]');
+  const importWizardFrame = importWizardDialog?.querySelector('[data-import-wizard-frame]');
+  const loadImportWizard = async (url, options = {}) => {
+    if (!importWizardFrame) return;
+    importWizardFrame.hidden = false;
+    importWizardFrame.innerHTML = '<p class="import-wizard-loading">Loading import wizard…</p>';
+    try {
+      const response = await fetch(url, {
+        ...options,
+        headers: { 'X-Requested-With': 'XMLHttpRequest', ...(options.headers || {}) },
+      });
+      if (response.redirected && response.url.includes('/login/')) {
+        window.location.assign(response.url);
+        return;
+      }
+      importWizardFrame.innerHTML = await response.text();
+    } catch (error) {
+      importWizardFrame.innerHTML = '<p class="import-wizard-error">The import wizard could not be loaded. Refresh and try again.</p>';
+    }
+  };
+  const closeImportWizard = () => {
+    if (!importWizardDialog) return;
+    importWizardDialog.close();
+    if (importWizardFrame) {
+      importWizardFrame.replaceChildren();
+      importWizardFrame.hidden = true;
+    }
+  };
+  if (importWizardLinks.length && importWizardDialog && importWizardFrame) {
+    importWizardLinks.forEach((link) => {
+      link.addEventListener('click', (event) => {
+        if (!importWizardDialog.showModal) return;
+        event.preventDefault();
+        importWizardDialog.showModal();
+        loadImportWizard(link.href);
+      });
+    });
+    importWizardFrame.addEventListener('submit', (event) => {
+      const form = event.target.closest('form');
+      if (!form) return;
+      event.preventDefault();
+      const submit = form.querySelector('button[type="submit"]');
+      if (submit) submit.disabled = true;
+      loadImportWizard(form.action || window.location.href, { method: 'POST', body: new FormData(form) });
+    });
+    importWizardDialog.querySelector('[data-close-import-wizard]')?.addEventListener('click', closeImportWizard);
+    importWizardDialog.addEventListener('click', (event) => {
+      if (event.target === importWizardDialog) closeImportWizard();
+    });
+    importWizardDialog.addEventListener('close', () => {
+      if (importWizardFrame) {
+        importWizardFrame.replaceChildren();
+        importWizardFrame.hidden = true;
+      }
+    });
+  }
+
   if (layoutSwitcher && listLayout && kanbanLayout) {
     const switchLayout = (nextLayout) => {
       listLayout.hidden = nextLayout !== 'list';

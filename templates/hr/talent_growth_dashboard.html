@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+{% block title %}{{ feature.title }} · ERP GSSHOP{% endblock %}
+{% block page_title %}{{ feature.title }}{% endblock %}
+{% block content %}
+  <section class="module-hero"><div class="module-hero-main"><span class="module-mark">G</span><div><p class="eyebrow light">{{ app.name }} · {{ feature.group }}</p><h2>{{ feature.title }}</h2><p>Growth &amp; Mobility visibility within your permitted company and employee scope.</p></div></div></section>
+  <section class="metric-grid">
+    {% for metric in analytics.metrics %}<article class="metric-card {{ metric.tone }}"><span class="metric-dot"></span><p>{{ metric.label }}</p><strong>{{ metric.value }}</strong><small>{{ metric.detail }}</small></article>{% endfor %}
+  </section>
+  <div class="dashboard-grid">
+    <section class="panel"><div class="panel-head"><div><p class="eyebrow">Development</p><h2>IDP status</h2></div></div><div class="table-wrap"><table><thead><tr><th>Status</th><th class="align-right">Plans</th></tr></thead><tbody>{% for row in analytics.idp_status_rows %}<tr><td><strong>{{ row.label }}</strong></td><td class="align-right">{{ row.total }}</td></tr>{% empty %}<tr><td colspan="2" class="empty">No development plans.</td></tr>{% endfor %}</tbody></table></div></section>
+    <section class="panel"><div class="panel-head"><div><p class="eyebrow">Talent pools</p><h2>Pool type</h2></div><small>{{ analytics.pool_member_count }} scoped members</small></div><div class="table-wrap"><table><thead><tr><th>Pool Type</th><th class="align-right">Pools</th></tr></thead><tbody>{% for row in analytics.pool_type_rows %}<tr><td><strong>{{ row.label }}</strong></td><td class="align-right">{{ row.total }}</td></tr>{% empty %}<tr><td colspan="2" class="empty">No talent pools.</td></tr>{% endfor %}</tbody></table></div></section>
+  </div>
+  <section class="panel"><div class="panel-head"><div><p class="eyebrow">Succession coverage</p><h2>Vacancy risk</h2></div></div><div class="table-wrap"><table><thead><tr><th>Risk</th><th class="align-right">Plans</th></tr></thead><tbody>{% for row in analytics.succession_risk_rows %}<tr><td><strong>{{ row.label }}</strong></td><td class="align-right">{{ row.total }}</td></tr>{% empty %}<tr><td colspan="2" class="empty">No succession plans.</td></tr>{% endfor %}</tbody></table></div></section>
+{% endblock %}

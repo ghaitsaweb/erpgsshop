@@ -10,6 +10,7 @@ from .contracts import transition_employment_contract
 from .leave_allocation_requests import transition_leave_allocation_request
 from .leave_requests import transition_leave_request
 from .payroll_workflow import transition_payroll_run
+from .recruitment import transition_manpower_plan, transition_manpower_requisition
 
 
 def submit_contract_for_approval(contract, actor):
@@ -54,6 +55,30 @@ def _payroll_run_decision_url(run):
 
 def _payroll_run_is_legacy_pending(run):
     return run.status == run.Status.SUBMITTED and run.approval_status == "pending"
+
+
+def _manpower_requisition_submit(requisition, actor):
+    return transition_manpower_requisition(requisition, "submit", actor)
+
+
+def _manpower_requisition_lifecycle(requisition, action, actor, reason=""):
+    return transition_manpower_requisition(requisition, action, actor, reason=reason)
+
+
+def _manpower_requisition_result(requisition, action, actor, reason=""):
+    return transition_manpower_requisition(requisition, action, actor, reason=reason)
+
+
+def _manpower_plan_submit(plan, actor):
+    return transition_manpower_plan(plan, "submit", actor)
+
+
+def _manpower_plan_lifecycle(plan, action, actor, reason=""):
+    return transition_manpower_plan(plan, action, actor, reason=reason)
+
+
+def _manpower_plan_result(plan, action, actor, reason=""):
+    return transition_manpower_plan(plan, action, actor, reason=reason)
 
 
 def _apply_leave_transition(request, action, actor, transition, reason=""):
@@ -165,4 +190,24 @@ def register_hr_approval_adapters():
         company_id=lambda run: run.company_id,
         decision_url=_payroll_run_decision_url,
         legacy_pending=_payroll_run_is_legacy_pending,
+    )
+    register_approval_adapter(
+        "gsshop_hr.manpowerrequisition",
+        submit=_manpower_requisition_submit,
+        lifecycle=_manpower_requisition_lifecycle,
+        result=_manpower_requisition_result,
+        company_id=lambda requisition: requisition.company_id,
+        decision_url=lambda requisition: reverse(
+            "entity_edit", kwargs={"entity": "manpower-requisitions", "pk": requisition.pk}
+        ),
+    )
+    register_approval_adapter(
+        "gsshop_hr.manpowerplan",
+        submit=_manpower_plan_submit,
+        lifecycle=_manpower_plan_lifecycle,
+        result=_manpower_plan_result,
+        company_id=lambda plan: plan.company_id,
+        decision_url=lambda plan: reverse(
+            "entity_edit", kwargs={"entity": "manpower-plans", "pk": plan.pk}
+        ),
     )

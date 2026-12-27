@@ -244,6 +244,10 @@ from modules.approval_workflow.services import (
     submit_for_approval,
 )
 from modules.hr.access import can_hr_entity_action, can_hr_workflow_action, scope_hr_form, scope_hr_queryset
+from modules.hr.live_tracking import (
+    live_tracking_detail_context,
+    transition_live_tracking_session,
+)
 from modules.hr.training_views import training_conduct_form, training_conduct_list
 from modules.purchase.access import (
     can_purchase_entity_action,
@@ -315,9 +319,9 @@ LOAN_REQUEST_WORKFLOW = {
 }
 
 LIVE_TRACKING_WORKFLOW = {
-    "start": {"label": "Start", "from": ["draft", "stopped"], "to": "running", "primary": True},
-    "stop": {"label": "Stop", "from": ["running"], "to": "stopped", "primary": True},
-    "cancel": {"label": "Cancel", "from": ["draft", "running"], "to": "cancelled"},
+    "start": {"label": "Start", "from": ["draft", "stopped"], "to": "running", "primary": True, "handler": transition_live_tracking_session},
+    "stop": {"label": "Stop", "from": ["running"], "to": "stopped", "primary": True, "handler": transition_live_tracking_session},
+    "cancel": {"label": "Cancel", "from": ["draft", "running"], "to": "cancelled", "handler": transition_live_tracking_session},
 }
 
 ENTITY_CONFIG = {
@@ -511,9 +515,9 @@ ENTITY_CONFIG = {
         "model": JobPosition,
         "title": "Job Positions",
         "singular": "Job Position",
-        "columns": [("code", "Code"), ("name", "Position"), ("department", "Department"), ("planned_headcount", "Headcount"), ("active", "Active")],
+        "columns": [("code", "Code"), ("name", "Position"), ("department", "Department"), ("planned_headcount", "Headcount"), ("active", "Active"), ("recruitment_enabled", "Recruitment"), ("portal_published_at", "Portal Published")],
         "search": ["code", "name", "department__name"],
-        "form_fields": ["company", "department", "code", "name", "planned_headcount", "description", "active"],
+        "form_fields": ["company", "department", "code", "name", "planned_headcount", "description", "active", "recruitment_enabled", "portal_slug", "portal_published_at", "portal_deadline", "portal_featured", "portal_description"],
         "select_related": ["company", "department"],
     },
     "employee-change-requests": {
@@ -1086,9 +1090,20 @@ ENTITY_CONFIG.update(
             "singular": "Live Tracking Session",
             "columns": [("employee", "Employee"), ("started_at", "Started"), ("stopped_at", "Stopped"), ("status", "Status")],
             "search": ["employee__employee_id", "employee__name", "notes"],
-            "form_fields": ["employee", "started_at", "stopped_at", "last_latitude", "last_longitude", "notes"],
-            "select_related": ["employee"],
+            "form_fields": [
+                "employee", "company", "policy", "attendance", "attendance_raw",
+                "start_trigger", "started_at", "stopped_at", "stop_reason", "purpose",
+                "mobile_session_ref", "device_uuid", "start_latitude", "start_longitude",
+                "last_latitude", "last_longitude", "last_accuracy_meters", "last_address",
+                "last_ping_at", "location_count", "notes",
+            ],
+            "select_related": ["employee", "company", "policy", "attendance", "attendance_raw"],
             "workflow": LIVE_TRACKING_WORKFLOW,
+            "workflow_handler_receives_action": True,
+            "creatable": False,
+            "deletable": False,
+            "edit_locked": lambda _instance: True,
+            "detail_context": live_tracking_detail_context,
         },
         "employee-loan-requests": {
             "model": EmployeeLoanRequest,
@@ -3458,6 +3473,10 @@ def entity_list(request, entity):
         "can_delete": can_delete,
         "can_merge_sales": can_merge_sales,
         "collection_actions": collection_actions,
+        "list_tools": [
+            {"label": "Import", "disabled": True, "note": "Not configured"},
+            {"label": "Export", "disabled": True, "note": "Coming soon"},
+        ],
         "smart_action_scope": smart_action_scope,
         "scope_query": scope_query,
         "create_query": "scope=mine" if request.GET.get("scope") == "mine" else "",

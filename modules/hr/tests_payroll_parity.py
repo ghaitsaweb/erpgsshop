@@ -33,7 +33,7 @@ from .payroll_engine import (
     line_group,
     safe_formula,
 )
-from .payroll_forms import PayrollRunForm
+from .payroll_forms import PayrollRunForm, PayrollVariableForm, SalaryComponentForm
 from .payroll_documents import _render_payslip, generate_payslip_pdf_password
 from .payroll_reports import PayrollReportForm
 from .payroll_runs import _cohort, payroll_run_dates
@@ -61,6 +61,16 @@ class PayrollExpressionParityTests(SimpleTestCase):
         )
 
         self.assertEqual(value, Decimal("5875000.13"))
+
+    def test_formula_builder_is_attached_to_payroll_formula_fields(self):
+        self.assertEqual(
+            SalaryComponentForm().fields["formula"].widget.attrs["data-formula-builder"],
+            "true",
+        )
+        self.assertEqual(
+            PayrollVariableForm().fields["formula"].widget.attrs["data-formula-builder"],
+            "true",
+        )
 
     def test_formula_builder_blocks_python_execution(self):
         with self.assertRaises(ValidationError):

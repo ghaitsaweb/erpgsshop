@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% block title %}{{ position.name }} · {{ company.name }} Careers{% endblock %}
+{% block page_title %}{{ position.name }}{% endblock %}
+{% block content %}
+  <div class="form-layout">
+    <section class="panel form-panel">
+      <header class="panel-heading"><h2>{{ position.name }}</h2><p>{{ company.name }}{% if position.department %} · {{ position.department.name }}{% endif %}</p></header>
+      <div class="prose">{{ position.public_description|linebreaks }}</div>
+      <form method="post" action="{% url 'public_job_apply' company.code position.portal_slug %}">
+        {% csrf_token %}
+        {% if form.non_field_errors %}<div class="message error">{{ form.non_field_errors }}</div>{% endif %}
+        <div class="form-grid">
+          {% for field in form %}
+            <div class="field"><label for="{{ field.id_for_label }}">{{ field.label }}{% if field.field.required %}<span class="required">*</span>{% endif %}</label>{{ field }}{% if field.errors %}<div class="field-error">{{ field.errors }}</div>{% endif %}</div>
+          {% endfor %}
+        </div>
+        <button class="btn btn-primary" type="submit">Submit application</button>
+      </form>
+    </section>
+  </div>
+{% endblock %}

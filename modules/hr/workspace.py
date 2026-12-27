@@ -90,6 +90,7 @@ ATTENDANCE_MENU_ITEMS = [
             "required_groups": [*ATTENDANCE_MANAGEMENT_GROUPS, "Payroll Admin"],
         },
         {"label": "Live Tracking Sessions", "entity": "live-tracking-sessions", "required_groups": ATTENDANCE_MANAGEMENT_GROUPS},
+        {"label": "Live Tracking Policies", "entity": "live-tracking-policies", "required_groups": ATTENDANCE_CONFIGURATION_GROUPS},
         {"label": "Working Schedule Exchange", "entity": "schedule-exchanges", "required_groups": ATTENDANCE_MANAGEMENT_GROUPS},
         {
             "label": "Schedule Exchange to Approve",
@@ -162,6 +163,51 @@ def register_hr_attendance_workspace():
         replace=True,
         after="Onboarding & Offboarding",
     )
+
+
+def register_hr_recruitment_workspace():
+    register_workspace_group(
+        "hr",
+        group_label="Recruitment",
+        group_icon="R",
+        items=[
+            {"label": "Candidates", "entity": "candidates", "required_groups": ATTENDANCE_CONFIGURATION_GROUPS},
+            {"label": "Candidate Merge History", "entity": "candidate-merge-audits", "required_groups": ATTENDANCE_CONFIGURATION_GROUPS},
+            {"label": "Blacklist Entries", "entity": "candidate-blacklist-entries", "required_groups": ATTENDANCE_CONFIGURATION_GROUPS},
+            {"label": "Applications", "entity": "recruitment-applications", "required_groups": ATTENDANCE_CONFIGURATION_GROUPS},
+            {"label": "Manpower Requisitions", "entity": "manpower-requisitions", "required_groups": ATTENDANCE_CONFIGURATION_GROUPS},
+            {"label": "Manpower Plan Periods", "entity": "manpower-plan-periods", "required_groups": ATTENDANCE_CONFIGURATION_GROUPS},
+            {"label": "Manpower Plans", "entity": "manpower-plans", "required_groups": ATTENDANCE_CONFIGURATION_GROUPS},
+            {"label": "Manpower Plan Lines", "entity": "manpower-plan-lines", "required_groups": ATTENDANCE_CONFIGURATION_GROUPS},
+            {"label": "Manpower Fulfillments", "entity": "manpower-requisition-fulfillments", "required_groups": ATTENDANCE_CONFIGURATION_GROUPS},
+            {
+                "label": "Pipeline Board",
+                "url": "/app/recruitment-applications/?layout=kanban",
+                "permission_entity": "recruitment-applications",
+                "required_groups": ATTENDANCE_CONFIGURATION_GROUPS,
+            },
+            {
+                "label": "Analytics Dashboard",
+                "feature": "recruitment-analytics",
+                "required_groups": ATTENDANCE_CONFIGURATION_GROUPS,
+                "allowed_methods": ["GET"],
+                "description": "Track recruitment volume, funnel conversion, sources, and recruiter workload.",
+            },
+            {"label": "Interviews", "entity": "recruitment-interviews", "required_groups": ATTENDANCE_CONFIGURATION_GROUPS},
+            {"label": "Interviewer Availability", "entity": "recruitment-interviewer-availability", "required_groups": ATTENDANCE_CONFIGURATION_GROUPS},
+            {"label": "Offers", "entity": "recruitment-offers", "required_groups": ATTENDANCE_CONFIGURATION_GROUPS},
+            {"label": "Offering Letters", "entity": "recruitment-offer-letters", "required_groups": ATTENDANCE_CONFIGURATION_GROUPS},
+            {"label": "Interview Panels", "entity": "recruitment-interview-panels", "required_groups": ATTENDANCE_CONFIGURATION_GROUPS},
+            {"label": "Interviewer Evaluations", "entity": "recruitment-interview-evaluations", "required_groups": ATTENDANCE_CONFIGURATION_GROUPS},
+            {"label": "Configuration", "children": [
+                {"label": "Scorecard Templates", "entity": "recruitment-scorecard-templates", "required_groups": ATTENDANCE_CONFIGURATION_GROUPS},
+                {"label": "Scorecard Criteria", "entity": "recruitment-scorecard-criteria", "required_groups": ATTENDANCE_CONFIGURATION_GROUPS},
+                {"label": "Offering Letter Templates", "entity": "recruitment-offer-letter-templates", "required_groups": ATTENDANCE_CONFIGURATION_GROUPS},
+            ]},
+        ],
+        replace=True,
+        after="Attendance",
+    )
     register_workspace_contribution(
         "hr",
         group_label="Attendance Configuration & Control",
@@ -174,6 +220,19 @@ def register_hr_attendance_workspace():
             {"entity": "attendance-integrity-cases", "label": "Attendance Integrity Cases"},
             {"entity": "attendance-change-request-lines", "label": "Attendance Correction Lines"},
         ],
+    )
+    register_workspace_feature(
+        "hr",
+        "recruitment-analytics",
+        {
+            "slug": "recruitment-analytics",
+            "title": "Recruitment Analytics Dashboard",
+            "group": "Recruitment",
+            "required_groups": ATTENDANCE_CONFIGURATION_GROUPS,
+            "allowed_methods": ("GET",),
+            "description": "Track recruitment volume, funnel conversion, sources, and recruiter workload.",
+            "group_items": (),
+        },
     )
 
 

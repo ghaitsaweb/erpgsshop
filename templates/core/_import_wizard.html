@@ -1,0 +1,30 @@
+<section class="panel" data-import-wizard>
+  <div class="panel-head">
+    <div><p class="eyebrow">Import workbook</p><h2>Prepare and validate workbook</h2><p>Company scope: {{ company.name }}</p></div>
+    <div class="module-hero-actions">
+      <a class="btn btn-secondary" href="{{ template_url|default:'?template=1' }}">Download template</a>
+      {% if example_template_url %}<a class="btn btn-secondary" href="{{ example_template_url }}">Download filled example</a>{% endif %}
+    </div>
+  </div>
+  <div class="info-strip">Required columns: {{ headers|join:", " }}. Sheet name: <strong>{{ sheet_name|default:"Talent Import" }}</strong>. Maximum 5,000 rows and 10 MB compressed size.</div>
+  <form method="post" action="{{ wizard_action_url|default:'' }}" enctype="multipart/form-data" class="accounting-filter-grid">
+    {% csrf_token %}
+    <label><span>XLSX workbook</span><input type="file" name="workbook" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" required></label>
+    <div class="accounting-filter-actions"><button class="btn btn-primary" type="submit">Upload &amp; Validate</button></div>
+  </form>
+  {% if errors %}<div class="accounting-filter-error" role="alert">{% for error in errors %}<p>{{ error }}</p>{% endfor %}</div>{% endif %}
+</section>
+
+{% if preview %}
+  <section class="metric-grid" aria-label="Import validation summary">
+    <article class="metric-card blue"><span class="metric-dot"></span><p>Total rows</p><strong>{{ preview.count }}</strong><small>All rows passed validation</small></article>
+    <article class="metric-card green"><span class="metric-dot"></span><p>Create</p><strong>{{ preview.create_count }}</strong><small>New records in this company</small></article>
+    <article class="metric-card violet"><span class="metric-dot"></span><p>Update</p><strong>{{ preview.update_count }}</strong><small>Existing records will be updated</small></article>
+  </section>
+  <section class="panel">
+    <div class="panel-head"><div><p class="eyebrow">Review &amp; confirm</p><h2>Review and confirm</h2><p>Only the validated workbook can be confirmed.</p></div></div>
+    <div class="table-wrap import-preview-table"><table><thead><tr>{% for header in headers %}<th>{{ header }}</th>{% endfor %}</tr></thead><tbody>{% for row in preview.rows %}<tr>{% for value in row.values %}<td>{{ value }}</td>{% endfor %}</tr>{% empty %}<tr><td colspan="{{ headers|length }}" class="empty">No rows.</td></tr>{% endfor %}</tbody></table></div>
+    {% if preview.has_more %}<p class="muted">Showing the first 100 rows of {{ preview.count }}. Validation covered all rows.</p>{% endif %}
+    <form method="post" action="{{ wizard_action_url|default:'' }}">{% csrf_token %}<input type="hidden" name="confirm" value="1"><input type="hidden" name="digest" value="{{ preview.digest }}"><button class="btn btn-primary" type="submit">Confirm Import</button></form>
+  </section>
+{% endif %}

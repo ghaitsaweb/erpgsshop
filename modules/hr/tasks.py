@@ -10,6 +10,7 @@ from .document_notifications import (
     dispatch_document_expiry_notifications,
     queue_document_expiry_notifications,
 )
+from .interview_notifications import process_interview_notifications
 from .models import (
     BonusPayslipLine,
     EmployeeDisciplinary,
@@ -164,6 +165,14 @@ def dispatch_document_expiry_notifications_task():
     ).exists():
         dispatch_document_expiry_notifications_task.apply_async(countdown=2)
     return sent
+
+
+@shared_task(name="hr.process_interview_notifications", ignore_result=True)
+def process_interview_notifications_task():
+    result = process_interview_notifications(limit=200)
+    if sum(result.values()) == 200:
+        process_interview_notifications_task.apply_async(countdown=2)
+    return result
 
 
 @shared_task(name="hr.process_payroll_preview", ignore_result=True)

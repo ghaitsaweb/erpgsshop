@@ -72,6 +72,21 @@
       </button>
       {% endif %}
     </nav>
+    {% if list_tools %}
+      <details class="list-settings-menu">
+        <summary aria-label="List settings" title="List settings">⚙</summary>
+        <div class="list-settings-popover">
+          <p class="eyebrow">List tools</p>
+          {% for tool in list_tools %}
+            {% if tool.href %}
+              <a href="{{ tool.href }}"{% if tool.modal %} data-import-wizard-modal{% endif %}>{{ tool.label }}</a>
+            {% else %}
+              <button type="button" disabled>{{ tool.label }}{% if tool.note %}<small>{{ tool.note }}</small>{% endif %}</button>
+            {% endif %}
+          {% endfor %}
+        </div>
+      </details>
+    {% endif %}
     {% if can_select %}
       <form id="bulk-delete-form" class="list-bulk-actions" method="post" action="{% url 'entity_bulk_delete' entity %}" data-bulk-delete-form hidden>
         {% csrf_token %}
@@ -94,7 +109,7 @@
     {% endif %}
     {% for action in list_actions %}
       {% if action.href %}
-        <a class="btn {% if action.primary %}btn-primary{% else %}btn-secondary{% endif %}" href="{{ action.href }}">{{ action.label }}</a>
+        <a class="btn {% if action.primary %}btn-primary{% else %}btn-secondary{% endif %}" href="{{ action.href }}"{% if action.modal %} data-import-wizard-modal{% endif %}>{{ action.label }}</a>
       {% else %}
         <form method="post" action="{{ action.url }}">
           {% csrf_token %}
@@ -223,5 +238,12 @@
       </div>
     </dialog>
   {% endif %}
+  <dialog class="import-wizard-dialog" data-import-wizard-dialog aria-label="Import wizard">
+    <div class="import-wizard-dialog__head">
+      <strong>Import Wizard</strong>
+      <button type="button" data-close-import-wizard aria-label="Close import wizard">×</button>
+    </div>
+    <div data-import-wizard-frame hidden></div>
+  </dialog>
   <script src="{% static 'js/entity-list.js' %}"></script>
 {% endblock %}

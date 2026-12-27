@@ -53,6 +53,31 @@
                   <button class="btn {% if action.primary %}btn-primary{% else %}btn-secondary{% endif %} btn-block" type="submit">{{ action.label }}</button>
                 </form>
               </details>
+            {% elif action.reschedule_fields %}
+              <details class="record-command-drawer">
+                <summary class="btn {% if action.primary %}btn-primary{% else %}btn-secondary{% endif %}">{{ action.label }}</summary>
+                <form method="post" action="{% url 'document_action' entity object.pk action.key %}">
+                  {% csrf_token %}
+                  <label for="workflow-new-start-{{ action.key }}">New start time *</label>
+                  <input id="workflow-new-start-{{ action.key }}" class="form-control" type="datetime-local" name="new_start" value="{{ object.scheduled_start|date:'Y-m-d\TH:i' }}" required>
+                  <label for="workflow-new-end-{{ action.key }}">New end time *</label>
+                  <input id="workflow-new-end-{{ action.key }}" class="form-control" type="datetime-local" name="new_end" value="{{ object.scheduled_end|date:'Y-m-d\TH:i' }}" required>
+                  <label for="workflow-reason-{{ action.key }}">Rescheduling reason *</label>
+                  <textarea id="workflow-reason-{{ action.key }}" class="form-control" name="reason" rows="2" required></textarea>
+                  <button class="btn {% if action.primary %}btn-primary{% else %}btn-secondary{% endif %} btn-block" type="submit">{{ action.label }}</button>
+                </form>
+              </details>
+            {% elif action.employee_label %}
+              <details class="record-command-drawer">
+                <summary class="btn {% if action.primary %}btn-primary{% else %}btn-secondary{% endif %}">{{ action.label }}</summary>
+                <form method="post" action="{% url 'document_action' entity object.pk action.key %}">
+                  {% csrf_token %}
+                  <label for="workflow-employee-{{ action.key }}">{{ action.employee_label }} *</label>
+                  <input id="workflow-employee-{{ action.key }}" class="form-control" type="text" name="employee_id" required>
+                  {% if action.note_label %}<label for="workflow-note-{{ action.key }}">{{ action.note_label }}</label><textarea id="workflow-note-{{ action.key }}" class="form-control" name="note" rows="2"></textarea>{% endif %}
+                  <button class="btn {% if action.primary %}btn-primary{% else %}btn-secondary{% endif %} btn-block" type="submit">{{ action.label }}</button>
+                </form>
+              </details>
             {% elif action.key == 'approve' or action.key == 'reject' or action.reason_label %}
               <details class="record-command-drawer">
                 <summary class="btn {% if action.primary %}btn-primary{% else %}btn-secondary{% endif %}">{{ action.label }}</summary>

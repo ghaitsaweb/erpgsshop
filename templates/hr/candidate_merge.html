@@ -1,0 +1,58 @@
+{% extends "base.html" %}
+{% block title %}Merge Candidate · ERP GSSHOP{% endblock %}
+{% block page_title %}Merge Candidate{% endblock %}
+{% block content %}
+  <div class="form-layout">
+    <section class="panel form-panel">
+      <header class="form-commandbar" data-record-commandbar>
+        <span>Merge Candidate</span>
+        <div class="form-command-actions">
+          <a class="btn btn-secondary" href="{% url 'entity_edit' entity='candidates' pk=primary.pk %}">Cancel</a>
+          <button class="btn btn-primary" type="submit" form="candidate-merge-form">Merge Candidate</button>
+        </div>
+      </header>
+
+      <div class="standard-detail-grid">
+        <section class="standard-detail-section">
+          <h3>Primary candidate (kept)</h3>
+          <dl>
+            <div><dt>Name</dt><dd>{{ primary.name }}</dd></div>
+            <div><dt>Job</dt><dd>{{ primary.job_title }}</dd></div>
+            <div><dt>Email</dt><dd>{{ primary.email }}</dd></div>
+            <div><dt>Company</dt><dd>{{ primary.company }}</dd></div>
+          </dl>
+        </section>
+        <section class="standard-detail-section">
+          <h3>Merge safety</h3>
+          <p>The secondary candidate is archived after the merge. Applications and blacklist history are reassigned to the primary candidate.</p>
+        </section>
+      </div>
+
+      <form id="candidate-merge-form" method="post">
+        {% csrf_token %}
+        {% if form.non_field_errors %}<div class="message error">{{ form.non_field_errors }}</div>{% endif %}
+        <div class="form-grid">
+          {% for field in form %}
+            <div class="field">
+              <label for="{{ field.id_for_label }}">{{ field.label }}{% if field.field.required %}<span class="required">*</span>{% endif %}</label>
+              {{ field }}
+              {% for error in field.errors %}<p class="field-error">{{ error }}</p>{% endfor %}
+              {% if field.name == 'secondary_candidate' %}<small>Choose the duplicate profile from the same company.</small>{% endif %}
+            </div>
+          {% endfor %}
+        </div>
+      </form>
+
+      {% if preview %}
+        <section class="standard-detail-section">
+          <h3>Merge preview: {{ preview.secondary.name }}</h3>
+          <dl>
+            <div><dt>Applications to move</dt><dd>{{ preview.application_count }}</dd></div>
+            <div><dt>Blacklist entries to move</dt><dd>{{ preview.blacklist_count }}</dd></div>
+            <div><dt>Primary fields to fill</dt><dd>{% if preview.field_fills %}{{ preview.field_fills.keys|join:", " }}{% else %}None{% endif %}</dd></div>
+          </dl>
+        </section>
+      {% endif %}
+    </section>
+  </div>
+{% endblock %}

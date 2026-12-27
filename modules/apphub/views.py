@@ -42,7 +42,7 @@ from modules.construction.dashboard import build_construction_analytics
 from modules.apphub.domain_dashboards import build_inventory_dashboard, build_manufacturing_dashboard
 from modules.finance.dashboard import build_accounting_analytics
 from modules.finance.report_exports import render_analytics_excel, render_analytics_pdf
-from modules.hr.dashboard import build_hr_analytics
+from modules.hr.dashboard import build_hr_analytics, dispatch_hr_analytics_action
 from modules.hr.organization_chart import organization_chart_context, reassign_chart_supervisor
 from modules.pos.dashboard import build_fnb_analytics, build_pos_analytics
 from modules.purchase.dashboard import build_purchase_analytics
@@ -367,6 +367,11 @@ def hr_feature(request, feature):
     if not app.enabled:
         messages.info(request, "Install Human Resources to open this feature.")
         return redirect("app_workspace", slug="hr")
+
+    if request.method == "POST":
+        action_response = dispatch_hr_analytics_action(feature, request)
+        if action_response is not None:
+            return action_response
 
     if feature == "organization-chart":
         if request.method == "POST":

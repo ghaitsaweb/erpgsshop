@@ -1,0 +1,54 @@
+{% extends "base.html" %}
+{% block title %}{{ feature.title }} · ERP GSSHOP{% endblock %}
+{% block page_title %}{{ feature.title }}{% endblock %}
+{% block content %}
+  <section class="module-hero">
+    <div class="module-hero-main">
+      <span class="module-mark">R</span>
+      <div>
+        <p class="eyebrow light">{{ app.name }} · {{ feature.group }}</p>
+        <h2>{{ feature.title }}</h2>
+        <p>Recruitment funnel visibility within your permitted company scope.</p>
+      </div>
+      <div class="actions"><a class="btn btn-secondary" href="{% url 'entity_list' 'recruitment-applications' %}?layout=kanban">Open Pipeline Board</a></div>
+    </div>
+  </section>
+
+  <section class="panel accounting-report-filters">
+    <form method="get" class="accounting-filter-grid">
+      <label><span>Period</span><select name="period">
+        {% for value, label in analytics.period_options %}<option value="{{ value }}"{% if value == analytics.period %} selected{% endif %}>{{ label }}</option>{% endfor %}
+      </select></label>
+      <label><span>Department</span><select name="department">
+        <option value="">All departments</option>
+        {% for department in analytics.departments %}<option value="{{ department.pk }}"{% if department.pk == analytics.department_filter %} selected{% endif %}>{{ department.name }}</option>{% endfor %}
+      </select></label>
+      <div class="accounting-filter-actions"><button class="btn btn-primary" type="submit">Apply</button><a class="btn btn-secondary" href="{% url 'hr_feature' 'recruitment-analytics' %}">Reset</a></div>
+    </form>
+    {% if analytics.filter_error %}<p class="accounting-filter-error">{{ analytics.filter_error }}</p>{% endif %}
+    <p class="muted">{{ analytics.period_label }} · {{ analytics.period_start|date:"d M Y" }} – {{ analytics.period_end|date:"d M Y" }}</p>
+  </section>
+
+  <section class="metric-grid">
+    {% for metric in analytics.metrics %}<article class="metric-card {{ metric.tone }}"><span class="metric-dot"></span><p>{{ metric.label }}</p><strong>{{ metric.value }}</strong><small>{{ metric.detail }}</small></article>{% endfor %}
+  </section>
+
+  <div class="dashboard-grid">
+    <section class="panel">
+      <div class="panel-head"><div><p class="eyebrow">Pipeline</p><h2>Application Funnel</h2></div><small>{{ analytics.record_count }} selected records</small></div>
+      <div class="table-wrap"><table><thead><tr><th>Stage</th><th class="align-right">Applications</th></tr></thead><tbody>
+        {% for row in analytics.funnel %}<tr><td><strong>{{ row.label }}</strong></td><td class="align-right">{{ row.count }}</td></tr>{% empty %}<tr><td colspan="2" class="empty">No applications in this period.</td></tr>{% endfor %}
+      </tbody></table></div>
+    </section>
+    <aside class="panel">
+      <div class="panel-head"><div><p class="eyebrow">Quality</p><h2>Average Score</h2></div></div>
+      <div class="metric-card blue"><strong>{% if analytics.average_score != None %}{{ analytics.average_score|floatformat:2 }}{% else %}—{% endif %}</strong><small>Candidate score percentage</small></div>
+      <div class="info-strip">Time-to-hire is not available yet because this ERP slice does not have immutable stage-history timestamps.</div>
+    </aside>
+  </div>
+
+  <div class="dashboard-grid">
+    <section class="panel"><div class="panel-head"><h2>Applications by Source</h2></div><div class="table-wrap"><table><thead><tr><th>Source</th><th class="align-right">Total</th></tr></thead><tbody>{% for row in analytics.source_rows %}<tr><td>{{ row.label }}</td><td class="align-right">{{ row.total }}</td></tr>{% empty %}<tr><td colspan="2" class="empty">No source data.</td></tr>{% endfor %}</tbody></table></div></section>
+    <section class="panel"><div class="panel-head"><h2>Recruiter Workload</h2></div><div class="table-wrap"><table><thead><tr><th>Recruiter</th><th class="align-right">Total</th></tr></thead><tbody>{% for row in analytics.recruiter_rows %}<tr><td>{{ row.label }}</td><td class="align-right">{{ row.total }}</td></tr>{% empty %}<tr><td colspan="2" class="empty">No recruiter data.</td></tr>{% endfor %}</tbody></table></div></section>
+  </div>
+{% endblock %}

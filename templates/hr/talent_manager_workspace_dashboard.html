@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% block title %}{{ feature.title }} · ERP GSSHOP{% endblock %}
+{% block page_title %}{{ feature.title }}{% endblock %}
+{% block content %}
+  <section class="module-hero"><div class="module-hero-main"><span class="module-mark">M</span><div><p class="eyebrow light">{{ app.name }} · {{ feature.group }}</p><h2>{{ feature.title }}</h2><p>Team planning visibility within your permitted HR scope.</p></div></div></section>
+  <section class="panel accounting-report-filters">
+    <form method="get" class="accounting-filter-grid">
+      <label><span>Performance cycle</span><select name="cycle">{% for option in analytics.cycle_options %}<option value="{{ option.pk }}"{% if analytics.cycle.pk == option.pk %} selected{% endif %}>{{ option.code }} · {{ option.name }}</option>{% endfor %}</select></label>
+      <label><span>Manager</span><select name="manager"><option value="">{{ analytics.selected_manager_label }}</option>{% for option in analytics.manager_options %}<option value="{{ option.manager_id }}"{% if analytics.selected_manager_id == option.manager_id %} selected{% endif %}>{{ option.manager__name }} · {{ option.manager__employee_id }}</option>{% endfor %}</select></label>
+      <div class="accounting-filter-actions"><button class="btn btn-primary" type="submit">Apply</button></div>
+    </form>
+    {% if analytics.filter_error %}<p class="accounting-filter-error">{{ analytics.filter_error }}</p>{% endif %}
+    {% if analytics.cycle %}<p class="muted">{{ analytics.cycle.planned_start_date|date:"d M Y" }} – {{ analytics.cycle.planned_end_date|date:"d M Y" }} · {{ analytics.selected_manager_label }}</p>{% endif %}
+  </section>
+  <section class="metric-grid">{% for metric in analytics.metrics %}<article class="metric-card {{ metric.tone }}"><span class="metric-dot"></span><p>{{ metric.label }}</p><strong>{{ metric.value }}</strong><small>{{ metric.detail }}</small></article>{% endfor %}</section>
+  <div class="dashboard-grid">
+    <section class="panel"><div class="panel-head"><div><p class="eyebrow">Goal tracking</p><h2>Team goal health</h2></div></div><div class="table-wrap"><table><thead><tr><th>Health</th><th class="align-right">Goals</th></tr></thead><tbody>{% for row in analytics.health_rows %}<tr><td><strong>{{ row.label }}</strong></td><td class="align-right">{{ row.total }}</td></tr>{% empty %}<tr><td colspan="2" class="empty">No active or completed goals.</td></tr>{% endfor %}</tbody></table></div></section>
+    <section class="panel"><div class="panel-head"><div><p class="eyebrow">Reviews</p><h2>Review status</h2></div></div><div class="table-wrap"><table><thead><tr><th>Status</th><th class="align-right">Reviews</th></tr></thead><tbody>{% for row in analytics.review_status_rows %}<tr><td><strong>{{ row.label }}</strong></td><td class="align-right">{{ row.total }}</td></tr>{% empty %}<tr><td colspan="2" class="empty">No reviews in this cycle.</td></tr>{% endfor %}</tbody></table></div></section>
+  </div>
+  <section class="panel"><div class="panel-head"><div><p class="eyebrow">Manager Workspace</p><h2>Team members</h2></div><small>{{ analytics.team_member_total }} scoped employees{% if analytics.team_member_total > 100 %} · showing first 100{% endif %}</small></div><div class="table-wrap"><table><thead><tr><th>Employee</th><th>Employee ID</th><th class="align-right">Active goals</th><th class="align-right">Progress</th><th class="align-right">Reviews</th></tr></thead><tbody>{% for row in analytics.team_rows %}<tr><td><strong>{{ row.name }}</strong></td><td>{{ row.employee_id }}</td><td class="align-right">{{ row.active_goal_count }}</td><td class="align-right">{{ row.average_progress }}</td><td class="align-right">{{ row.completed_review_count }}/{{ row.review_count }}</td></tr>{% empty %}<tr><td colspan="5" class="empty">No employees in this manager workspace.</td></tr>{% endfor %}</tbody></table></div></section>
+{% endblock %}

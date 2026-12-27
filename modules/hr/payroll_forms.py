@@ -24,6 +24,13 @@ class SalaryComponentForm(StyledModelForm):
             "is_employer_borne", "active",
         ]
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields["formula"].widget.attrs.update({
+            "data-formula-builder": "true",
+            "data-formula-builder-kind": "salary-component",
+        })
+
     def clean(self):
         cleaned = super().clean()
         company = cleaned.get("company")
@@ -87,6 +94,10 @@ class PayrollVariableForm(StyledModelForm):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.fields["code"].required = False
+        self.fields["formula"].widget.attrs.update({
+            "data-formula-builder": "true",
+            "data-formula-builder-kind": "payroll-variable",
+        })
         if self.instance and self.instance.pk:
             self.fields["configuration_summary"].initial = self.instance.configuration_summary
 

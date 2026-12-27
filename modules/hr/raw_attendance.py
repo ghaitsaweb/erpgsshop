@@ -74,6 +74,14 @@ def process_raw_attendance(raw, *, expected_company_id=None):
         "late_minutes": proposal.late_minutes,
         "overtime_minutes": proposal.overtime_minutes,
     }
+    if raw.event_type == RawAttendance.EventType.CHECK_OUT:
+        from .live_tracking import auto_stop_live_tracking_on_checkout
+
+        auto_stop_live_tracking_on_checkout(
+            raw.employee,
+            attendance=attendance,
+            attendance_raw=raw,
+        )
     return attendance
 
 

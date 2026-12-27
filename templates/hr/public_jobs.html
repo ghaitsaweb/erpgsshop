@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+{% block title %}{{ company.name }} Careers{% endblock %}
+{% block page_title %}{{ company.name }} Careers{% endblock %}
+{% block content %}
+  <section class="panel">
+    <header class="panel-heading"><h2>Open Positions</h2><p>Apply for a role at {{ company.name }}.</p></header>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Position</th><th>Department</th><th>Headcount</th><th></th></tr></thead>
+        <tbody>
+          {% for position in positions %}
+            <tr>
+              <td><a href="{% url 'public_job_detail' company.code position.portal_slug %}">{{ position.name }}</a>{% if position.portal_featured %}<span class="status-pill status-approved">Featured</span>{% endif %}</td>
+              <td>{{ position.department.name|default:"-" }}</td>
+              <td>{{ position.planned_headcount }}</td>
+              <td><a class="btn btn-secondary" href="{% url 'public_job_detail' company.code position.portal_slug %}">View vacancy</a></td>
+            </tr>
+          {% empty %}
+            <tr><td colspan="4">There are no open vacancies at the moment.</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </section>
+{% endblock %}

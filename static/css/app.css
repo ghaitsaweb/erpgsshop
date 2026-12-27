@@ -876,6 +876,36 @@ input[type="checkbox"].form-control { width: 20px; min-height: 20px; }
 .smart-actions-dialog__item .smart-button__content { min-width: 0; }
 .smart-actions-dialog__item small { overflow: hidden; display: block; color: #344054; font-size: 10px; font-weight: 800; text-overflow: ellipsis; text-transform: uppercase; white-space: nowrap; }
 .smart-actions-dialog__item i { color: #809087; font-size: 20px; font-style: normal; }
+.import-wizard-dialog { width: min(25vw, 520px); min-width: 360px; height: min(78vh, 720px); margin: auto; padding: 0; border: 0; border-radius: 18px; background: #f7f9fc; box-shadow: 0 30px 100px rgba(15,23,42,.38); overflow: hidden; }
+.import-wizard-dialog::backdrop { background: rgba(8,18,35,.66); backdrop-filter: blur(4px); }
+.import-wizard-dialog__head { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 13px 18px; color: white; background: linear-gradient(135deg, #251052, #4c1d95); }
+.import-wizard-dialog__head button { width: 32px; height: 32px; border: 1px solid rgba(255,255,255,.25); border-radius: 9px; color: white; background: rgba(255,255,255,.08); cursor: pointer; font-size: 22px; line-height: 1; }
+.import-wizard-dialog [data-import-wizard-frame] { width: 100%; height: calc(100% - 58px); padding: 12px; overflow: auto; background: #f7f9fc; }
+.import-wizard-dialog .panel { margin-bottom: 12px; }
+.import-wizard-dialog .panel-head { align-items: stretch; flex-direction: column; padding: 14px 16px 10px; }
+.import-wizard-dialog .panel-head h2 { font-size: 16px; }
+.import-wizard-dialog .module-hero-actions { width: 100%; flex-wrap: wrap; }
+.import-wizard-dialog .module-hero-actions .btn { flex: 1 1 100%; white-space: normal; }
+.import-wizard-dialog .accounting-filter-grid { grid-template-columns: 1fr; align-items: stretch; padding: 0 16px 16px; }
+.import-wizard-dialog .accounting-filter-grid input[type="file"] { width: 100%; max-width: 100%; }
+.import-wizard-dialog .accounting-filter-actions .btn { width: 100%; white-space: normal; }
+.import-wizard-dialog .info-strip { margin: 0 16px 12px; overflow-wrap: anywhere; font-size: 11px; }
+.import-wizard-dialog .metric-grid { grid-template-columns: 1fr; margin: 0 0 12px; }
+.import-wizard-dialog .import-preview-table { max-height: 280px; margin: 0 12px 12px; overflow: auto; }
+.import-wizard-dialog .import-preview-table table { min-width: 760px; }
+.import-wizard-dialog .import-preview-table th, .import-wizard-dialog .import-preview-table td { white-space: nowrap; }
+.import-wizard-loading, .import-wizard-error { margin: 20px; color: var(--muted); }
+.import-wizard-error { color: #a43731; }
+.list-settings-menu { position: relative; }
+.list-settings-menu > summary { width: 38px; height: 38px; display: grid; place-items: center; border: 1px solid var(--line); border-radius: 10px; color: var(--ink); background: white; cursor: pointer; font-size: 18px; list-style: none; }
+.list-settings-menu > summary::-webkit-details-marker { display: none; }
+.list-settings-popover { position: absolute; z-index: 20; top: calc(100% + 8px); right: 0; min-width: 190px; padding: 10px; border: 1px solid var(--line); border-radius: 12px; background: white; box-shadow: 0 18px 45px rgba(15,23,42,.16); }
+.list-settings-popover .eyebrow { margin: 2px 8px 7px; }
+.list-settings-popover a, .list-settings-popover button { display: flex; width: 100%; align-items: center; justify-content: space-between; gap: 12px; padding: 9px 10px; border: 0; border-radius: 8px; color: var(--ink); background: transparent; font: inherit; text-align: left; text-decoration: none; cursor: pointer; }
+.list-settings-popover a:hover { background: #f1edff; color: #4c1d95; }
+.list-settings-popover button:disabled { color: #98a2b3; cursor: not-allowed; }
+.list-settings-popover small { color: #98a2b3; font-size: 10px; }
+@media (max-width: 760px) { .import-wizard-dialog { width: calc(100vw - 24px); min-width: 0; height: calc(100vh - 24px); } }
 .document-state { padding: 7px 11px; border-radius: 999px; color: #475467; background: #eef2f7; font-size: 10px; font-weight: 850; text-transform: uppercase; }
 .document-state.status-confirmed, .document-state.status-posted, .document-state.status-active, .document-state.status-paid { color: #1d4ed8; background: #dbeafe; }
 .document-state.status-completed, .document-state.status-done { color: #225f91; background: #e0eef9; }

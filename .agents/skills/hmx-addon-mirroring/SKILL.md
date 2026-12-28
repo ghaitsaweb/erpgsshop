@@ -73,6 +73,44 @@ gate. Do not use data deletion as an uninstall mechanism.
 6. Apply `$erp-modular-architecture`, `$hmx-erp-parity`, and the repository
    Scale Guard requirements for the affected data paths.
 
+## ERP GS Shop UI and wizard convention
+
+- Treat the HMX menu/action/view contract as part of parity. If HMX exposes a
+  capability from a menu, add the corresponding GS Shop menu contribution in
+  the owning add-on; do not leave the feature reachable only by a guessed URL.
+- If the HMX flow uses an import or configuration wizard, implement a visible
+  GS Shop wizard flow owned by the same add-on. The minimum flow is: open from
+  the source menu or list action, download or show the expected template,
+  upload/select input, validate the complete payload, preview bounded results
+  and errors, explicitly confirm, then apply one transactional operation.
+  Expired or mismatched previews must fail closed and direct routes must
+  enforce the same access boundary.
+- For an HMX list import, the Import action belongs in the source entity list
+  or list header and opens the wizard from there. Do not add a separate global
+  import menu when the source HMX exposes the action on its list.
+- When the source list uses a settings/tools control, expose Import there as a
+  menu item; the menu must open the standard wizard modal. Reserve Export as a
+  separate tool item and do not imply it is implemented until its handler is
+  wired.
+- Use the shared ERP GS Shop import-wizard presentation for every import: the
+  source list action opens a wizard with Download Template, Upload & Validate,
+  and Review & Confirm steps. An add-on may change the template columns,
+  sheet name, validator, and transactional apply handler, but not bypass the
+  standard preview-and-confirm flow.
+- For every mirrored feature, document and inspect the full surface: model or
+  service ownership, migration/schema, form or wizard state, route/action,
+  menu contribution, template/view, access/permission boundary, workflow
+  transitions, background work, tests, and parity limitations. A model-only
+  port is not complete when HMX has a view, wizard, menu, or action.
+- Keep wizard reads bounded (file/archive limits, row limits, preview limits),
+  validate before writes, batch create/update operations, and show create /
+  update / error counts before confirmation. Do not silently truncate business
+  input; preview truncation must be labelled while full validation still runs.
+- When handing off an ERP GS Shop HMX slice, always include a short user-facing
+  guide with the exact menu path, direct local route when useful, required
+  role, template columns/choices, validation and confirmation steps, and the
+  verification status for model, view, access, route, and runtime checks.
+
 ## Completion standard
 
 Do not call an HMX extension matched when its fields or output exist but its

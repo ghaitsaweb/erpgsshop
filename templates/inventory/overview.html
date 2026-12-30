@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+{% block title %}Inventory Overview · ERP GSSHOP{% endblock %}
+{% block page_title %}Inventory Overview{% endblock %}
+{% block content %}
+<div class="dashboard-intro"><p>Operational inventory control, valuation, vendor ownership, and replenishment.</p><div class="quick-actions"><a class="btn btn-primary" href="{% url 'inventory_scanner' %}">Open scanner</a><a class="btn btn-secondary" href="{% url 'inventory_barcode_import' %}">Import barcodes</a></div></div>
+<div class="metric-grid">
+  <article class="metric-card blue"><p>On hand</p><strong>{{ metrics.on_hand|floatformat:3 }}</strong><small>All scoped locations</small></article>
+  <article class="metric-card amber"><p>Reserved</p><strong>{{ metrics.reserved|floatformat:3 }}</strong><small>Company and vendor reservations</small></article>
+  <article class="metric-card violet"><p>Vendor owned</p><strong>{{ metrics.vendor_owned|floatformat:3 }}</strong><small>Consignment / vendor stock</small></article>
+  <article class="metric-card green"><p>Valuation</p><strong>Rp {{ metrics.valuation|floatformat:0 }}</strong><small>Latest materialized snapshot</small></article>
+  <article class="metric-card red"><p>Due replenishment</p><strong>{{ metrics.due_replenishment }}</strong><small>Rules requiring action</small></article>
+</div>
+<article class="panel"><div class="panel-head"><div><p class="eyebrow">Stock health</p><h2>Top products</h2></div><a href="{% url 'entity_list' 'inventory-stock-balances' %}">View balances</a></div><div class="table-wrap"><table><thead><tr><th>SKU</th><th>Product</th><th class="align-right">On hand</th><th class="align-right">Reserved</th></tr></thead><tbody>{% for row in top_products %}<tr><td><strong>{{ row.product__sku }}</strong></td><td>{{ row.product__name }}</td><td class="align-right">{{ row.on_hand|floatformat:3 }}</td><td class="align-right">{{ row.reserved|floatformat:3 }}</td></tr>{% empty %}<tr><td class="empty" colspan="4">No inventory balances yet.</td></tr>{% endfor %}</tbody></table></div></article>
+{% endblock %}

@@ -43,6 +43,22 @@ class ResponsiveShellContractTests(TestCase):
         self.assertIn(".document-paper { padding: 18px 14px; }", stylesheet)
         self.assertNotIn(".sidebar { position: static; height: auto; }", stylesheet)
 
+    def test_desktop_shell_exposes_odoo_style_horizontal_navigation(self):
+        response = self.client.get(reverse("dashboard"))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "desktop-topbar-left")
+        self.assertContains(response, "desktop-primary-nav")
+        self.assertContains(response, "desktop-nav-menu")
+        self.assertContains(response, 'id="desktop-menu-search-input"')
+        self.assertContains(response, 'id="desktop-menu-search-results"')
+        self.assertContains(response, "js/desktop-navigation.js")
+
+        stylesheet = (Path(__file__).parents[1] / "static" / "css" / "app.css").read_text(encoding="utf-8")
+        self.assertIn("@media (min-width: 1025px)", stylesheet)
+        self.assertIn(".sidebar { display: none; }", stylesheet)
+        self.assertIn(".desktop-menu-search { position: relative", stylesheet)
+
     def test_drawer_script_supports_close_paths_and_accessibility_state(self):
         javascript = (Path(__file__).parents[1] / "static" / "js" / "responsive-shell.js").read_text(
             encoding="utf-8"

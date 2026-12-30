@@ -18,6 +18,7 @@ from .forms import (
     PurchaseOrderDocumentForm,
     PurchaseOrderLineDocumentForm,
     PurchaseQuotationDocumentForm,
+    PurchaseQuotationLineDocumentForm,
     PurchaseRequestDocumentForm,
     PurchaseRequestLineDocumentForm,
     PurchaseTenderDocumentForm,
@@ -161,6 +162,11 @@ def register_purchase_document_extensions():
     )
     register_document_option(
         "purchase-quotations",
+        "line_form",
+        PurchaseQuotationLineDocumentForm,
+    )
+    register_document_option(
+        "purchase-quotations",
         "context_builder",
         purchase_quotation_document_tab_context,
     )
@@ -218,8 +224,14 @@ def register_purchase_document_extensions():
     register_document_option(
         "purchase-tenders",
         "extra_js_assets",
-        ["purchase/js/tender_onchange.js"],
+        ["purchase/js/tender_onchange.js", "purchase/js/document_onchange.js"],
     )
+    for entity in ("purchase-requests", "purchase-quotations", "purchases", "blanket-orders"):
+        register_document_option(
+            entity,
+            "extra_js_assets",
+            ["purchase/js/document_onchange.js"],
+        )
     register_document_option(
         "purchase-tenders",
         "context_builder",
@@ -324,6 +336,12 @@ def register_purchase_document_extensions():
     register_document_line_field("purchases", "expiry_date", after="expected_date")
     register_document_line_field("purchases", "rent_duration", after="expiry_date")
     register_document_line_field("purchases", "rental_period", after="rent_duration")
+    register_document_line_field("purchases", "taxes", after="unit_price")
+    register_document_line_field("purchase-quotations", "taxes", after="discount_percent")
+    register_document_line_field("blanket-orders", "taxes", after="tax_percent")
+    register_document_header_field("purchase-quotations", "global_discount_percent", after="currency")
+    register_document_header_field("blanket-orders", "global_discount_percent", after="date_end")
+    register_document_header_field("purchases", "global_discount_percent", after="order_date")
     register_document_header_field("purchase-requests", "team", after="order_type")
     register_document_header_field("purchase-requests", "remark_template", after="notes")
     register_document_line_field("purchase-requests", "expected_date", after="quantity")

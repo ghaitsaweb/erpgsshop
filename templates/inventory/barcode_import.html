@@ -1,0 +1,6 @@
+{% extends "base.html" %}
+{% block title %}Import Inventory Barcodes · ERP GSSHOP{% endblock %}
+{% block page_title %}Import Inventory Barcodes{% endblock %}
+{% block content %}
+<section class="panel" style="max-width:760px;margin:auto"><div class="panel-head"><div><p class="eyebrow">Bounded import</p><h2>Location, lot, and package barcodes</h2></div></div><p>CSV headers: <code>entity_type,id,barcode</code>. Maximum 1,000 rows per import, scoped to the active company.</p><form method="post" enctype="multipart/form-data" class="stacked-form">{% csrf_token %}<label for="barcode-file">CSV file</label><input id="barcode-file" type="file" name="file" accept=".csv,text/csv" required><button class="btn btn-primary" type="submit">Import</button></form>{% if error %}<p class="form-error">{{ error }}</p>{% endif %}</section>
+{% endblock %}

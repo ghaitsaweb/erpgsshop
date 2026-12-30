@@ -11,11 +11,13 @@ class InventoryConfig(AppConfig):
     def ready(self):
         from core.models import Company, StockMove
 
+        from .approval import register_inventory_approval_adapters
         from .security import ensure_inventory_roles
         from .signals import ensure_default_package_type, sync_single_stock_move
         from .workspace import register_inventory_workspace
 
         register_inventory_workspace()
+        register_inventory_approval_adapters()
         post_save.connect(
             sync_single_stock_move,
             sender=StockMove,

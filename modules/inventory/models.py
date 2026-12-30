@@ -526,6 +526,74 @@ class InventoryBalanceEvent(models.Model):
         return f"Stock Move {self.stock_move_id} → Balance {self.balance_id}"
 
 
+class InventoryMovementDetail(TimeStampedModel):
+    """Inventory-owned location/lot provenance for an immutable StockMove."""
+
+    stock_move = models.OneToOneField(
+        StockMove,
+        on_delete=models.PROTECT,
+        related_name="inventory_movement_detail",
+    )
+    location = models.ForeignKey(
+        InventoryLocation,
+        on_delete=models.PROTECT,
+        related_name="inventory_movement_details",
+    )
+    lot = models.ForeignKey(
+        InventoryLotSerial,
+        on_delete=models.PROTECT,
+        related_name="inventory_movement_details",
+        blank=True,
+        null=True,
+    )
+    ownership_type = models.CharField(
+        max_length=16,
+        choices=InventoryStockBalance.OwnershipType.choices,
+        default=InventoryStockBalance.OwnershipType.COMPANY,
+    )
+    owner_vendor = models.ForeignKey(
+        Contact,
+        on_delete=models.PROTECT,
+        related_name="inventory_movement_details",
+        blank=True,
+        null=True,
+    )
+
+    class Meta:
+        ordering = ["stock_move_id"]
+        indexes = [
+            models.Index(
+                fields=["location", "lot"],
+                name="inv_move_detail_position_idx",
+            ),
+        ]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.stock_move_id and self.location_id:
+            if self.location.warehouse_id != self.stock_move.warehouse_id:
+                errors["location"] = "Movement location must belong to the Stock Move warehouse."
+            if self.location.company_id != self.stock_move.company_id:
+                errors["location"] = "Movement location must belong to the Stock Move company."
+        if self.lot_id and self.stock_move_id:
+            if self.lot.product_id != self.stock_move.product_id:
+                errors["lot"] = "Movement lot must belong to the Stock Move product."
+            if self.lot.company_id != self.stock_move.company_id:
+                errors["lot"] = "Movement lot must belong to the Stock Move company."
+        if self.ownership_type == InventoryStockBalance.OwnershipType.VENDOR and not self.owner_vendor_id:
+            errors["owner_vendor"] = "Vendor-owned movement requires an owner vendor."
+        if self.ownership_type == InventoryStockBalance.OwnershipType.COMPANY and self.owner_vendor_id:
+            errors["owner_vendor"] = "Company-owned movement cannot have an owner vendor."
+        if self.owner_vendor_id and self.stock_move_id and self.owner_vendor.company_id != self.stock_move.company_id:
+            errors["owner_vendor"] = "Movement owner vendor must belong to the Stock Move company."
+        if errors:
+            raise ValidationError(errors)
+
+    def __str__(self):
+        return f"{self.stock_move} · {self.location} · {self.lot or 'No lot'}"
+
+
 class InventoryReorderRule(TimeStampedModel):
     """Minimum/maximum stock policy for one product and destination warehouse."""
 
@@ -703,6 +771,22 @@ class InventoryReplenishmentSnapshot(TimeStampedModel):
         blank=True,
         null=True,
     )
+    purchase_request = models.ForeignKey(
+        "gsshop_purchase.PurchaseRequest",
+        on_delete=models.SET_NULL,
+        related_name="inventory_replenishment_snapshots",
+        blank=True,
+        null=True,
+        editable=False,
+    )
+    inventory_transfer = models.ForeignKey(
+        "gsshop_inventory.InventoryTransfer",
+        on_delete=models.SET_NULL,
+        related_name="replenishment_source_snapshots",
+        blank=True,
+        null=True,
+        editable=False,
+    )
     quantity_available = models.DecimalField(max_digits=18, decimal_places=3, default=0)
     minimum_quantity = models.DecimalField(max_digits=18, decimal_places=3, default=0)
     maximum_quantity = models.DecimalField(max_digits=18, decimal_places=3, default=0)
@@ -724,6 +808,793 @@ class InventoryReplenishmentSnapshot(TimeStampedModel):
 
     def __str__(self):
         return f"{self.product} · {self.warehouse} · {self.get_status_display()}"
+
+
+class InventoryTransfer(TimeStampedModel):
+    class ApprovalStatus(models.TextChoices):
+        APPROVED = "approved", "Approved"
+        PENDING = "pending", "Pending Approval"
+        REJECTED = "rejected", "Rejected"
+
+    """Inventory-owned warehouse transfer document.
+
+    The immutable StockMove ledger remains the shared stock truth; this
+    document owns the operational transfer lifecycle instead of depending on
+    the Purchase adapter used by legacy receipts.
+    """
+
+    class Status(models.TextChoices):
+        DRAFT = "draft", "Draft"
+        READY = "ready", "Ready"
+        IN_TRANSIT = "in_transit", "In Transit"
+        DONE = "done", "Done"
+        CANCELLED = "cancelled", "Cancelled"
+
+    company = models.ForeignKey(
+        Company,
+        on_delete=models.PROTECT,
+        related_name="inventory_transfers",
+    )
+    branch = models.ForeignKey(
+        Branch,
+        on_delete=models.PROTECT,
+        related_name="inventory_transfers",
+        blank=True,
+        null=True,
+    )
+    reference = models.CharField(max_length=80)
+    source_warehouse = models.ForeignKey(
+        Warehouse,
+        on_delete=models.PROTECT,
+        related_name="outgoing_inventory_transfers",
+    )
+    destination_warehouse = models.ForeignKey(
+        Warehouse,
+        on_delete=models.PROTECT,
+        related_name="incoming_inventory_transfers",
+    )
+    transfer_date = models.DateField(default=timezone.localdate)
+    status = models.CharField(
+        max_length=16,
+        choices=Status.choices,
+        default=Status.DRAFT,
+        db_index=True,
+    )
+    approval_status = models.CharField(
+        max_length=16,
+        choices=ApprovalStatus.choices,
+        default=ApprovalStatus.APPROVED,
+        db_index=True,
+    )
+    notes = models.TextField(blank=True)
+
+    organization_branch_lookup = "branch"
+
+    class Meta:
+        ordering = ["-transfer_date", "-created_at", "-pk"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["company", "reference"],
+                name="unique_inventory_transfer_reference",
+            ),
+        ]
+        indexes = [
+            models.Index(
+                fields=["company", "branch", "status", "transfer_date"],
+                name="inv_transfer_scope_idx",
+            ),
+        ]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.source_warehouse_id:
+            if self.source_warehouse.company_id != self.company_id:
+                errors["source_warehouse"] = "Source warehouse must belong to the transfer company."
+            if self.branch_id != self.source_warehouse.branch_id:
+                errors["branch"] = "Transfer branch must match the source warehouse branch."
+        if self.destination_warehouse_id:
+            if self.destination_warehouse.company_id != self.company_id:
+                errors["destination_warehouse"] = "Destination warehouse must belong to the transfer company."
+            if self.source_warehouse_id == self.destination_warehouse_id:
+                errors["destination_warehouse"] = "Destination warehouse must differ from source warehouse."
+        if errors:
+            raise ValidationError(errors)
+
+    def save(self, *args, **kwargs):
+        if self.source_warehouse_id:
+            self.company_id = self.source_warehouse.company_id
+            self.branch_id = self.source_warehouse.branch_id
+        if not self.reference:
+            self.reference = f"IT-{timezone.localdate():%Y%m%d}-{uuid4().hex[:8].upper()}"
+        self.full_clean()
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        if self.status != self.Status.DRAFT:
+            raise ValidationError("Only Draft Inventory Transfers can be deleted.")
+        return super().delete(*args, **kwargs)
+
+    def __str__(self):
+        return self.reference
+
+
+class InventoryTransferLine(TimeStampedModel):
+    transfer = models.ForeignKey(
+        InventoryTransfer,
+        on_delete=models.CASCADE,
+        related_name="lines",
+    )
+    product = models.ForeignKey(
+        Product,
+        on_delete=models.PROTECT,
+        related_name="inventory_transfer_lines",
+    )
+    quantity = models.DecimalField(max_digits=18, decimal_places=3)
+    source_location = models.ForeignKey(
+        InventoryLocation,
+        on_delete=models.PROTECT,
+        related_name="source_inventory_transfer_lines",
+        blank=True,
+        null=True,
+    )
+    destination_location = models.ForeignKey(
+        InventoryLocation,
+        on_delete=models.PROTECT,
+        related_name="destination_inventory_transfer_lines",
+        blank=True,
+        null=True,
+    )
+    lot = models.ForeignKey(
+        InventoryLotSerial,
+        on_delete=models.PROTECT,
+        related_name="inventory_transfer_lines",
+        blank=True,
+        null=True,
+    )
+    ownership_type = models.CharField(
+        max_length=16,
+        choices=InventoryStockBalance.OwnershipType.choices,
+        default=InventoryStockBalance.OwnershipType.COMPANY,
+    )
+    owner_vendor = models.ForeignKey(
+        Contact,
+        on_delete=models.PROTECT,
+        related_name="inventory_transfer_lines",
+        blank=True,
+        null=True,
+    )
+    source_stock_move = models.OneToOneField(
+        StockMove,
+        on_delete=models.PROTECT,
+        related_name="inventory_transfer_source_line",
+        blank=True,
+        null=True,
+        editable=False,
+    )
+    destination_stock_move = models.OneToOneField(
+        StockMove,
+        on_delete=models.PROTECT,
+        related_name="inventory_transfer_destination_line",
+        blank=True,
+        null=True,
+        editable=False,
+    )
+
+    organization_branch_lookup = "transfer__branch"
+
+    class Meta:
+        ordering = ["transfer_id", "pk"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["transfer", "product"],
+                name="unique_inventory_transfer_product",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(quantity__gt=0),
+                name="inventory_transfer_line_quantity_positive",
+            ),
+        ]
+
+    def clean(self):
+        super().clean()
+        if self.transfer_id and self.product_id:
+            if self.product.company_id != self.transfer.company_id:
+                raise ValidationError({"product": "Transfer product must belong to the transfer company."})
+        for field_name in ("source_location", "destination_location"):
+            location = getattr(self, field_name)
+            if location and location.warehouse_id not in {
+                self.transfer.source_warehouse_id,
+                self.transfer.destination_warehouse_id,
+            }:
+                raise ValidationError({field_name: "Transfer location must belong to one of the transfer warehouses."})
+        if self.lot_id and self.product_id and self.lot.product_id != self.product_id:
+            raise ValidationError({"lot": "Transfer lot must belong to the transfer product."})
+        if self.ownership_type == InventoryStockBalance.OwnershipType.VENDOR and not self.owner_vendor_id:
+            raise ValidationError({"owner_vendor": "Vendor-owned transfer requires an owner vendor."})
+        if self.ownership_type == InventoryStockBalance.OwnershipType.COMPANY and self.owner_vendor_id:
+            raise ValidationError({"owner_vendor": "Company-owned transfer cannot have an owner vendor."})
+        if self.owner_vendor_id and self.transfer_id and self.owner_vendor.company_id != self.transfer.company_id:
+            raise ValidationError({"owner_vendor": "Transfer owner vendor must belong to the transfer company."})
+        if self.source_stock_move_id or self.destination_stock_move_id:
+            if self.transfer.status != InventoryTransfer.Status.DONE:
+                raise ValidationError("Posted stock moves require a completed Inventory Transfer.")
+
+    def __str__(self):
+        return f"{self.transfer} - {self.product}"
+
+
+class InventoryPutawayRule(TimeStampedModel):
+    """Deterministic receipt put-away rule owned by Inventory."""
+
+    company = models.ForeignKey(
+        Company,
+        on_delete=models.PROTECT,
+        related_name="inventory_putaway_rules",
+    )
+    warehouse = models.ForeignKey(
+        Warehouse,
+        on_delete=models.PROTECT,
+        related_name="inventory_putaway_rules",
+    )
+    product = models.ForeignKey(
+        Product,
+        on_delete=models.PROTECT,
+        related_name="inventory_putaway_rules",
+        blank=True,
+        null=True,
+    )
+    destination_location = models.ForeignKey(
+        InventoryLocation,
+        on_delete=models.PROTECT,
+        related_name="inventory_putaway_rules",
+    )
+    priority = models.PositiveIntegerField(default=100)
+    active = models.BooleanField(default=True, db_index=True)
+
+    class Meta:
+        ordering = ["priority", "pk"]
+        indexes = [
+            models.Index(
+                fields=["company", "warehouse", "active", "priority"],
+                name="inv_putaway_scope_idx",
+            ),
+        ]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.warehouse_id and self.warehouse.company_id != self.company_id:
+            errors["warehouse"] = "Put-away warehouse must belong to the selected company."
+        if self.destination_location_id:
+            if self.destination_location.warehouse_id != self.warehouse_id:
+                errors["destination_location"] = "Put-away location must belong to the selected warehouse."
+            if self.destination_location.company_id != self.company_id:
+                errors["destination_location"] = "Put-away location must belong to the selected company."
+            if self.destination_location.usage != InventoryLocation.Usage.INTERNAL:
+                errors["destination_location"] = "Put-away destination must be an Internal location."
+        if self.product_id and self.product.company_id != self.company_id:
+            errors["product"] = "Put-away product must belong to the selected company."
+        if errors:
+            raise ValidationError(errors)
+
+    def __str__(self):
+        return f"{self.warehouse} · {self.product or 'All products'} → {self.destination_location}"
+
+
+class InventoryRouteRule(TimeStampedModel):
+    """Small, explicit route contract for put-away and internal movement policy."""
+
+    class RouteType(models.TextChoices):
+        RECEIPT_PUTAWAY = "receipt_putaway", "Receipt Put-away"
+        INTERNAL_PULL = "internal_pull", "Internal Pull"
+        CROSS_DOCK = "cross_dock", "Cross Dock"
+
+    company = models.ForeignKey(
+        Company,
+        on_delete=models.PROTECT,
+        related_name="inventory_route_rules",
+    )
+    warehouse = models.ForeignKey(
+        Warehouse,
+        on_delete=models.PROTECT,
+        related_name="inventory_route_rules",
+    )
+    code = models.CharField(max_length=40)
+    name = models.CharField(max_length=120)
+    route_type = models.CharField(max_length=24, choices=RouteType.choices)
+    source_location = models.ForeignKey(
+        InventoryLocation,
+        on_delete=models.PROTECT,
+        related_name="source_inventory_route_rules",
+        blank=True,
+        null=True,
+    )
+    destination_location = models.ForeignKey(
+        InventoryLocation,
+        on_delete=models.PROTECT,
+        related_name="destination_inventory_route_rules",
+        blank=True,
+        null=True,
+    )
+    intermediate_location = models.ForeignKey(
+        InventoryLocation,
+        on_delete=models.PROTECT,
+        related_name="intermediate_inventory_route_rules",
+        blank=True,
+        null=True,
+    )
+    sequence = models.PositiveIntegerField(default=100)
+    active = models.BooleanField(default=True, db_index=True)
+
+    class Meta:
+        ordering = ["sequence", "code", "pk"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["company", "warehouse", "code"],
+                name="unique_inventory_route_rule_code",
+            ),
+        ]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.warehouse_id and self.warehouse.company_id != self.company_id:
+            errors["warehouse"] = "Route warehouse must belong to the selected company."
+        for field_name in ("source_location", "destination_location", "intermediate_location"):
+            location = getattr(self, field_name)
+            if location and (
+                location.warehouse_id != self.warehouse_id
+                or location.company_id != self.company_id
+            ):
+                errors[field_name] = "Route locations must belong to the selected warehouse and company."
+        if errors:
+            raise ValidationError(errors)
+
+    def __str__(self):
+        return f"{self.code} · {self.name}"
+
+
+class InventoryValuationSnapshot(TimeStampedModel):
+    """Materialized stock value used by Inventory reports and accounting review."""
+
+    company = models.ForeignKey(
+        Company,
+        on_delete=models.PROTECT,
+        related_name="inventory_valuation_snapshots",
+    )
+    warehouse = models.ForeignKey(
+        Warehouse,
+        on_delete=models.PROTECT,
+        related_name="inventory_valuation_snapshots",
+    )
+    product = models.ForeignKey(
+        Product,
+        on_delete=models.PROTECT,
+        related_name="inventory_valuation_snapshots",
+    )
+    valuation_date = models.DateField(db_index=True)
+    quantity = models.DecimalField(max_digits=18, decimal_places=3, default=0)
+    unit_cost = models.DecimalField(max_digits=18, decimal_places=6, default=0)
+    total_value = models.DecimalField(max_digits=24, decimal_places=6, default=0)
+
+    class Meta:
+        ordering = ["-valuation_date", "warehouse__name", "product__name", "pk"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["company", "warehouse", "product", "valuation_date"],
+                name="unique_inventory_valuation_snapshot",
+            ),
+        ]
+        indexes = [
+            models.Index(
+                fields=["company", "valuation_date", "warehouse"],
+                name="inv_valuation_scope_idx",
+            ),
+        ]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.warehouse_id and self.warehouse.company_id != self.company_id:
+            errors["warehouse"] = "Valuation warehouse must belong to the selected company."
+        if self.product_id and self.product.company_id != self.company_id:
+            errors["product"] = "Valuation product must belong to the selected company."
+        if self.quantity < 0 or self.unit_cost < 0 or self.total_value < 0:
+            errors["total_value"] = "Inventory valuation values cannot be negative."
+        if errors:
+            raise ValidationError(errors)
+
+    def __str__(self):
+        return f"{self.valuation_date} · {self.warehouse} · {self.product}"
+
+
+class InventoryCostLayer(TimeStampedModel):
+    """Immutable receipt cost layer with remaining quantity and adjustments."""
+
+    class Status(models.TextChoices):
+        ACTIVE = "active", "Active"
+        REVERSED = "reversed", "Reversed"
+
+    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="inventory_cost_layers")
+    warehouse = models.ForeignKey(Warehouse, on_delete=models.PROTECT, related_name="inventory_cost_layers")
+    product = models.ForeignKey(Product, on_delete=models.PROTECT, related_name="inventory_cost_layers")
+    stock_move = models.OneToOneField(
+        StockMove,
+        on_delete=models.PROTECT,
+        related_name="inventory_cost_layer",
+        blank=True,
+        null=True,
+    )
+    layer_date = models.DateField(default=timezone.localdate, db_index=True)
+    source_type = models.CharField(max_length=40, default="stock_move")
+    reference = models.CharField(max_length=100, blank=True)
+    quantity = models.DecimalField(max_digits=18, decimal_places=3)
+    remaining_quantity = models.DecimalField(max_digits=18, decimal_places=3)
+    unit_cost = models.DecimalField(max_digits=18, decimal_places=6, default=0)
+    total_cost = models.DecimalField(max_digits=24, decimal_places=6, default=0)
+    adjusted_amount = models.DecimalField(max_digits=24, decimal_places=6, default=0)
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.ACTIVE, db_index=True)
+
+    class Meta:
+        ordering = ["layer_date", "pk"]
+        indexes = [
+            models.Index(fields=["company", "warehouse", "product", "status"], name="inv_cost_layer_scope_idx"),
+        ]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.warehouse_id and self.warehouse.company_id != self.company_id:
+            errors["warehouse"] = "Cost layer warehouse must belong to the selected company."
+        if self.product_id and self.product.company_id != self.company_id:
+            errors["product"] = "Cost layer product must belong to the selected company."
+        if self.stock_move_id and (
+            self.stock_move.company_id != self.company_id
+            or self.stock_move.product_id != self.product_id
+            or self.stock_move.warehouse_id != self.warehouse_id
+        ):
+            errors["stock_move"] = "Cost layer Stock Move must use the same company, product, and warehouse."
+        if self.quantity <= ZERO or self.remaining_quantity < ZERO or self.remaining_quantity > self.quantity:
+            errors["remaining_quantity"] = "Cost layer quantities are outside the valid range."
+        if self.unit_cost < ZERO or self.total_cost < ZERO:
+            errors["unit_cost"] = "Cost layer values cannot be negative."
+        if errors:
+            raise ValidationError(errors)
+
+
+class InventoryCostLayerConsumption(TimeStampedModel):
+    """Immutable FIFO consumption of an inbound cost layer by an outbound move.
+
+    HMX keeps the stock-layer to journal relationship on the stock ledger. GS
+    Shop keeps the same provenance explicitly so an outbound valuation can use
+    the remaining receipt layers instead of falling back to the product master
+    price for every movement.
+    """
+
+    company = models.ForeignKey(
+        Company,
+        on_delete=models.PROTECT,
+        related_name="inventory_cost_layer_consumptions",
+    )
+    outbound_stock_move = models.ForeignKey(
+        StockMove,
+        on_delete=models.PROTECT,
+        related_name="inventory_cost_consumptions",
+    )
+    cost_layer = models.ForeignKey(
+        InventoryCostLayer,
+        on_delete=models.PROTECT,
+        related_name="consumptions",
+    )
+    quantity = models.DecimalField(max_digits=18, decimal_places=3)
+    amount = models.DecimalField(max_digits=24, decimal_places=6, default=0)
+
+    class Meta:
+        ordering = ["outbound_stock_move_id", "cost_layer_id", "pk"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["outbound_stock_move", "cost_layer"],
+                name="unique_inventory_cost_layer_consumption",
+            ),
+        ]
+        indexes = [
+            models.Index(
+                fields=["company", "outbound_stock_move"],
+                name="inv_cost_consume_move_idx",
+            ),
+            models.Index(
+                fields=["company", "cost_layer"],
+                name="inv_cost_consume_layer_idx",
+            ),
+        ]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        move = self.outbound_stock_move if self.outbound_stock_move_id else None
+        layer = self.cost_layer if self.cost_layer_id else None
+        if move and move.direction != StockMove.Direction.OUT:
+            errors["outbound_stock_move"] = "A cost-layer consumption must reference an outbound Stock Move."
+        if move and layer:
+            if (
+                move.company_id != self.company_id
+                or layer.company_id != self.company_id
+                or move.product_id != layer.product_id
+                or move.warehouse_id != layer.warehouse_id
+            ):
+                errors["cost_layer"] = "Cost-layer consumption must use the same company, product, and warehouse."
+        if self.quantity <= ZERO:
+            errors["quantity"] = "Consumed quantity must be positive."
+        if self.amount < ZERO:
+            errors["amount"] = "Consumed cost cannot be negative."
+        if errors:
+            raise ValidationError(errors)
+
+
+class InventoryLandedCost(TimeStampedModel):
+    """Landed-cost document that allocates additional value to receipt layers."""
+
+    class Status(models.TextChoices):
+        DRAFT = "draft", "Draft"
+        POSTED = "posted", "Posted"
+        REVERSED = "reversed", "Reversed"
+
+    class AllocationMethod(models.TextChoices):
+        QUANTITY = "quantity", "By Quantity"
+        VALUE = "value", "By Existing Value"
+        EQUAL = "equal", "Equal"
+
+    class ApprovalStatus(models.TextChoices):
+        APPROVED = "approved", "Approved"
+        PENDING = "pending", "Pending Approval"
+        REJECTED = "rejected", "Rejected"
+
+    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="inventory_landed_costs")
+    warehouse = models.ForeignKey(Warehouse, on_delete=models.PROTECT, related_name="inventory_landed_costs")
+    reference = models.CharField(max_length=80)
+    cost_date = models.DateField(default=timezone.localdate)
+    allocation_method = models.CharField(max_length=16, choices=AllocationMethod.choices, default=AllocationMethod.QUANTITY)
+    total_amount = models.DecimalField(max_digits=24, decimal_places=6, default=0)
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.DRAFT, db_index=True)
+    approval_status = models.CharField(max_length=16, choices=ApprovalStatus.choices, default=ApprovalStatus.APPROVED, db_index=True)
+    accounting_event = models.ForeignKey(
+        "gsshop_finance.AccountingIntegrationEvent",
+        on_delete=models.PROTECT,
+        related_name="inventory_landed_costs",
+        blank=True,
+        null=True,
+    )
+    posted_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="posted_inventory_landed_costs", blank=True, null=True)
+    posted_at = models.DateTimeField(blank=True, null=True)
+    reversed_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="reversed_inventory_landed_costs", blank=True, null=True)
+    reversed_at = models.DateTimeField(blank=True, null=True)
+    reversal_of = models.OneToOneField("self", on_delete=models.PROTECT, related_name="reversal", blank=True, null=True)
+    notes = models.TextField(blank=True)
+
+    class Meta:
+        ordering = ["-cost_date", "-pk"]
+        constraints = [models.UniqueConstraint(fields=["company", "reference"], name="unique_inventory_landed_cost_reference")]
+        indexes = [models.Index(fields=["company", "warehouse", "status", "cost_date"], name="inv_landed_cost_scope_idx")]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.warehouse_id and self.warehouse.company_id != self.company_id:
+            errors["warehouse"] = "Landed cost warehouse must belong to the selected company."
+        if self.total_amount < ZERO:
+            errors["total_amount"] = "Landed cost amount cannot be negative."
+        if errors:
+            raise ValidationError(errors)
+
+    def save(self, *args, **kwargs):
+        if not self.reference:
+            self.reference = f"LC-{timezone.localdate():%Y%m%d}-{uuid4().hex[:8].upper()}"
+        self.full_clean()
+        return super().save(*args, **kwargs)
+
+    def __str__(self):
+        return self.reference
+
+
+class InventoryLandedCostLine(TimeStampedModel):
+    landed_cost = models.ForeignKey(InventoryLandedCost, on_delete=models.CASCADE, related_name="lines")
+    description = models.CharField(max_length=160)
+    amount = models.DecimalField(max_digits=24, decimal_places=6)
+    expense_account = models.ForeignKey(
+        "gsshop_finance.Account",
+        on_delete=models.PROTECT,
+        related_name="inventory_landed_cost_lines",
+        blank=True,
+        null=True,
+    )
+    sequence = models.PositiveIntegerField(default=10)
+
+    class Meta:
+        ordering = ["sequence", "pk"]
+
+    def clean(self):
+        super().clean()
+        if self.amount <= ZERO:
+            raise ValidationError({"amount": "Landed cost line amount must be positive."})
+        if self.expense_account_id and self.expense_account.company_id != self.landed_cost.company_id:
+            raise ValidationError({"expense_account": "Expense account must belong to the landed-cost company."})
+
+
+class InventoryLandedCostAllocation(TimeStampedModel):
+    landed_cost = models.ForeignKey(InventoryLandedCost, on_delete=models.CASCADE, related_name="allocations")
+    stock_move = models.ForeignKey(StockMove, on_delete=models.PROTECT, related_name="inventory_landed_cost_allocations")
+    cost_layer = models.ForeignKey(InventoryCostLayer, on_delete=models.PROTECT, related_name="landed_cost_allocations", blank=True, null=True)
+    quantity = models.DecimalField(max_digits=18, decimal_places=3)
+    allocated_amount = models.DecimalField(max_digits=24, decimal_places=6, default=0)
+
+    class Meta:
+        ordering = ["landed_cost_id", "stock_move_id", "pk"]
+        constraints = [models.UniqueConstraint(fields=["landed_cost", "stock_move"], name="unique_inventory_landed_cost_allocation")]
+
+    def clean(self):
+        super().clean()
+        if self.quantity <= ZERO or self.allocated_amount < ZERO:
+            raise ValidationError("Landed cost allocation quantity/value is invalid.")
+        if self.stock_move.company_id != self.landed_cost.company_id or self.stock_move.warehouse_id != self.landed_cost.warehouse_id:
+            raise ValidationError("Landed cost allocation Stock Move must belong to the landed-cost warehouse/company.")
+        if self.stock_move.direction != StockMove.Direction.IN:
+            raise ValidationError("Landed cost can only allocate inbound Stock Moves.")
+
+
+class InventoryValuationReconciliation(TimeStampedModel):
+    class Status(models.TextChoices):
+        MATCHED = "matched", "Matched"
+        VARIANCE = "variance", "Variance"
+
+    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="inventory_reconciliations")
+    warehouse = models.ForeignKey(Warehouse, on_delete=models.PROTECT, related_name="inventory_reconciliations")
+    reconciliation_date = models.DateField(db_index=True)
+    inventory_value = models.DecimalField(max_digits=24, decimal_places=6, default=0)
+    accounting_value = models.DecimalField(max_digits=24, decimal_places=6, default=0)
+    variance = models.DecimalField(max_digits=24, decimal_places=6, default=0)
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.MATCHED, db_index=True)
+    notes = models.TextField(blank=True)
+
+    class Meta:
+        ordering = ["-reconciliation_date", "warehouse__code", "pk"]
+        constraints = [models.UniqueConstraint(fields=["company", "warehouse", "reconciliation_date"], name="unique_inventory_reconciliation")]
+
+
+class InventoryRouteExecution(TimeStampedModel):
+    class Status(models.TextChoices):
+        DRAFT = "draft", "Draft"
+        IN_PROGRESS = "in_progress", "In Progress"
+        DONE = "done", "Done"
+        CANCELLED = "cancelled", "Cancelled"
+
+    class ApprovalStatus(models.TextChoices):
+        APPROVED = "approved", "Approved"
+        PENDING = "pending", "Pending Approval"
+        REJECTED = "rejected", "Rejected"
+
+    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="inventory_route_executions")
+    branch = models.ForeignKey(Branch, on_delete=models.PROTECT, related_name="inventory_route_executions", blank=True, null=True)
+    warehouse = models.ForeignKey(Warehouse, on_delete=models.PROTECT, related_name="inventory_route_executions")
+    route_rule = models.ForeignKey(InventoryRouteRule, on_delete=models.PROTECT, related_name="executions")
+    reference = models.CharField(max_length=80)
+    product = models.ForeignKey(Product, on_delete=models.PROTECT, related_name="inventory_route_executions")
+    lot = models.ForeignKey(InventoryLotSerial, on_delete=models.PROTECT, related_name="inventory_route_executions", blank=True, null=True)
+    quantity = models.DecimalField(max_digits=18, decimal_places=3)
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.DRAFT, db_index=True)
+    approval_status = models.CharField(max_length=16, choices=ApprovalStatus.choices, default=ApprovalStatus.APPROVED, db_index=True)
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="created_inventory_route_executions")
+    completed_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="completed_inventory_route_executions", blank=True, null=True)
+    completed_at = models.DateTimeField(blank=True, null=True)
+    notes = models.TextField(blank=True)
+
+    class Meta:
+        ordering = ["-created_at", "-pk"]
+        constraints = [models.UniqueConstraint(fields=["company", "reference"], name="unique_inventory_route_execution_reference")]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.warehouse_id and self.warehouse.company_id != self.company_id:
+            errors["warehouse"] = "Route execution warehouse must belong to the selected company."
+        if self.product_id and self.product.company_id != self.company_id:
+            errors["product"] = "Route execution product must belong to the selected company."
+        if self.route_rule_id and (self.route_rule.company_id != self.company_id or self.route_rule.warehouse_id != self.warehouse_id):
+            errors["route_rule"] = "Route rule must belong to the execution company and warehouse."
+        if self.lot_id and (self.lot.company_id != self.company_id or self.lot.product_id != self.product_id):
+            errors["lot"] = "Route execution lot must match the product/company."
+        if self.quantity <= ZERO:
+            errors["quantity"] = "Route execution quantity must be positive."
+        if errors:
+            raise ValidationError(errors)
+
+    def save(self, *args, **kwargs):
+        if not self.reference:
+            self.reference = f"ROUTE-{timezone.localdate():%Y%m%d}-{uuid4().hex[:8].upper()}"
+        self.full_clean()
+        return super().save(*args, **kwargs)
+
+
+class InventoryRouteStep(TimeStampedModel):
+    class Status(models.TextChoices):
+        PENDING = "pending", "Pending"
+        DONE = "done", "Done"
+        CANCELLED = "cancelled", "Cancelled"
+
+    execution = models.ForeignKey(InventoryRouteExecution, on_delete=models.CASCADE, related_name="steps")
+    sequence = models.PositiveIntegerField(default=10)
+    step_type = models.CharField(max_length=24)
+    source_location = models.ForeignKey(InventoryLocation, on_delete=models.PROTECT, related_name="route_step_sources")
+    destination_location = models.ForeignKey(InventoryLocation, on_delete=models.PROTECT, related_name="route_step_destinations")
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.PENDING, db_index=True)
+    source_stock_move = models.OneToOneField(StockMove, on_delete=models.PROTECT, related_name="inventory_route_step_source", blank=True, null=True)
+    destination_stock_move = models.OneToOneField(StockMove, on_delete=models.PROTECT, related_name="inventory_route_step_destination", blank=True, null=True)
+    completed_at = models.DateTimeField(blank=True, null=True)
+
+    class Meta:
+        ordering = ["execution_id", "sequence", "pk"]
+        constraints = [models.UniqueConstraint(fields=["execution", "sequence"], name="unique_inventory_route_step_sequence")]
+
+    def clean(self):
+        super().clean()
+        if self.source_location_id and self.destination_location_id:
+            if self.source_location.warehouse_id != self.execution.warehouse_id or self.destination_location.warehouse_id != self.execution.warehouse_id:
+                raise ValidationError("Route step locations must belong to the execution warehouse.")
+            if self.source_location_id == self.destination_location_id:
+                raise ValidationError("Route step source and destination must differ.")
+
+
+class InventoryVendorReceipt(TimeStampedModel):
+    class Status(models.TextChoices):
+        DRAFT = "draft", "Draft"
+        POSTED = "posted", "Posted"
+        REVERSED = "reversed", "Reversed"
+
+    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="inventory_vendor_receipts")
+    warehouse = models.ForeignKey(Warehouse, on_delete=models.PROTECT, related_name="inventory_vendor_receipts")
+    vendor = models.ForeignKey(Contact, on_delete=models.PROTECT, related_name="inventory_vendor_receipts")
+    product = models.ForeignKey(Product, on_delete=models.PROTECT, related_name="inventory_vendor_receipts")
+    location = models.ForeignKey(InventoryLocation, on_delete=models.PROTECT, related_name="inventory_vendor_receipts")
+    lot = models.ForeignKey(InventoryLotSerial, on_delete=models.PROTECT, related_name="inventory_vendor_receipts", blank=True, null=True)
+    reference = models.CharField(max_length=80)
+    receipt_date = models.DateField(default=timezone.localdate)
+    quantity = models.DecimalField(max_digits=18, decimal_places=3)
+    unit_cost = models.DecimalField(max_digits=18, decimal_places=6, default=0)
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.DRAFT, db_index=True)
+    stock_move = models.OneToOneField(StockMove, on_delete=models.PROTECT, related_name="inventory_vendor_receipt", blank=True, null=True)
+    posted_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="posted_inventory_vendor_receipts", blank=True, null=True)
+    posted_at = models.DateTimeField(blank=True, null=True)
+    notes = models.TextField(blank=True)
+
+    class Meta:
+        ordering = ["-receipt_date", "-pk"]
+        constraints = [models.UniqueConstraint(fields=["company", "reference"], name="unique_inventory_vendor_receipt_reference")]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.warehouse_id and self.warehouse.company_id != self.company_id:
+            errors["warehouse"] = "Vendor receipt warehouse must belong to the selected company."
+        if self.vendor_id and self.vendor.company_id != self.company_id:
+            errors["vendor"] = "Vendor receipt vendor must belong to the selected company."
+        if self.product_id and self.product.company_id != self.company_id:
+            errors["product"] = "Vendor receipt product must belong to the selected company."
+        if self.location_id and (self.location.warehouse_id != self.warehouse_id or self.location.usage != InventoryLocation.Usage.INTERNAL):
+            errors["location"] = "Vendor receipt location must be an Internal location in the selected warehouse."
+        if self.lot_id and (self.lot.company_id != self.company_id or self.lot.product_id != self.product_id):
+            errors["lot"] = "Vendor receipt lot must match the product/company."
+        if self.quantity <= ZERO:
+            errors["quantity"] = "Vendor receipt quantity must be positive."
+        if self.unit_cost < ZERO:
+            errors["unit_cost"] = "Vendor receipt unit cost cannot be negative."
+        if errors:
+            raise ValidationError(errors)
+
+    def save(self, *args, **kwargs):
+        if not self.reference:
+            self.reference = f"VREC-{timezone.localdate():%Y%m%d}-{uuid4().hex[:8].upper()}"
+        self.full_clean()
+        return super().save(*args, **kwargs)
 
 
 class InventoryStockCount(TimeStampedModel):
@@ -782,6 +1653,34 @@ class InventoryStockCount(TimeStampedModel):
         max_length=20,
         choices=CountedDefault.choices,
         default=CountedDefault.SYSTEM,
+    )
+    inv_gain_account = models.ForeignKey(
+        "gsshop_finance.Account",
+        on_delete=models.PROTECT,
+        related_name="inventory_stock_count_gain_accounts",
+        blank=True,
+        null=True,
+    )
+    inv_loss_account = models.ForeignKey(
+        "gsshop_finance.Account",
+        on_delete=models.PROTECT,
+        related_name="inventory_stock_count_loss_accounts",
+        blank=True,
+        null=True,
+    )
+    inv_revaluation_gain_account = models.ForeignKey(
+        "gsshop_finance.Account",
+        on_delete=models.PROTECT,
+        related_name="inventory_stock_count_revaluation_gain_accounts",
+        blank=True,
+        null=True,
+    )
+    inv_revaluation_loss_account = models.ForeignKey(
+        "gsshop_finance.Account",
+        on_delete=models.PROTECT,
+        related_name="inventory_stock_count_revaluation_loss_accounts",
+        blank=True,
+        null=True,
     )
     status = models.CharField(
         max_length=20,
@@ -852,6 +1751,15 @@ class InventoryStockCount(TimeStampedModel):
                 errors["warehouse"] = "Stock Count warehouse must belong to the selected company."
             if self.warehouse.branch_id != self.branch_id:
                 errors["branch"] = "Stock Count branch must match its warehouse branch."
+        for field_name in (
+            "inv_gain_account",
+            "inv_loss_account",
+            "inv_revaluation_gain_account",
+            "inv_revaluation_loss_account",
+        ):
+            account = getattr(self, field_name, None)
+            if account and account.company_id != self.company_id:
+                errors[field_name] = "Stock Count account must belong to the selected company."
         if errors:
             raise ValidationError(errors)
 
@@ -903,6 +1811,13 @@ class InventoryStockCountLine(TimeStampedModel):
     )
     system_qty = models.DecimalField(max_digits=18, decimal_places=3, default=0)
     counted_qty = models.DecimalField(max_digits=18, decimal_places=3, default=0)
+    unit_cost = models.DecimalField(max_digits=18, decimal_places=6, default=0)
+    final_unit_cost = models.DecimalField(
+        max_digits=18,
+        decimal_places=6,
+        blank=True,
+        null=True,
+    )
     difference_qty = models.DecimalField(
         max_digits=18,
         decimal_places=3,
@@ -979,6 +1894,10 @@ class InventoryStockCountLine(TimeStampedModel):
                 errors["counted_qty"] = "A serial-number count cannot exceed one unit."
         if self.counted_qty < 0:
             errors["counted_qty"] = "Counted quantity cannot be negative."
+        if self.unit_cost < 0:
+            errors["unit_cost"] = "Stock Count unit cost cannot be negative."
+        if self.final_unit_cost is not None and self.final_unit_cost < 0:
+            errors["final_unit_cost"] = "Final Stock Count unit cost cannot be negative."
         if stock_count and self.location_id and self.product_id:
             freeze_scope = (
                 InventoryStockFreeze.objects.filter(stock_count_id=stock_count.pk)
@@ -1008,6 +1927,7 @@ class InventoryStockCountLine(TimeStampedModel):
                 "location_id",
                 "lot_id",
                 "system_qty",
+                "unit_cost",
                 "line_source",
             ).first()
             immutable_fields = (
@@ -1016,6 +1936,7 @@ class InventoryStockCountLine(TimeStampedModel):
                 "location_id",
                 "lot_id",
                 "system_qty",
+                "unit_cost",
                 "line_source",
             )
             if persisted and any(
@@ -1117,6 +2038,18 @@ class InventoryReservation(TimeStampedModel):
     )
     lot = models.ForeignKey(
         InventoryLotSerial,
+        on_delete=models.PROTECT,
+        related_name="inventory_reservations",
+        blank=True,
+        null=True,
+    )
+    ownership_type = models.CharField(
+        max_length=16,
+        choices=InventoryStockBalance.OwnershipType.choices,
+        default=InventoryStockBalance.OwnershipType.COMPANY,
+    )
+    owner_vendor = models.ForeignKey(
+        Contact,
         on_delete=models.PROTECT,
         related_name="inventory_reservations",
         blank=True,
@@ -1242,6 +2175,12 @@ class InventoryReservation(TimeStampedModel):
                 and self.requested_quantity > 1
             ):
                 errors["requested_quantity"] = "A serial-number reservation cannot exceed one unit."
+        if self.ownership_type == InventoryStockBalance.OwnershipType.VENDOR and not self.owner_vendor_id:
+            errors["owner_vendor"] = "Vendor-owned reservation requires an owner vendor."
+        if self.ownership_type == InventoryStockBalance.OwnershipType.COMPANY and self.owner_vendor_id:
+            errors["owner_vendor"] = "Company-owned reservation cannot have an owner vendor."
+        if self.owner_vendor_id and self.owner_vendor.company_id != self.company_id:
+            errors["owner_vendor"] = "Reservation owner vendor must belong to the reservation company."
         if self.requested_quantity is not None and self.requested_quantity <= ZERO:
             errors["requested_quantity"] = "Requested quantity must be greater than zero."
         if errors:
@@ -1261,6 +2200,8 @@ class InventoryReservation(TimeStampedModel):
                 "product_id",
                 "location_id",
                 "lot_id",
+                "ownership_type",
+                "owner_vendor_id",
                 "reference",
                 "requested_quantity",
                 "allow_partial",
@@ -1272,6 +2213,8 @@ class InventoryReservation(TimeStampedModel):
                 "product_id",
                 "location_id",
                 "lot_id",
+                "ownership_type",
+                "owner_vendor_id",
                 "reference",
                 "requested_quantity",
                 "allow_partial",

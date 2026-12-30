@@ -1,0 +1,14 @@
+{
+  "slug": "gs-purchase-inventory",
+  "name": "GS Purchase Inventory",
+  "category": "Purchase Add-ons",
+  "summary": "HMX core_purchase_inventory parity for Purchase stock checks and recommendations.",
+  "icon": "STK",
+  "version": "1.0.0",
+  "status": "beta",
+  "enabled": true,
+  "sequence": 21,
+  "dependencies": ["purchase", "inventory"],
+  "django_app": "addons.purchase.gs_purchase_inventory.apps.GSPurchaseInventoryConfig",
+  "urlconf": "addons.purchase.gs_purchase_inventory.urls"
+}

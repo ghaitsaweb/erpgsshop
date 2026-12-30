@@ -70,6 +70,7 @@ class Product(TimeStampedModel):
 
     company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="products")
     sku = models.CharField(max_length=40)
+    barcode = models.CharField(max_length=255, unique=True, blank=True, null=True)
     name = models.CharField(max_length=160)
     product_type = models.CharField(max_length=16, choices=ProductType.choices, default=ProductType.STOCKABLE)
     unit = models.CharField(max_length=24, default="Unit")

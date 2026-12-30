@@ -144,10 +144,10 @@ CORE_PARITY_ENTITY_CONFIG = {
     },
     "product-accounting-rules": {
         "model": ProductAccountingRule, "title": "Product / Category / Variant Accounting Rules", "singular": "Product Accounting Rule",
-        "columns": [("scope", "Scope"), ("reference", "Reference"), ("expense_account", "Expense"), ("revenue_account", "Revenue"), ("prepayment_account", "Prepayment"), ("active", "Active")],
-        "search": ["reference", "expense_account__code", "revenue_account__code", "prepayment_account__code"],
-        "form_fields": ["company", "scope", "reference", "expense_account", "revenue_account", "prepayment_account", "active"],
-        "select_related": ["company", "expense_account", "revenue_account", "prepayment_account"],
+        "columns": [("scope", "Scope"), ("reference", "Reference"), ("expense_account", "Expense"), ("revenue_account", "Revenue"), ("prepayment_account", "Prepayment"), ("inventory_account", "Inventory"), ("active", "Active")],
+        "search": ["reference", "expense_account__code", "revenue_account__code", "prepayment_account__code", "inventory_account__code"],
+        "form_fields": ["company", "scope", "reference", "expense_account", "revenue_account", "prepayment_account", "inventory_account", "active"],
+        "select_related": ["company", "expense_account", "revenue_account", "prepayment_account", "inventory_account"],
     },
     "ar-reconciliation-sessions": {
         "model": ARReconciliationSession, "title": "AR Reconciliation", "singular": "AR Reconciliation Session",

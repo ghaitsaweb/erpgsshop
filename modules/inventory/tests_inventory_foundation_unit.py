@@ -34,7 +34,10 @@ class InventoryFoundationUnitTests(SimpleTestCase):
         self.assertEqual(entities.count("inventory-reservation-allocations"), 1)
         self.assertEqual(entities.count("inventory-pickings"), 1)
         self.assertEqual(entities.count("inventory-picking-lines"), 1)
-        self.assertEqual(entities.count("purchase-inventory-transfers"), 1)
+        self.assertEqual(entities.count("inventory-transfers"), 1)
+        self.assertEqual(entities.count("inventory-vendor-receipts"), 1)
+        self.assertEqual(entities.count("inventory-route-executions"), 1)
+        self.assertEqual(entities.count("inventory-landed-costs"), 1)
 
     def test_inventory_entity_registry_exposes_foundation_records(self):
         self.assertEqual(
@@ -42,8 +45,12 @@ class InventoryFoundationUnitTests(SimpleTestCase):
             {
                 "inventory-locations",
                 "inventory-lots",
+                "inventory-movement-details",
                 "inventory-stock-balances",
                 "inventory-reorder-rules",
+                "inventory-putaway-rules",
+                "inventory-route-rules",
+                "inventory-valuation-snapshots",
                 "inventory-replenishment",
                 "inventory-stock-counts",
                 "inventory-stock-count-lines",
@@ -51,6 +58,21 @@ class InventoryFoundationUnitTests(SimpleTestCase):
                 "inventory-reservation-allocations",
                 "inventory-pickings",
                 "inventory-picking-lines",
+                "inventory-package-types",
+                "inventory-packages",
+                "inventory-package-allocations",
+                "inventory-package-history",
+                "inventory-proof-of-deliveries",
+                "inventory-transfers",
+                "inventory-transfer-lines",
+                "inventory-cost-layers",
+                "inventory-landed-costs",
+                "inventory-landed-cost-lines",
+                "inventory-landed-cost-allocations",
+                "inventory-valuation-reconciliations",
+                "inventory-route-executions",
+                "inventory-route-steps",
+                "inventory-vendor-receipts",
             },
         )
         self.assertFalse(ENTITY_CONFIG["inventory-stock-balances"]["editable"])
@@ -67,6 +89,19 @@ class InventoryFoundationUnitTests(SimpleTestCase):
             all(callable(item["handler"]) for item in reservation_workflow.values())
         )
         self.assertFalse(ENTITY_CONFIG["inventory-reservation-allocations"]["editable"])
+        replenishment_workflow = ENTITY_CONFIG["inventory-replenishment"]["workflow"]
+        self.assertEqual(
+            set(replenishment_workflow),
+            {"create_purchase_request", "create_internal_transfer"},
+        )
+        self.assertTrue(all(callable(item["handler"]) for item in replenishment_workflow.values()))
+        transfer_workflow = ENTITY_CONFIG["inventory-transfers"]["workflow"]
+        self.assertEqual(
+            set(transfer_workflow), {"submit", "approve", "reject", "ready", "dispatch", "complete", "cancel"}
+        )
+        self.assertTrue(
+            all(callable(item["handler"]) for item in transfer_workflow.values() if "handler" in item)
+        )
         picking_workflow = ENTITY_CONFIG["inventory-pickings"]["workflow"]
         self.assertEqual(
             set(picking_workflow),

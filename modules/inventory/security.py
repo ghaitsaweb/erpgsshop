@@ -9,12 +9,15 @@ INVENTORY_USER = "Inventory User"
 INVENTORY_MODELS = {
     "inventorylocation",
     "inventorylotserial",
+    "inventorymovementdetail",
+    "inventoryputawayrule",
     "inventorypackage",
     "inventorypackageallocation",
     "inventorypackagemovementhistory",
     "inventorypackagetype",
     "inventorypicking",
     "inventorypickingline",
+    "inventoryrouterule",
     "inventoryproofofdelivery",
     "inventorystockbalance",
     "inventorybalanceevent",
@@ -25,6 +28,11 @@ INVENTORY_MODELS = {
     "inventorystockcount",
     "inventorystockcountline",
     "inventorystockfreeze",
+    "inventorytransfer",
+    "inventorytransferline",
+    "inventoryvaluationsnapshot",
+    "inventorycostlayer",
+    "inventorycostlayerconsumption",
 }
 CORE_INVENTORY_MODELS = {"product", "warehouse", "stockmove"}
 PURCHASE_INVENTORY_MODELS = {

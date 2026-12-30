@@ -20,6 +20,11 @@ urlpatterns = [
         name="purchase_tender_onchange",
     ),
     path(
+        "api/purchase/onchange/",
+        views.purchase_document_onchange,
+        name="purchase_document_onchange",
+    ),
+    path(
         "app/purchase-reports/order-analysis/",
         views.purchase_order_analysis,
         name="purchase_order_analysis",
@@ -34,6 +39,9 @@ urlpatterns = [
         views.purchase_order_template_duplicate,
         name="purchase_order_template_duplicate",
     ),
+    path("app/purchase-requests/purchase-team/route/", views.purchase_requests_team_bulk_route, name="purchase_requests_team_route"),
+    path("app/purchase-quotations/purchase-team/route/", views.purchase_quotations_team_bulk_route, name="purchase_quotations_team_route"),
+    path("app/purchases/purchase-team/route/", views.purchases_team_bulk_route, name="purchases_team_route"),
     path(
         "app/purchase-tenders/<int:pk>/bid-comparison/",
         views.purchase_tender_bid_comparison,

@@ -34,20 +34,100 @@ was changed by this audit.
 | Approval engine integration | `core_purchase` + `approval_workflow` | `modules.purchase` + `modules.approval_workflow` | ADAPTED | State, authorization, frozen approvers, rollback, and material domain effects are covered by the approval parity suites. |
 | Blanket Order approval | `core_purchase.blanketorder` | `modules.purchase.BlanketOrder` | MATCHED | Draft, waiting approval, confirmed, rejected, and domain revalidation are covered. |
 | Blanket Order release lifecycle | `core_purchase.blanketorder` and RFQ wizard | `modules.purchase.services`, form, and view | ADAPTED | Quantity-and-period versus period-only policy, exclusive validity period, partial release, explicit selected lines, manual close, automatic close, cancellation reopen, and reopen guards are covered. ERP uses bounded batch services rather than HMX recordset loops. |
-| Blanket pricing and tax interaction | `core_purchase.blanketorderline` | `modules.purchase.BlanketOrderLine`, quotation-line trace fields, and `PurchaseOrderLinePricingProvenance` | ADAPTED | Tier pricing, draft price refresh, manual-price preservation, discount-formula traceability, generated free-product synchronization, tax-inclusive RFQ/PO propagation, and immutable approval/confirmation tax snapshots are covered. ERP adapts HMX's multi-tax relation to the local percentage-tax model; exact multi-tax, global-discount, and client-side onchange behavior remains deferred. |
-| Purchase Request conversion | `core_purchase.purchaserequest` + conversion wizards | `modules.purchase.services`, forms, and views | ADAPTED | RFQ, Blanket, Tender, Direct Purchase, line decisions, re-request paths, header/line timeline defaults, and structured cost-center propagation exist with bounded line handling. PR estimated cost takes precedence during RFQ creation; zero estimated cost falls back to the vendor tier with price trace and free-product benefit. The complete HMX client-side onchange matrix is not yet verified. |
+| Blanket pricing and tax interaction | `core_purchase.blanketorderline` | `modules.purchase.BlanketOrderLine`, `PurchaseTax`, quotation-line trace fields, and `PurchaseOrderLinePricingProvenance` | ADAPTED | Tier pricing, draft price refresh, manual-price preservation, discount-formula traceability, generated free-product synchronization, ordered inclusive/additive multi-tax components, document-level global discount, tax-inclusive RFQ/PO propagation, immutable approval/confirmation tax snapshots, and bounded client-side onchange defaults are covered. |
+| Purchase Request conversion | `core_purchase.purchaserequest` + conversion wizards | `modules.purchase.services`, forms, and views | ADAPTED | RFQ, Blanket, Tender, Direct Purchase, line decisions, re-request paths, header/line timeline defaults, shared bounded document onchange defaults, and structured cost-center propagation exist with bounded line handling. PR estimated cost takes precedence during RFQ creation; zero estimated cost falls back to the vendor tier with price trace and free-product benefit. |
 | RFQ and Purchase Order lifecycle | `core_purchase.purchaseorder` | `PurchaseQuotation`, core `PurchaseOrder`, and `PurchaseOrderControl` | ADAPTED | Draft RFQ through selected PO, approval, revision, receiving, vendor limits, cancellation effects, bounded multi-vendor RFQ comparison, direct-PO price refresh, rental controls, header/line timeline propagation, commercial-term snapshots, cost-center accounting propagation, editable Standard/Urgent/Follow-up RFQ mail, immutable delivery evidence, PDF attachment, and scoped Purchase prints are covered. |
 | HMX document tabs and mobile form shell | `core_purchase` PR/RFQ/PO/Tender/Blanket views | generic document-tab registry + Purchase-owned tab registrations/templates | ADAPTED | Accessible tabs expose line editing, Team/PIC, PR/PO multi-file attachments, Tender participant cards/completion/scoring matrices, PO milestones/service work orders/billing/communication, approval history, agreement policy, and metadata. PO Billing includes invoicing policy, VAT treatment, fixed/percentage configuration, status, and bounded bill history. Tab fields stay inside the owning form, validation opens the failing tab, and mobile uses touch-sized controls plus horizontally scrollable matrices. ERP adapts HMX's custom multi-file and Vue widgets to native Django child records/templates; commit identity and DB-backed regressions for this latest slice remain NOT VERIFIED. |
 | Tender and award | `core_purchase.tender` / `tenderaward` | `PurchaseTender`, linked RFQs, bids, allocations, and responses | ADAPTED | The 50/20/15/5/10 evaluation criteria, persisted component scores and vendor rank, HMX-shaped Bid Comparison and Bid Allocation Matrix workspaces, separate award actions, single-rank allocation, 60/30/10 split allocation with capacity fill, audited manual create/write/unlink, response creation, rollback, template/product onchange, timeline propagation, configured vendor-scope selection, Tender-linked RFQ creation, and RFQ-to-Bid submission now match the covered HMX contract. All extension-module Tender behavior remains to be verified. |
 | Vendor onboarding and legal documents | `core_purchase` vendor models | Purchase vendor profile/legal/prequalification/change-proposal models | ADAPTED | Blocking documents, expiry, review, prequalification, blacklist restoration, company-safe similar-vendor detection, parent-vendor validation, and approval-gated data changes are covered. HMX address subrecords and bank-account master records remain adapted to local Contact/Profile fields. |
 | Vendor pricelist | `core_purchase.vendorpricelist*` | Purchase pricelist, tier, amendment, import, and eligibility services | ADAPTED | Approval, tier lookup, eligibility, import, amendment, initial Blanket free-product synchronization, and bounded price traceability exist. The complete HMX edit-time/onchange behavior remains deferred. |
 | Vendor performance and transaction history | `core_purchase.vendorperformance*`, `vendortransactionhistory` | Purchase performance models/services/tasks and materialized transaction history | ADAPTED | Template validation, qualitative approval, pure scoring formulas, fully-received expected-versus-actual delivery evidence, immutable HMX-shaped score history, latest-vendor score, read-only history UI, daily bounded recalculation, and Vendor-scoped PO/Tender/receipt/return history are covered. HMX transient collection is adapted to idempotent materialization with immediate 100-row pages and keyset background backfill. HMX quality-control evidence remains adapted to local Goods Receipt quantities; additional extension-owned sources remain to be audited. |
-| Purchase Team and auto-routing | `core_purchase.purchaseteam*`, PR/PO `_auto_route_to_buyer` | Purchase team models, bounded routing services, and document action extensions | ADAPTED | Product-category, order-type, and vendor-category matching; active/company scope; newest-first conflict handling; one-team-per-batch; existing-team preservation; Team Lead membership; manual PR/PO actions; and automatic PO-confirm routing are covered. ERP stores PO metadata in `PurchaseOrderControl` and uses bounded bulk writes. HMX branch-specific team behavior, dashboard tiles, and multi-record list-action UI remain deferred. |
+| Purchase Team and auto-routing | `core_purchase.purchaseteam*`, PR/PO `_auto_route_to_buyer` | Purchase team models, bounded routing services, and document action extensions | ADAPTED | Product-category, order-type, and vendor-category matching; active/company scope; newest-first conflict handling; one-team-per-batch; existing-team preservation; Team Lead membership; manual PR/RFQ/PO actions; and automatic PO-confirm routing are covered. ERP stores PO metadata in `PurchaseOrderControl`, preserves organization/branch scope, and uses bounded bulk writes. |
 | Purchase settings and document configuration | `core_purchase.purchasesettings` | `PurchaseSetting`, order type/template/remark/milestone models | ADAPTED | Major configuration records exist. PO Template duplication, immutable Remark Template snapshots, vendor-default payment-term toggle, vendor/billing-address snapshots, module-owned PO control fields, and required structured cost-center guards are covered. Every HMX UI dependency is not yet verified. |
-| Purchase Intelligence dashboards and analysis | `core_purchase` intelligence/report services | Purchase dashboard, AppHub dashboards, and `purchase_analysis` | ADAPTED | Bounded dashboards plus HMX-shaped PO and PR product-by-month analysis contracts exist. Confirmed/approved filters, real quantity/discount/tax/received measures, organization scope, and report endpoints are covered; every spend/risk/vendor insight visualization is not yet verified. |
+| Purchase Intelligence dashboards and analysis | `core_purchase` intelligence/report services | Purchase dashboard, AppHub dashboards, and `purchase_analysis` | ADAPTED | Bounded dashboards plus HMX-shaped PO and PR product-by-month analysis contracts exist. Confirmed/approved filters, real quantity/discount/tax/received measures, organization scope, report endpoints, and generic bounded percentage-bar visualizations are covered. |
 | Accounting and inventory extensions | `core_purchase_accounting`, `core_purchase_inventory`, `core_inventory_purchase` | Purchase accounting, receiving, transfer, return, and three-way-match services | ADAPTED | Core bill/receipt/return effects are covered. Every HMX extension view, consignment, procurement-planning, and stock-demand workflow is not verified. |
-| Budget, construction, manufacturing, intercompany, localization, SG, MCP | extension modules listed above | Multiple ERP modules | NOT VERIFIED | Presence of similarly named records is not behavioral parity. Each extension requires its own owner, workflow, security, side-effect, UI, and rollback audit. |
+| Purchase budget | `core_purchase_budget` + `kernel_purchase_budget` | `modules.purchase.budget`, `ProductBudget`, reservation/commitment ledger | ADAPTED | PR approval reserves budget idempotently; PO confirmation commits only its own value and transfers only the matching PR hold; cancel/reject releases PO commitment without reopening the PR hold; close retains received value and releases the unreceived remainder. HMX's full budget header/monthly-allocation UI and kernel currency-ledger internals remain adapted rather than 1:1. |
+| Construction Purchase allocation | `core_construction_purchase` | `modules.construction.procurement`, Construction cost sheet/resource, Purchase lifecycle hooks | ADAPTED / HMX-PARTIAL | Material Demand creates/reconciles one PR and one resource allocation idempotently; approved PR exposure is reserved, confirmed PO exposure takes over the reservation, and cancel/reject/close paths rebuild the metrics. The full HMX construction header fields, tender/subcontract lanes, UoM policy, and budget wizard remain unverified. |
+| Construction Purchase → Inventory receipt bridge | `core_construction_purchase_inventory` | `modules.construction.procurement`, Purchase receiving lifecycle | ADAPTED / HMX-PARTIAL | PO-line provenance carries the Construction allocation; posted receipt quantities update Construction delivered metrics and cancellation clears active exposure. The full HMX Stock Demand/Transfer extensions and backorder/view behavior remain unverified. |
+| Manufacturing, intercompany, SG, MCP | extension modules listed above | No complete local owner established | NOT VERIFIED | Presence of similarly named records is not behavioral parity. Each extension requires its own owner, workflow, security, side-effect, UI, and rollback audit. |
 | Philippines Purchase print | `core_purchase_ph` | generic PDF hook + `modules.purchase.localized_reports` + Finance `CountryTaxProfile` | ADAPTED | PH taxpayer name, registered address, VAT REG TIN, printing actor/time, and configured software name/version are injected into Purchase Order and RFQ PDFs only when an active PH company tax profile exists. Focused DB test remains pending the reusable test-database rebuild. |
+
+## Six-track execution record — 29 December 2026
+
+- **Onchange/pricing:** executed the shared bounded read-only endpoint and
+  document JavaScript for Purchase Request, RFQ, Purchase Order, and Blanket
+  Order. Runtime registry refresh now makes late-installed module fields visible
+  in generic document forms.
+- **Multi-tax/global discount:** applied migration `0063_purchase_multitax_global_discount`
+  to the local database. A rollback-only smoke fixture verified two additive tax
+  components (10% + 5%) and a 10% document discount produce `103.50` from a
+  `100.00` base for both RFQ and PO. RFQ selection smoke also verified the
+  discount and both tax definitions propagate into PO control/provenance.
+- **Purchase Team/branch actions:** PR, RFQ, and PO list actions route at most
+  500 selected records, preserve existing assignments, and use the existing
+  organization/branch scope.
+- **Dashboard/visualisation:** analytics breakdowns expose bounded percentage
+  shares and render a bar chart in the generic AppHub analytics shell.
+- **Extension owners:** the owner ledger is recorded in
+  `docs/hmx-purchase-extension-owner-audit.md`; absent manufacturing,
+  intercompany, SG, and MCP owners remain explicitly **NOT VERIFIED**. The
+  adapted Construction Purchase/Inventory bridge and core Purchase Budget
+  side-effect slice are recorded separately below as **ADAPTED / HMX-PARTIAL**.
+- **Regression/performance:** `manage.py check`, Purchase migration drift,
+  Python compilation, `git diff --check`, 13 focused registry/multi-tax/UI unit
+  tests, rollback smoke, and native Scale Guard passed. The only finding is the
+  pre-existing allowed fixed-three mail-template provisioning write. A
+  read-only PostgreSQL `EXPLAIN` for the bounded recent-order query shows a
+  `LIMIT 8` plan. Full DB-backed parity suites remain **NOT RUN** because the
+  reusable test-schema bootstrap is unavailable; no production-scale claim is
+  made from the EXPLAIN on the current small database.
+
+## Purchase budget reservation and commitment slice — 30 December 2026
+
+- Inspected the HMX `core_purchase_budget` and `kernel_purchase_budget` owners
+  read-only. The covered side-effect contract is PR reservation, PO take-over,
+  cancellation release, and close-time retention of received value.
+- Added a Purchase-owned, company-scoped reservation/commitment ledger. PR
+  approval creates one idempotent reservation per budget; retries reconcile
+  instead of duplicating it. PO confirmation locks the budget rows, checks only
+  the uncovered amount, transfers the exact sourced value from PR holds, and
+  creates one idempotent commitment per PO/budget pair.
+- PO cancellation/rejection releases the open commitment while leaving any
+  remaining PR reservation closed. PO close keeps the received-value share and
+  releases the unreceived share. All changes are transactional and emit an
+  immutable `ProductBudgetMovement` audit row.
+- Verification: focused Budget ledger and real PO integration suite **5/5
+  PASS**, Purchase receiving regression **26/26 PASS**, Django system check
+  **PASS**, Budget migrations `0064`–`0065` applied to the development DB, and
+  `git diff --check` **PASS**. The broader approval parity suite remains
+  blocked by the reusable test DB lacking active Approval Workflow fixtures;
+  its failures are not Budget assertion failures.
+
+## Construction Purchase and Inventory bridge slice — 30 December 2026
+
+- Inspected HMX `core_construction_purchase` and
+  `core_construction_purchase_inventory` read-only. The covered contract is
+  Construction allocation propagation: a Material Demand must reconcile to its
+  Purchase Request line, approved PR quantity is a Construction reservation,
+  the matching PO line takes over that exposure, and posted receiving updates
+  delivered quantity without duplicating allocation rows.
+- Added `modules.construction.procurement` as the Construction owner of this
+  bridge. It rebuilds resource/item/cost-sheet metrics from allocation rows,
+  locks only the rows it owns, rejects an over-budget demand before commit, and
+  keeps Material Demand → PR creation idempotent.
+- Purchase lifecycle hooks now refresh Construction metrics after PR approval /
+  rejection, PO confirmation / rejection / cancellation / close, and Goods
+  Receipt posting. PO linkage uses the existing Purchase pricing provenance
+  `purchase_request_line` rather than duplicating Purchase sourcing state.
+- Added migration `gsshop_construction.0007` for the Construction procurement
+  exposure fields and Material Demand line links. The local HMX-shaped metrics
+  are intentionally adapted; the complete HMX Construction header/tender/
+  subcontract/UoM/budget-wizard and Stock Demand/Transfer view surface remain
+  **NOT VERIFIED**.
+- Verification: focused Construction bridge **3/3 PASS**, Construction,
+  Budget, and Receiving regression batch **43/43 PASS**, Django system check
+  **PASS**, and the new migration applied to the development DB. `git diff
+  --check` remains the final gate. No HMX source or database was changed.
 
 ## Purchase attachment, billing-tab, and Tender-widget slice completed on 16 November 2026
 
@@ -591,6 +671,46 @@ was changed by this audit.
   therefore **NOT RUN**, not PASS.
 
 ## Verification snapshot
+
+### HMX Staging `core_purchase_inventory` stock-check slice (2026-12-29)
+
+The designated HMX source was checked out on `Staging` and was already up to
+date at commit `5bed827001548b9e3936e8e922501a020e056562`. The first parity
+slice is now isolated in the physical `gs-purchase-inventory` add-on, preserving
+the HMX ownership boundary instead of adding inventory logic to Purchase core:
+
+- PR, RFQ, and PO stock checks use one grouped `InventoryStockBalance` query per
+  check, plus one grouped incoming-quantity query. The stock calculations use
+  HMX's `on_hand - reserved`, shortage, potential-overstock, and recommended
+  quantity contract.
+- PR checks create immutable line snapshots, preserve re-check history, and
+  enforce the active-warehouse, required-reason, and block/exception behavior
+  before Purchase Request submission/approval, including the line-decision
+  approval form path.
+- RFQ and PO checks expose HMX-style availability states and an explicit
+  `Use Recommended Qty` workflow action. Manual quantities remain unchanged
+  until that action is submitted with CSRF protection.
+- Stock snapshots are marked pending in the UI when product, quantity, or
+  warehouse lines change after the check; workflow validation reruns the check
+  before the document proceeds.
+- The add-on owns its settings, snapshot models, workflow hooks, document
+  actions, Stock Check tabs, and a CSRF-protected Purchase Inventory Settings
+  workspace scoped to the active company. `modules.purchase` and
+  `modules.inventory` remain unaware of the add-on.
+
+Current evidence for this slice: Django system check PASS, migrations applied,
+model migration drift clean for the new add-on, Python compilation PASS, native
+Scale Guard PASS with zero new findings, and a rollback-only Django smoke test
+PASS (`PR proceed`, `RFQ partially_available`, `PO partially_available`,
+recommended quantity `5`) and the settings workspace smoke test PASS. The
+isolated PostgreSQL unit test was **NOT RUN** to completion because the full
+ERP test-database bootstrap stayed CPU-bound in existing HR post-migrate work
+for more than 38 minutes; it was stopped and the temporary test database was
+removed.
+
+This slice is not a full 1:1 claim. The shared Purchase document onchange path is
+now implemented and verified, while extension-specific inventory inline fields
+and workflows beyond the modular add-on remain NOT VERIFIED.
 
 - Django system check: PASS.
 - Migration drift check: PASS.

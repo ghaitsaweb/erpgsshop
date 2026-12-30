@@ -478,6 +478,7 @@ WORKFLOW_OVERRIDES = {
     "goods-receipts": {
         "inspect": {"label": "Start Inspection", "from": ["draft"], "to": "inspecting", "primary": True},
         "receive": {"label": "Accept Receipt", "from": ["inspecting"], "to": "received", "primary": True},
+        "create-bill": {"label": "Create Vendor Bill", "from": ["received"], "to": "received", "service_controls_state": True},
         "reject": {"label": "Reject Receipt", "from": ["inspecting"], "to": "rejected"},
         "cancel": {"label": "Cancel", "from": ["draft"], "to": "cancelled"},
     },
@@ -540,6 +541,7 @@ ENTITY_MODELS = {
     "purchase-milestone-templates": purchase_models.PurchaseMilestoneTemplate,
     "purchase-milestone-template-lines": purchase_models.PurchaseMilestoneTemplateLine,
     "purchase-settings": purchase_models.PurchaseSetting,
+    "purchase-taxes": purchase_models.PurchaseTax,
     "purchase-order-controls": purchase_models.PurchaseOrderControl,
     "purchase-product-rental-profiles": purchase_models.PurchaseProductRentalProfile,
     "purchase-three-way-matches": purchase_models.PurchaseThreeWayMatch,
@@ -550,6 +552,8 @@ ENTITY_MODELS = {
     "budget-product-transfers": purchase_models.BudgetProductTransfer,
     "budget-product-carry-overs": purchase_models.BudgetProductCarryOver,
     "budget-product-change-requests": purchase_models.BudgetProductChangeRequest,
+    "purchase-budget-reservations": purchase_models.PurchaseBudgetReservation,
+    "purchase-budget-commitments": purchase_models.PurchaseBudgetCommitment,
     "goods-receipts": purchase_models.GoodsReceipt,
     "goods-receipt-lines": purchase_models.GoodsReceiptLine,
     "purchase-return-requests": purchase_models.PurchaseReturnRequest,
@@ -659,6 +663,30 @@ def _build_config(entity, model):
                 "label": "Compare RFQs",
                 "url_name": "purchase_quotation_compare",
                 "icon": "⇄",
+                "requires_change": True,
+            },
+            {
+                "label": "Assign Purchase Team",
+                "url_name": "purchase_quotations_team_route",
+                "icon": "↗",
+                "requires_change": True,
+            },
+        ]
+    elif entity == "purchase-requests":
+        config["collection_actions"] = [
+            {
+                "label": "Assign Purchase Team",
+                "url_name": "purchase_requests_team_route",
+                "icon": "↗",
+                "requires_change": True,
+            }
+        ]
+    elif entity == "purchases":
+        config["collection_actions"] = [
+            {
+                "label": "Assign Purchase Team",
+                "url_name": "purchases_team_route",
+                "icon": "↗",
                 "requires_change": True,
             }
         ]
@@ -1015,6 +1043,17 @@ def _build_config(entity, model):
             ("active", "Active"),
         ]
         config["form_fields"] = ["team", "user", "role", "categories", "is_primary", "active"]
+    if entity == "purchase-taxes":
+        config["columns"] = [
+            ("code", "Code"),
+            ("name", "Name"),
+            ("company", "Company"),
+            ("rate", "Rate (%)"),
+            ("price_include", "Price Included"),
+            ("active", "Active"),
+        ]
+        config["search"] = ["code", "name"]
+        config["form_fields"] = ["company", "code", "name", "rate", "price_include", "active"]
     if entity == "blanket-order-lines":
         config["form"] = BlanketOrderLineForm
         config["form_fields"] = list(BlanketOrderLineForm.Meta.fields)

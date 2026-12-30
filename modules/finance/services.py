@@ -14,6 +14,8 @@ from django.db import transaction
 from django.db.models import Count, F, Q, Sum
 from django.utils import timezone
 
+from core.models import StockMove
+
 from .localization_packs import country_pack, provision_country_profile
 from .invoice_posting import (
     notify_invoice_cancelled,
@@ -119,6 +121,9 @@ from .models import (
 MAX_POS_ACCOUNTING_LINES = 1000
 MAX_POS_ACCOUNTING_PAYMENTS = 100
 MAX_SALES_ORDER_ACCOUNTING_LINES = 500
+MAX_INVENTORY_ACCOUNTING_BATCH = 500
+MAX_INVENTORY_ACCOUNTING_LAYERS = 10000
+MAX_INVENTORY_STOCK_COUNT_LINES = 1000
 RECURRING_JOURNAL_BATCH_SIZE = 100
 
 
@@ -170,8 +175,6 @@ def _resolve_product_account_ids(company_id, products, account_field):
             company_id=company_id, product_id__in=product_ids, active=True
         ).only("product_id", f"{account_field}_id")
     }
-    if account_field == "inventory_account":
-        return {product_id: account_id for product_id, account_id in mappings.items() if account_id}
     references = {
         value
         for product in products
@@ -540,7 +543,12 @@ def register_invoice_payment(
     reconcile_ar_session(reconciliation, actor)
 
     locked.paid_amount = min(locked.total, locked.paid_amount + settlement_amount)
-    locked.save(update_fields=["paid_amount", "updated_at"])
+    locked.status = (
+        locked.Status.PAID
+        if locked.paid_amount >= locked.total
+        else locked.Status.POSTED
+    )
+    locked.save(update_fields=["paid_amount", "status", "updated_at"])
     if cash_allocation >= payment_amount:
         AccountPayment.objects.filter(pk=payment.pk).update(
             status=AccountPayment.Status.RECONCILED,
@@ -784,6 +792,7 @@ def _post_invoice_atomic(invoice, actor=None):
         number=("INV-" if locked.invoice_type == Invoice.InvoiceType.CUSTOMER else "BILL-") + locked.number,
         entry_date=locked.invoice_date, reference=locked.number,
         description=(override.description if override else locked.notes)[:240],
+        currency=locked.company.currency,
         source_type="account_invoice", source_reference=locked.number,
     )
     if override:
@@ -3664,36 +3673,463 @@ def post_sale_order_accounting(order, actor=None):
 
 
 @transaction.atomic
-def post_inventory_stock_move(stock_move):
+def post_inventory_stock_moves(stock_moves, *, amount_overrides=None, account_overrides=None):
+    """Create inventory valuation events through the Finance adapter in bulk.
+
+    Inventory callers may validate many receipt/transfer lines at once. Keep
+    the module boundary at this adapter, but load configuration, products, and
+    existing idempotency bridges once instead of doing one query per move.
+    """
+    moves = list(stock_moves)
+    if not moves:
+        return []
+    if len(moves) > MAX_INVENTORY_ACCOUNTING_BATCH:
+        raise ValidationError(
+            f"Inventory accounting batches cannot exceed {MAX_INVENTORY_ACCOUNTING_BATCH} moves."
+        )
+    company_ids = {move.company_id for move in moves}
+    if len(company_ids) != 1:
+        raise ValidationError("Inventory accounting batches must belong to one company.")
+    company_id = next(iter(company_ids))
+    move_ids = {move.pk for move in moves if move.pk}
+    persisted_moves = {
+        move.pk: move
+        for move in StockMove.objects.filter(pk__in=move_ids).select_related("product", "created_by")
+    }
+    for move in moves:
+        if persisted_moves.get(move.pk) is None:
+            raise ValidationError("Inventory accounting requires persisted StockMove rows.")
+
     config = InventoryAccountingSettings.objects.select_related(
-        "journal", "inventory_account", "cogs_account", "variance_account"
-    ).filter(company_id=stock_move.company_id).first()
+        "journal", "inventory_account", "cogs_account", "variance_account",
+        "stock_count_gain_account", "stock_count_loss_account",
+        "stock_count_revaluation_gain_account", "stock_count_revaluation_loss_account",
+    ).filter(company_id=company_id).first()
     if config is None:
-        return None
-    amount = stock_move.quantity * stock_move.product.purchase_price
-    if amount <= 0:
-        return None
-    incoming = stock_move.direction == stock_move.Direction.IN
-    debit_account = config.inventory_account if incoming else config.cogs_account
-    credit_account = config.variance_account if incoming else config.inventory_account
-    bridge, _created = AccountingIntegrationEvent.objects.get_or_create(
-        company_id=stock_move.company_id, source_model=stock_move._meta.label_lower, source_id=stock_move.pk,
-        event_type="stock_in" if incoming else "stock_out",
-        defaults={
-            "source_module": "inventory", "reference": stock_move.reference or f"MOVE-{stock_move.pk}",
-            "event_date": stock_move.movement_date, "amount": amount,
-            "payload": {
+        return [None for _move in moves]
+    amount_overrides = {
+        int(move_id): Decimal(str(amount))
+        for move_id, amount in (amount_overrides or {}).items()
+        if amount is not None
+    }
+    account_overrides = account_overrides or {}
+    override_account_ids = {
+        int(account_id)
+        for override in account_overrides.values()
+        for account_id in (
+            override.get("debit_account_id"),
+            override.get("credit_account_id"),
+        )
+        if account_id
+    }
+    if override_account_ids:
+        valid_account_ids = set(
+            Account.objects.filter(
+                company_id=company_id,
+                pk__in=sorted(override_account_ids),
+                active=True,
+                deprecated=False,
+            ).values_list("pk", flat=True)
+        )
+        if valid_account_ids != override_account_ids:
+            raise ValidationError("Inventory accounting override accounts must be active accounts in the same company.")
+
+    source_model = StockMove._meta.label_lower
+    event_keys = {
+        (move.pk, "stock_in" if move.direction == move.Direction.IN else "stock_out")
+        for move in persisted_moves.values()
+    }
+    existing = {
+        (event.source_id, event.event_type): event
+        for event in AccountingIntegrationEvent.objects.filter(
+            company_id=company_id,
+            source_model=source_model,
+            source_id__in=sorted(move_ids),
+            event_type__in=["stock_in", "stock_out"],
+        )
+    }
+
+    # The HMX stock-finance ledger values outbound rows from the remaining
+    # receipt layers. Keep the layer allocation in the same transaction as the
+    # idempotency bridge so a journal failure cannot consume stock cost.
+    from modules.inventory.models import (
+        InventoryCostLayer,
+        InventoryCostLayerConsumption,
+    )
+
+    pending_moves = [
+        persisted_moves[move_id]
+        for move_id, event_type in sorted(event_keys)
+        if (move_id, event_type) not in existing
+    ]
+    cost_by_move = {}
+    layers_to_update = {}
+    inbound_move_ids = [move.pk for move in pending_moves if move.direction == move.Direction.IN]
+    layers_by_move = {}
+    if inbound_move_ids:
+        for layer in (
+            InventoryCostLayer.objects.select_for_update(of=("self",))
+            .filter(stock_move_id__in=inbound_move_ids)
+            .order_by("stock_move_id", "pk")[: MAX_INVENTORY_ACCOUNTING_BATCH + 1]
+        ):
+            layers_by_move.setdefault(layer.stock_move_id, layer)
+    for move in pending_moves:
+        if move.direction == move.Direction.IN:
+            layer = layers_by_move.get(move.pk)
+            cost_by_move[move.pk] = (
+                layer.total_cost
+                if layer is not None
+                else move.quantity * move.product.purchase_price
+            )
+
+    outbound_moves = [move for move in pending_moves if move.direction == move.Direction.OUT]
+    if outbound_moves:
+        outbound_ids = [move.pk for move in outbound_moves]
+        existing_consumptions = list(
+            InventoryCostLayerConsumption.objects.filter(
+                company_id=company_id,
+                outbound_stock_move_id__in=outbound_ids,
+            ).values("outbound_stock_move_id")
+            .annotate(total=Sum("amount"))
+        )
+        existing_consumption_totals = {
+            row["outbound_stock_move_id"]: row["total"] or Decimal("0")
+            for row in existing_consumptions
+        }
+        allocation_moves = [
+            move for move in outbound_moves if move.pk not in existing_consumption_totals
+        ]
+        for move in outbound_moves:
+            if move.pk in existing_consumption_totals:
+                cost_by_move[move.pk] = existing_consumption_totals[move.pk]
+
+        if allocation_moves:
+            product_ids = sorted({move.product_id for move in allocation_moves})
+            warehouse_ids = sorted({move.warehouse_id for move in allocation_moves})
+            layers = list(
+                InventoryCostLayer.objects.select_for_update(of=("self",))
+                .filter(
+                    company_id=company_id,
+                    product_id__in=product_ids,
+                    warehouse_id__in=warehouse_ids,
+                    status=InventoryCostLayer.Status.ACTIVE,
+                    remaining_quantity__gt=Decimal("0"),
+                )
+                .order_by("product_id", "warehouse_id", "layer_date", "pk")[
+                    : MAX_INVENTORY_ACCOUNTING_LAYERS + 1
+                ]
+            )
+            if len(layers) > MAX_INVENTORY_ACCOUNTING_LAYERS:
+                raise ValidationError(
+                    "Inventory cost-layer allocation exceeds the supported batch size."
+                )
+            layers_by_key = {}
+            for layer in layers:
+                layers_by_key.setdefault((layer.product_id, layer.warehouse_id), []).append(layer)
+
+            consumption_rows = []
+            for move in sorted(allocation_moves, key=lambda row: (row.movement_date, row.pk)):
+                remaining = move.quantity
+                amount = Decimal("0")
+                for layer in layers_by_key.get((move.product_id, move.warehouse_id), []):
+                    if remaining <= 0:
+                        break
+                    consumed = min(remaining, layer.remaining_quantity)
+                    if consumed <= 0:
+                        continue
+                    amount += consumed * layer.unit_cost
+                    layer.remaining_quantity -= consumed
+                    layer.updated_at = timezone.now()
+                    layers_to_update[layer.pk] = layer
+                    consumption_rows.append(
+                        InventoryCostLayerConsumption(
+                            company_id=company_id,
+                            outbound_stock_move_id=move.pk,
+                            cost_layer_id=layer.pk,
+                            quantity=consumed,
+                            amount=consumed * layer.unit_cost,
+                        )
+                    )
+                    remaining -= consumed
+                if remaining > 0:
+                    # Preserve the existing negative-stock behavior for the
+                    # uncovered quantity while keeping the covered quantity at
+                    # FIFO layer cost. HMX handles this through a later COGS
+                    # revaluation path; GS Shop records the fallback explicitly
+                    # in the movement event until that path is ported.
+                    amount += remaining * move.product.purchase_price
+                cost_by_move[move.pk] = amount
+
+            if consumption_rows:
+                InventoryCostLayerConsumption.objects.bulk_create(
+                    consumption_rows,
+                    batch_size=500,
+                    ignore_conflicts=True,
+                )
+            if layers_to_update:
+                InventoryCostLayer.objects.bulk_update(
+                    list(layers_to_update.values()),
+                    ["remaining_quantity", "updated_at"],
+                    batch_size=500,
+                )
+
+    products = [persisted_moves[move_id].product for move_id in sorted(move_ids)]
+    inventory_account_ids = _resolve_product_account_ids(
+        company_id, products, "inventory_account"
+    )
+    expense_account_ids = _resolve_product_account_ids(
+        company_id, products, "expense_account"
+    )
+    event_specs = []
+    # scale-guard: allow SG001 — callers pass bounded receipt/replay batches.
+    for move in moves:
+        persisted = persisted_moves.get(move.pk)
+        event_type = "stock_in" if persisted.direction == persisted.Direction.IN else "stock_out"
+        amount = amount_overrides.get(
+            persisted.pk,
+            cost_by_move.get(
+                persisted.pk,
+                persisted.quantity * persisted.product.purchase_price,
+            ),
+        )
+        if amount <= 0:
+            continue
+        incoming = persisted.direction == persisted.Direction.IN
+        inventory_account_id = inventory_account_ids.get(
+            persisted.product_id, config.inventory_account_id
+        )
+        expense_account_id = expense_account_ids.get(
+            persisted.product_id, config.cogs_account_id
+        )
+        override = account_overrides.get(persisted.pk, {})
+        debit_account_id = override.get(
+            "debit_account_id",
+            inventory_account_id if incoming else expense_account_id,
+        )
+        credit_account_id = override.get(
+            "credit_account_id",
+            config.variance_account_id if incoming else inventory_account_id,
+        )
+        event_specs.append((
+            persisted,
+            event_type,
+            amount,
+            {
                 "journal_id": config.journal_id,
                 "lines": [
-                    {"account_id": debit_account.pk, "debit": str(amount), "credit": "0", "description": str(stock_move.product)},
-                    {"account_id": credit_account.pk, "debit": "0", "credit": str(amount), "description": str(stock_move.product)},
+                    {
+                        "account_id": debit_account_id,
+                        "debit": str(amount),
+                        "credit": "0",
+                        "description": str(persisted.product),
+                    },
+                    {
+                        "account_id": credit_account_id,
+                        "debit": "0",
+                        "credit": str(amount),
+                        "description": str(persisted.product),
+                    },
                 ],
             },
-        },
+        ))
+    if not event_specs:
+        return [None for _move in moves]
+
+    missing = []
+    # scale-guard: allow SG001 — the event list is bounded by the batch limit.
+    for persisted, event_type, amount, payload in event_specs:
+        if (persisted.pk, event_type) in existing:
+            continue
+        missing.append(
+            AccountingIntegrationEvent(
+                company_id=company_id,
+                source_module="inventory",
+                source_model=source_model,
+                source_id=persisted.pk,
+                event_type=event_type,
+                reference=persisted.reference or f"MOVE-{persisted.pk}",
+                event_date=persisted.movement_date,
+                amount=amount,
+                payload=payload,
+            )
+        )
+    if missing:
+        # The unique source/event key makes concurrent replay safe; a worker
+        # that loses the race simply reloads the existing bridge below.
+        AccountingIntegrationEvent.objects.bulk_create(
+            missing,
+            batch_size=500,
+            ignore_conflicts=True,
+        )
+        existing.update({
+            (event.source_id, event.event_type): event
+            for event in AccountingIntegrationEvent.objects.filter(
+                company_id=company_id,
+                source_model=source_model,
+                source_id__in=[row[0].pk for row in event_specs],
+                event_type__in=["stock_in", "stock_out"],
+            )
+        })
+    if config.auto_post:
+        # scale-guard: allow SG001 — each bounded event has its own audited journal lifecycle.
+        for persisted, event_type, _amount, _payload in event_specs:
+            bridge = existing[(persisted.pk, event_type)]
+            if bridge.status != AccountingIntegrationEvent.Status.POSTED:
+                post_integration_event(bridge, persisted.created_by)
+    return [
+        existing.get((move.pk, "stock_in" if move.direction == move.Direction.IN else "stock_out"))
+        for move in moves
+    ]
+
+
+def post_inventory_stock_move(stock_move):
+    """Backward-compatible single-move facade for the Finance adapter."""
+    return post_inventory_stock_moves([stock_move])[0]
+
+
+@transaction.atomic
+def post_inventory_stock_count_revaluations(stock_count, lines, actor=None):
+    """Post idempotent Stock Count cost revaluation events.
+
+    HMX keeps the final unit-cost delta as a separate journal entry from the
+    physical gain/loss movement. Keep that boundary explicit in GS Shop too:
+    the Stock Count owns the cost snapshot, while Finance owns the journal
+    lifecycle and retry-safe integration event.
+    """
+    lines = list(lines)
+    if len(lines) > MAX_INVENTORY_STOCK_COUNT_LINES:
+        raise ValidationError(
+            f"Stock Count revaluation supports at most {MAX_INVENTORY_STOCK_COUNT_LINES} lines."
+        )
+    if not lines:
+        return []
+    company_id = stock_count.company_id
+    config = InventoryAccountingSettings.objects.select_related(
+        "journal",
+        "inventory_account",
+        "stock_count_revaluation_gain_account",
+        "stock_count_revaluation_loss_account",
+    ).filter(company_id=company_id).first()
+    if config is None:
+        return []
+
+    event_specs = []
+    account_ids = set()
+    source_model = lines[0]._meta.label_lower
+    for line in lines:
+        if line.stock_count_id != stock_count.pk:
+            raise ValidationError("Stock Count revaluation lines must belong to the selected Stock Count.")
+        final_unit_cost = line.final_unit_cost
+        if final_unit_cost is None:
+            continue
+        signed_amount = (final_unit_cost - line.unit_cost) * line.counted_qty
+        amount = abs(signed_amount).quantize(Decimal("0.01"))
+        if amount <= 0:
+            continue
+        gain_account_id = (
+            stock_count.inv_revaluation_gain_account_id
+            or config.stock_count_revaluation_gain_account_id
+        )
+        loss_account_id = (
+            stock_count.inv_revaluation_loss_account_id
+            or config.stock_count_revaluation_loss_account_id
+        )
+        if not gain_account_id or not loss_account_id:
+            raise ValidationError(
+                "Configure Stock Count revaluation gain and loss accounts before changing final unit cost."
+            )
+        if signed_amount > 0:
+            debit_account_id = config.inventory_account_id
+            credit_account_id = gain_account_id
+        else:
+            debit_account_id = loss_account_id
+            credit_account_id = config.inventory_account_id
+        account_ids.update((debit_account_id, credit_account_id))
+        event_specs.append(
+            (
+                line,
+                amount,
+                {
+                    "journal_id": config.journal_id,
+                    "lines": [
+                        {
+                            "account_id": debit_account_id,
+                            "debit": str(amount),
+                            "credit": "0",
+                            "description": f"Stock Count revaluation · {line.product}",
+                        },
+                        {
+                            "account_id": credit_account_id,
+                            "debit": "0",
+                            "credit": str(amount),
+                            "description": f"Stock Count revaluation · {line.product}",
+                        },
+                    ],
+                },
+            )
+        )
+    if not event_specs:
+        return []
+    valid_account_ids = set(
+        Account.objects.filter(
+            company_id=company_id,
+            pk__in=sorted(account_ids),
+            active=True,
+            deprecated=False,
+        ).values_list("pk", flat=True)
     )
-    if config.auto_post and bridge.status != AccountingIntegrationEvent.Status.POSTED:
-        bridge = post_integration_event(bridge, stock_move.created_by)
-    return bridge
+    if valid_account_ids != account_ids:
+        raise ValidationError("Stock Count revaluation accounts must be active accounts in the same company.")
+
+    source_ids = [line.pk for line, _amount, _payload in event_specs]
+    existing_events = {
+        event.source_id: event
+        for event in AccountingIntegrationEvent.objects.filter(
+            company_id=company_id,
+            source_model=source_model,
+            source_id__in=source_ids,
+            event_type="stock_count_revaluation",
+        ).order_by("pk")[: MAX_INVENTORY_STOCK_COUNT_LINES + 1]
+    }
+    new_events = []
+    for line, amount, payload in event_specs:
+        if line.pk in existing_events:
+            continue
+        new_events.append(
+            AccountingIntegrationEvent(
+                company_id=company_id,
+                source_model=source_model,
+                source_id=line.pk,
+                event_type="stock_count_revaluation",
+                source_module="inventory",
+                reference=f"{stock_count.name}/REVAL-{line.pk}",
+                event_date=timezone.localdate(),
+                amount=amount,
+                payload=payload,
+            )
+        )
+    if new_events:
+        AccountingIntegrationEvent.objects.bulk_create(
+            new_events,
+            batch_size=MAX_INVENTORY_ACCOUNTING_BATCH,
+            ignore_conflicts=True,
+        )
+    events_by_source_id = {
+        event.source_id: event
+        for event in AccountingIntegrationEvent.objects.filter(
+            company_id=company_id,
+            source_model=source_model,
+            source_id__in=source_ids,
+            event_type="stock_count_revaluation",
+        ).order_by("pk")[: MAX_INVENTORY_STOCK_COUNT_LINES + 1]
+    }
+    events = []
+    for line, amount, payload in event_specs:
+        event = events_by_source_id[line.pk]
+        if config.auto_post and event.status != AccountingIntegrationEvent.Status.POSTED:
+            event = post_integration_event(event, actor)
+        events.append(event)
+    return events
 
 
 @transaction.atomic

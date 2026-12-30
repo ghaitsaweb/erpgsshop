@@ -22,10 +22,12 @@ from .models import (
     PurchaseOrderInvoiceAccounting,
     PurchaseInvoiceAccounting,
     PurchaseOrderLinePricingProvenance,
+    PurchaseTax,
     PurchaseLegalDocument,
     PurchaseMailTemplate,
     PurchaseRemarkTemplate,
     PurchaseQuotation,
+    PurchaseQuotationLine,
     PurchaseRequest,
     PurchaseRequestLine,
     PurchaseTeam,
@@ -43,6 +45,8 @@ from .services import (
     ensure_purchase_mail_templates,
     parse_purchase_email_recipients,
     recalculate_blanket_order_totals,
+    recalculate_purchase_order_total,
+    recalculate_purchase_quotation_total,
     render_purchase_mail_template,
     snapshot_purchase_order_commercial_defaults,
     update_blanket_order_prices,
@@ -571,6 +575,7 @@ class PurchaseQuotationDocumentForm(StyledModelForm):
             "response_deadline",
             "expected_date",
             "currency",
+            "global_discount_percent",
             "quoted_amount",
             "team",
             "assigned_to",
@@ -595,6 +600,53 @@ class PurchaseQuotationDocumentForm(StyledModelForm):
             cleaned,
             company.pk if company else None,
         )
+
+    def save(self, commit=True):
+        instance = super().save(commit=commit)
+        if commit and instance.pk:
+            recalculate_purchase_quotation_total(instance)
+        return instance
+
+
+class PurchaseQuotationLineDocumentForm(StyledModelForm):
+    taxes = forms.ModelMultipleChoiceField(
+        queryset=PurchaseTax.objects.filter(active=True),
+        required=False,
+        widget=forms.SelectMultiple,
+    )
+
+    class Meta:
+        model = PurchaseQuotationLine
+        fields = [
+            "request_line",
+            "blanket_order_line",
+            "product",
+            "description",
+            "specification",
+            "quantity",
+            "unit_price",
+            "tax_percent",
+            "discount_percent",
+            "taxes",
+            "promised_date",
+            "expiry_date",
+        ]
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        company_id = getattr(getattr(self.instance, "quotation", None), "company_id", None)
+        self.fields["taxes"].queryset = (
+            PurchaseTax.objects.filter(company_id=company_id, active=True)
+            if company_id else PurchaseTax.objects.none()
+        )
+
+    def save(self, commit=True):
+        instance = super().save(commit=commit)
+        if instance.pk:
+            instance.taxes.set(self.cleaned_data.get("taxes") or [])
+            instance.tax_snapshot = {}
+            instance.save(update_fields=["tax_snapshot", "updated_at"])
+        return instance
 
 
 class PurchaseTenderDocumentForm(StyledModelForm):
@@ -741,6 +793,7 @@ class BlanketOrderDocumentForm(StyledModelForm):
             "currency",
             "date_start",
             "date_end",
+            "global_discount_percent",
             "agreement_value",
             "consumed_value",
             "agreement_policy",
@@ -761,11 +814,27 @@ class BlanketOrderDocumentForm(StyledModelForm):
             company.pk if company else None,
         )
 
+    def save(self, commit=True):
+        instance = super().save(commit=commit)
+        if commit and instance.pk:
+            recalculate_blanket_order_totals(instance)
+        return instance
+
 
 class PurchaseOrderDocumentForm(PurchaseDocumentAttachmentFormMixin, PurchaseOrderForm):
     """Expose Purchase-owned PO control fields without extending the core PO model."""
 
     attachment_parent_field = "purchase_order"
+
+    global_discount_percent = forms.DecimalField(
+        required=False,
+        min_value=0,
+        max_value=100,
+        max_digits=5,
+        decimal_places=2,
+        initial=0,
+        label="Global Discount (%)",
+    )
 
     expiry_date = forms.DateField(
         required=False,
@@ -843,6 +912,7 @@ class PurchaseOrderDocumentForm(PurchaseDocumentAttachmentFormMixin, PurchaseOrd
         if self.instance and self.instance.pk:
             control = PurchaseOrderControl.objects.filter(order_id=self.instance.pk).only(
                 "expiry_date",
+                "global_discount_percent",
                 "cost_center",
                 "contract_terms",
                 "payment_terms",
@@ -871,6 +941,7 @@ class PurchaseOrderDocumentForm(PurchaseDocumentAttachmentFormMixin, PurchaseOrd
                 self.initial.update(
                     {
                         "expiry_date": control.expiry_date,
+                        "global_discount_percent": control.global_discount_percent,
                         "cost_center": control.cost_center,
                         "contract_terms": control.contract_terms,
                         "payment_terms": control.payment_terms,
@@ -979,6 +1050,7 @@ class PurchaseOrderDocumentForm(PurchaseDocumentAttachmentFormMixin, PurchaseOrd
         saved._purchase_previous_expiry_date = self._previous_expiry_date
         PurchaseOrderControl.objects.filter(order=saved).update(
             expiry_date=self.cleaned_data.get("expiry_date"),
+            global_discount_percent=self.cleaned_data.get("global_discount_percent") or 0,
             cost_center=self.cleaned_data.get("cost_center", ""),
             contract_terms=self.cleaned_data.get("contract_terms", ""),
             payment_terms=self.cleaned_data.get("payment_terms", ""),
@@ -1009,6 +1081,7 @@ class PurchaseOrderDocumentForm(PurchaseDocumentAttachmentFormMixin, PurchaseOrd
             ),
             updated_at=timezone.now(),
         )
+        recalculate_purchase_order_total(saved)
         downpayment_amount = self.cleaned_data.get("downpayment_amount") or Decimal("0")
         downpayment_percentage = self.cleaned_data.get("downpayment_percentage") or Decimal("0")
         has_downpayment = downpayment_amount > 0 or downpayment_percentage > 0
@@ -1055,6 +1128,11 @@ class PurchaseOrderLineDocumentForm(StyledModelForm):
     cost_center_distribution_ids = forms.JSONField(required=False, initial=list)
     cost_center_distribution_data = forms.JSONField(required=False, initial=list)
     cost_center_analytic_tag_ids = forms.JSONField(required=False, initial=list)
+    taxes = forms.ModelMultipleChoiceField(
+        queryset=PurchaseTax.objects.filter(active=True),
+        required=False,
+        widget=forms.SelectMultiple,
+    )
 
     class Meta:
         model = PurchaseOrderLine
@@ -1077,6 +1155,11 @@ class PurchaseOrderLineDocumentForm(StyledModelForm):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        company_id = getattr(getattr(self.instance, "order", None), "company_id", None)
+        self.fields["taxes"].queryset = (
+            PurchaseTax.objects.filter(company_id=company_id, active=True)
+            if company_id else PurchaseTax.objects.none()
+        )
         provenance = None
         if self.instance and self.instance.pk:
             try:
@@ -1090,6 +1173,7 @@ class PurchaseOrderLineDocumentForm(StyledModelForm):
                     "rental_period": provenance.rental_period,
                     "expected_date": provenance.expected_date,
                     "expiry_date": provenance.expiry_date,
+                    "taxes": provenance.taxes.filter(active=True),
                     "cost_center": provenance.cost_center,
                     "cost_center_mode": provenance.cost_center_mode,
                     "cost_center_distribution_ids": provenance.cost_center_distribution_ids,
@@ -1133,8 +1217,27 @@ class PurchaseOrderLineDocumentForm(StyledModelForm):
             order.company_id if order else None,
         )
 
+    def save(self, commit=True):
+        instance = super().save(commit=commit)
+        if instance.pk:
+            provenance = PurchaseOrderLinePricingProvenance.objects.filter(
+                order_line_id=instance.pk
+            ).first()
+            if provenance:
+                provenance.taxes.set(self.cleaned_data.get("taxes") or [])
+                provenance.tax_snapshot = {}
+                provenance.save(update_fields=["tax_snapshot", "updated_at"])
+        return instance
+
 
 class BlanketOrderLineForm(StyledModelForm):
+    taxes = forms.ModelMultipleChoiceField(
+        queryset=PurchaseTax.objects.filter(active=True),
+        required=False,
+        widget=forms.SelectMultiple,
+        help_text="Attach one or more active Purchase Tax definitions.",
+    )
+
     class Meta:
         model = BlanketOrderLine
         fields = [
@@ -1146,6 +1249,7 @@ class BlanketOrderLineForm(StyledModelForm):
             "released_quantity",
             "unit_price",
             "tax_percent",
+            "taxes",
             "cost_center",
             "cost_center_mode",
             "cost_center_distribution_ids",
@@ -1153,6 +1257,14 @@ class BlanketOrderLineForm(StyledModelForm):
             "cost_center_analytic_tag_ids",
             "minimum_release_quantity",
         ]
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        company_id = getattr(getattr(self.instance, "blanket_order", None), "company_id", None)
+        self.fields["taxes"].queryset = (
+            PurchaseTax.objects.filter(company_id=company_id, active=True)
+            if company_id else PurchaseTax.objects.none()
+        )
 
     def clean(self):
         cleaned = super().clean()
@@ -1201,6 +1313,8 @@ class BlanketOrderLineForm(StyledModelForm):
                 instance.refresh_from_db()
             elif "tax_percent" in self.changed_data:
                 recalculate_blanket_order_totals(instance.blanket_order)
+            instance.taxes.set(self.cleaned_data.get("taxes") or [])
+            recalculate_blanket_order_totals(instance.blanket_order)
         return instance
 
 

@@ -48,6 +48,7 @@ class DocumentRegistryTests(SimpleTestCase):
                 "product",
                 "unit_price",
                 "tax_percent",
+                "taxes",
                 "cost_center_mode",
                 "cost_center_distribution_ids",
                 "cost_center_distribution_data",
@@ -94,6 +95,7 @@ class DocumentRegistryTests(SimpleTestCase):
                 "attachment-file",
                 "other-information",
                 "approval-history",
+                "stock-check",
             ],
         )
 

@@ -4087,6 +4087,34 @@ class InventoryAccountingSettings(TimeStampedModel):
         null=True,
         related_name="inventory_landed_cost_clearing_settings",
     )
+    stock_count_gain_account = models.ForeignKey(
+        Account,
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="inventory_stock_count_gain_settings",
+    )
+    stock_count_loss_account = models.ForeignKey(
+        Account,
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="inventory_stock_count_loss_settings",
+    )
+    stock_count_revaluation_gain_account = models.ForeignKey(
+        Account,
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="inventory_stock_count_revaluation_gain_settings",
+    )
+    stock_count_revaluation_loss_account = models.ForeignKey(
+        Account,
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="inventory_stock_count_revaluation_loss_settings",
+    )
     auto_post = models.BooleanField(default=True)
 
     class Meta:
@@ -4096,6 +4124,8 @@ class InventoryAccountingSettings(TimeStampedModel):
         records = (
             self.journal, self.inventory_account, self.cogs_account, self.variance_account,
             self.usage_expense_account, self.landed_cost_clearing_account,
+            self.stock_count_gain_account, self.stock_count_loss_account,
+            self.stock_count_revaluation_gain_account, self.stock_count_revaluation_loss_account,
         )
         if any(record and record.company_id != self.company_id for record in records):
             raise ValidationError("All inventory accounting records must belong to the selected company.")
@@ -4903,6 +4933,7 @@ class ProductAccountingRule(TimeStampedModel):
     expense_account = models.ForeignKey(Account, on_delete=models.PROTECT, blank=True, null=True, related_name="product_expense_rules")
     revenue_account = models.ForeignKey(Account, on_delete=models.PROTECT, blank=True, null=True, related_name="product_revenue_rules")
     prepayment_account = models.ForeignKey(Account, on_delete=models.PROTECT, blank=True, null=True, related_name="product_prepayment_rules")
+    inventory_account = models.ForeignKey(Account, on_delete=models.PROTECT, blank=True, null=True, related_name="product_inventory_rules")
     active = models.BooleanField(default=True)
 
     class Meta:
@@ -4910,7 +4941,7 @@ class ProductAccountingRule(TimeStampedModel):
         constraints = [models.UniqueConstraint(fields=["company", "scope", "reference"], name="unique_product_accounting_rule")]
 
     def clean(self):
-        accounts = (self.expense_account, self.revenue_account, self.prepayment_account)
+        accounts = (self.expense_account, self.revenue_account, self.prepayment_account, self.inventory_account)
         if any(account and account.company_id != self.company_id for account in accounts):
             raise ValidationError("All rule accounts must belong to the selected company.")
 

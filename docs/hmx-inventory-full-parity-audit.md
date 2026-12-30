@@ -6,21 +6,115 @@
   on `192.168.0.108`.
 - Read-only HMX commit re-verified for the Stock Count and Outbound Picking continuations on 16
   November 2026: `af5184484b17fd08b4e201e0c66065254a6b379c`.
+  The live HMX worktree was additionally inspected read-only on 30 December 2026 at
+  `43a537a326974f5c38a3f27849f7a799f38a8177` for the Stock Count accounting
+  and Inventory accounting contracts.
   The earlier foundation inspection recorded
   `eed14195cc2b8710bb49e6a4a02cff2315d09742`; the reference advanced between
   the two read-only inspections.
-- Base owner inspected: `core_inventory` version `1.0.1.0.83`.
+- Base owner inspected: `core_inventory` version `1.0.1.0.124`; the accounting
+  companion metadata reports `core_inventory_accounting` version `1.1.23`.
 - The base manifest, security groups, menu tree, location, lot/serial, stock
   balance, principal views, and related tests were inspected. The source has
   107 model/service Python files, 63 XML view files, 19 wizard Python files,
   and 228 tests under `core_inventory`.
-- Fifteen additional HMX add-ons whose path or manifest identifies Inventory
-  integration were discovered. Their behavior is **DEFERRED** until each
-  extension is separately inspected for ownership, workflow, security,
-  side-effects, rollback, UI, and scale behavior.
+- Nineteen HMX Inventory-related add-ons are catalogued in
+  `docs/hmx-inventory-addon-owner-audit.md`. The table distinguishes adapted
+  ownership from partial mappings and NOT VERIFIED extension behavior.
 
 The HMX worktree is a read-only reference. No HMX source, runtime, or database
 was modified.
+
+## Inventory implementation slice — 29 December 2026
+
+### Completion slice
+
+- A responsive `/app/inventory-scanner/` page now provides company-scoped
+  location/lot/package barcode lookup, camera `BarcodeDetector` support where
+  available, and a direct record link. `/app/inventory-import/barcodes/` accepts
+  the bounded `entity_type,id,barcode` CSV contract (1,000 rows maximum), while
+  `/app/inventory-reports/overview/` exposes on-hand, reserved, vendor-owned,
+  valuation, and due-replenishment metrics.
+- `InventoryRouteExecution` and `InventoryRouteStep` materialize receipt /
+  delivery chains. Cross-dock rules create source → intermediate → destination
+  steps; each step posts paired immutable Stock Moves and exact provenance.
+  Transfers, landed costs, and route executions use the shared Approval
+  Workflow adapters.
+- `InventoryCostLayer`, `InventoryLandedCost`, allocation/cost-line records,
+  and `InventoryValuationReconciliation` own receipt cost layers, quantity /
+  value / equal landed-cost allocation, Finance integration journal payloads,
+  reversal, and bounded reconciliation. Reversal preserves documents and rolls
+  adjusted layer/balance cost back; warehouse accounting comparison is
+  explicitly company-scoped until Finance exposes a warehouse dimension.
+- Vendor-owned receipt posting/reversal creates vendor ownership balances
+  without changing global company stock. Reservations select and consume a
+  specific vendor ownership pool, including exact location/lot provenance.
+- The new models, ownership fields, and Inventory Transfer approval state are
+  in migrations `0013` and `0014`, applied to
+  the local development database. Admin, workspace, entity registry, forms,
+  reports, imports, and management commands are wired to the same Inventory
+  owner; no separate Inventory truth was introduced in Purchase.
+
+- Location capacity now refreshes automatically after batch stock-movement
+  synchronization and Stock Count balance adjustments. The bounded service
+  aggregates `qty_on_hand × lot.unit_volume` in SQL and recalculates occupied,
+  available, fulfilment, and capacity state in one bulk update. A rollback-only
+  PostgreSQL smoke test verified 2 units of a 1×2×3 lot produce 12 occupied and
+  988 available volume in a 10×10×10 location.
+- The local entity-registry contract now includes the existing package and
+  proof-of-delivery entities. Five no-database registry tests pass.
+- A Due snapshot on the Buy route can now create one linked Draft Purchase
+  Request, including a destination warehouse, need-by date, and suggested
+  quantity. Retries return the existing request instead of creating duplicate
+  demand. The local development database has migration `0007` applied, and a
+  rollback-only PostgreSQL smoke test passed this hand-off.
+- Internal warehouse transfer ownership now lives in `InventoryTransfer` and
+  `InventoryTransferLine`. The native workflow posts two immutable Stock Moves
+  atomically and synchronizes Inventory balances; the local migration is `0008`.
+- Stock-movement provenance now persists exact location and optional lot on
+  `InventoryMovementDetail`. Transfer lines carry source location, destination
+  location, and lot; completion posts both exact positions atomically. The
+  local migration is `0009`.
+- Due Internal replenishment snapshots now create one linked native Inventory
+  Transfer idempotently. Product/default put-away rules and explicit route
+  rules are owned by Inventory; incoming movements resolve a bounded rule set
+  without per-move ORM queries. The local migration is `0010` and the route/
+  put-away migration is `0011`.
+- Inventory valuation snapshots materialize company-owned quantity, weighted
+  unit cost, and total value by warehouse/product/date. Bounded valuation,
+  barcode lookup/import, operational refresh, and Finance StockMove replay
+  commands are available; the local migrations are `0013` and `0014`.
+- Python compilation, `git diff --check`, Django system checks, migration drift,
+  and native Scale Guard pass with zero new findings. The focused foundation
+  suite (15 tests) and the remaining Inventory database modules (28 tests)
+  pass using the isolated PostgreSQL test database with `--keepdb`.
+
+This slice closes the local native implementation path for the requested
+barcode/mobile adapter, multi-step route execution, landed-cost/cost-layer
+posting and rollback, vendor-owned reservation, and bounded reporting/import
+surfaces. HMX-specific UI choreography, warehouse-dimension accounting, and
+the NOT VERIFIED add-ons remain explicit evidence gaps in the matrix below.
+
+## Stock Count barcode scanner slice — 30 December 2026
+
+- The live HMX `productbarcodescanner` contract was inspected read-only. HMX only
+  accepts Stock Count imports while the count is In Progress, rejects products
+  outside the count scope, increments an existing product/location line, and
+  creates a new manual line at the first selected location with system quantity
+  zero.
+- ERP GS Shop now stores a company-scoped product barcode, exposes
+  `/app/inventory-stock-counts/<id>/scanner/`, and accepts one or a bounded JSON
+  list of barcode scans. Product barcode, SKU, and explicit product-id payloads
+  are supported by the mobile adapter; non-stockable, inactive, cross-company,
+  out-of-scope, invalid-quantity, and non-In-Progress imports are rejected
+  before any write.
+- Existing counting lines are incremented and new lines are bulk-created as
+  manual lines. The endpoint and page remain Inventory-owned; no scanner truth
+  is introduced in Purchase or a shared core workflow.
+- Verification: Django system check, `git diff --check`, and the focused Stock
+  Count/scanner regression suite pass (10 tests). HMX's broader multi-barcode,
+  lot/serial marker, package, and UoM-conversion scanner flows remain outside
+  this slice.
 
 ## Ownership and adaptation
 
@@ -28,34 +122,62 @@ was modified.
 Existing `core.Product`, `core.Warehouse`, and immutable `core.StockMove` are
 retained as shared master/ledger contracts so Purchase, Construction, POS, and
 Manufacturing do not fork stock truth. The older
-`modules.purchase.PurchaseInventoryTransfer` remains the current transfer
-document and is surfaced in the Inventory workspace as an explicit adapter;
-it is migration input for a future Inventory-owned transfer document, not a
-second parallel transfer implementation.
+`modules.purchase.PurchaseInventoryTransfer` remains available for legacy
+receipt-linked flows as an explicit adapter; the Inventory workspace now uses
+`InventoryTransfer` as its native owner. The adapter is migration input, not a
+second parallel Inventory implementation.
+
+## Inventory Accounting parity slice — 30 December 2026
+
+- The live HMX `core_inventory_accounting` source was inspected read-only at
+  version `1.1.23`. Its accounting owner covers receipt/issue valuation,
+  immutable stock-finance provenance, landed cost, and Stock Count gain/loss
+  accounts. The GS Shop implementation remains adapted rather than a 1:1 port.
+- GS Shop Finance now consumes outbound receipt layers FIFO and records the
+  layer-to-StockMove relationship in `InventoryCostLayerConsumption`. Valuation
+  snapshots prefer remaining receipt-layer value and retain balance cost only
+  as the legacy fallback for unreplayed positions.
+- Stock Count lines snapshot unit cost and allow a final unit-cost snapshot;
+  count gains create an inbound cost layer, count gain/loss events can use
+  dedicated accounts, and a changed final cost creates an idempotent Finance
+  `stock_count_revaluation` event with separate revaluation gain/loss accounts.
+  HMX cost-block linkage, manager/admin valuation permission, and reversal remain
+  deferred.
+- Product accounting rules now accept an Inventory account and the Finance
+  resolver applies explicit product mapping → variant/product rule → product
+  category rule → company Inventory setting fallback in one bounded lookup.
+  The category fallback is covered by the Inventory accounting regression suite.
+- Verification is code-only: `py_compile`, `git diff --check`, migration apply,
+  the FIFO accounting regression, the Stock Count gain/loss and revaluation
+  regressions, and the Stock Count suite (8 tests) pass. The combined Inventory
+  foundation + Stock Count suite previously passed 23 tests before this slice;
+  the new revaluation test raises that combined count to 24.
+  No UI/browser verification was performed for this slice.
 
 ## Current verification matrix
 
 | Concern | HMX reference | ERP GS Shop owner | Status | Evidence / remaining work |
 | --- | --- | --- | --- | --- |
 | Location hierarchy | `core_inventory.stocklocation` | `InventoryLocation` | ADAPTED | Company/branch/warehouse scope, bounded ancestry, View/Internal/Virtual usage, barcodes, packing/delivery/expired flags, sequence, and recursive-parent guards exist. Virtual locations are model-supported but intentionally hidden from the operator form. |
-| Capacity | Location capacity fields and states | `InventoryLocation` | ADAPTED | Length/width/height, volume, occupied/available volume, fulfilment percentage, and Not Configured/Incomplete/Empty/Available/Full/Over Capacity states exist. Automatic occupied-volume refresh from lot dimensions remains deferred. |
+| Capacity | Location capacity fields and states | `InventoryLocation` | ADAPTED | Length/width/height, volume, occupied/available volume, fulfilment percentage, and Not Configured/Incomplete/Empty/Available/Full/Over Capacity states exist. `refresh_inventory_location_capacity` now refreshes occupied volume from dimensional lot balances after stock writes and Stock Count adjustments. |
 | Removal strategy | FIFO / FEFO | `InventoryLocation` | ADAPTED | Policy is stored, validated, and applied by the reservation allocator after location priority. Picking-batch allocation remains deferred. |
-| Lot and serial identity | HMX stock lot/serial | `InventoryLotSerial` | ADAPTED | Product/company identity, unique name, barcode, lot/serial type, expiry/alert date, active/out state, dimensional volume, and expiry flags exist. Stock-move-level lot capture and serial scanning remain deferred. |
-| Stock balances | HMX on-hand/reserved/available positions | `InventoryStockBalance` | ADAPTED | Product, warehouse, internal location, optional lot, company/vendor ownership, cost, incoming date, and last movement are represented. Reservation, release, and consumption keep on-hand/reserved/available consistent under row locks. Core movements still populate company-owned no-lot positions unless an exact lot balance is supplied by an Inventory workflow; vendor-owned reservation remains deferred. |
+| Lot and serial identity | HMX stock lot/serial | `InventoryLotSerial` | ADAPTED | Product/company identity, unique name, barcode, lot/serial type, expiry/alert date, active/out state, dimensional volume, and expiry flags exist. Movement details now carry optional lot identity; specialized serial scanning remains deferred. |
+| Stock balances | HMX on-hand/reserved/available positions | `InventoryStockBalance` | ADAPTED | Product, warehouse, internal location, optional lot, company/vendor ownership, cost, incoming date, and last movement are represented. Reservation, release, consumption, put-away, vendor receipt/reversal, and exact movement provenance keep on-hand/reserved/available consistent under row locks. |
 | Immutable movement integration | HMX inventory transactions | `core.StockMove` + `InventoryBalanceEvent` | ADAPTED | One idempotency event per immutable movement updates warehouse/location balances. Single saves use a signal; every known bulk writer in Purchase and Construction explicitly invokes the batch synchronizer. A bounded replay command migrates legacy ledger rows. |
-| Internal transfer | HMX transfer workflow | `PurchaseInventoryTransfer`, exposed by Inventory | ADAPTED | Ready, dispatch, complete, cancel, two immutable stock moves, stock validation, and Inventory balance synchronization exist. Location-to-location lines, picking, and a native Inventory owner remain deferred. |
+| Internal transfer | HMX transfer workflow | `InventoryTransfer`, `InventoryTransferLine` | ADAPTED | Inventory-owned Draft → Ready → In Transit → Done/Cancelled workflow, bounded product lines, source-stock validation, exact source/destination location and lot fields, two immutable stock moves, and Inventory balance synchronization are implemented. Picking chains and legacy Purchase adapter migration remain deferred. |
 | Reordering rules | HMX replenishment policy | `InventoryReorderRule` | ADAPTED | Per-product/warehouse minimum, maximum, fixed-or-up-to-max quantity, Buy/Internal route, source warehouse, vendor, lead time, branch scope, and active state exist. |
-| Replenishment review | HMX replenishment planning | `InventoryReplenishmentSnapshot` | ADAPTED | Bounded evaluation materializes Due/Healthy/Inactive, available quantity, suggested quantity, route, source/vendor, and need-by date. Purchase Request or transfer generation from a suggestion remains deferred. |
+| Replenishment review | HMX replenishment planning | `InventoryReplenishmentSnapshot` + Purchase Request/Inventory Transfer hand-offs | ADAPTED | Bounded evaluation materializes Due/Healthy/Inactive, available quantity, suggested quantity, route, source/vendor, and need-by date. Due Buy snapshots create one linked Draft Purchase Request and Due Internal snapshots create one linked native Inventory Transfer idempotently. Automatic approval/RFQ conversion remains deferred. |
 | Inventory roles | HMX Administrator/Manager/Supervisor/User | `modules.inventory.security` | ADAPTED | Four corresponding groups are provisioned after migration with Inventory, shared ledger/master, and adapted transfer permissions. Exact HMX record-rule semantics remain deferred. |
-| Workspace and mobile shell | HMX menu/views | module-owned entity/workspace registries | ADAPTED | Stock Balance, Reservations, read-only Reservation Allocations, Stock Counts, paginated Counting Lines, Replenishment Review, Reordering Rules, Internal Transfers, Locations, and Lot/Serial are exposed without central menu hardcoding and inherit the responsive generic ERP shell. Specialized barcode/mobile picking screens remain deferred. |
-| Counts and adjustments | HMX `stock_count`, `stock_count_line`, and warehouse freeze | `InventoryStockCount`, `InventoryStockCountLine`, `InventoryStockFreeze` | ADAPTED | Draft → Confirm → In Progress → Complete → Validate and In Progress/Completed → Cancel are implemented. Confirm freezes the warehouse and creates a bounded balance snapshot; Validate posts exact location/lot gains or losses as immutable Stock Moves, updates product/balance/lot snapshots, records idempotency events, and releases the freeze atomically. Other stock writes fail while frozen. The local freeze conservatively locks the whole warehouse instead of permitting non-overlapping scopes. HMX approval, background generation above 1,000 lines, valuation review/accounting, CSV/barcode count, and reversal remain deferred. |
-| Reservations | HMX balance reservation services | `InventoryReservation`, `InventoryReservationAllocation` | ADAPTED | Draft → Reserve (full or explicit partial) → Release/Consume and Draft → Cancel are implemented. Candidate balance rows are bounded and locked in primary-key order, company-owned active/non-expired stock is allocated by location priority plus FIFO/FEFO, ordinary outbound movements cannot consume reserved stock, and Consume posts one immutable Stock Move and balance event per exact allocation. Whole-warehouse Stock Count freeze blocks Reserve, Release, and Consume. Ownership pools other than company stock, allocation amendment, backorder creation, and automatic order linkage remain deferred. |
+| Workspace and mobile shell | HMX menu/views | module-owned entity/workspace registries + barcode adapter | ADAPTED / HMX-PARTIAL | The Inventory workspace now links a responsive scanner, overview dashboard, barcode CSV import, stock controls, route executions, landed costs, cost layers, reconciliation, and vendor receipts. HMX-specific scanner choreography and device integrations remain unverified. |
+| Counts and adjustments | HMX `stock_count`, `stock_count_line`, warehouse freeze, and product barcode scanner | `InventoryStockCount`, `InventoryStockCountLine`, `InventoryStockFreeze`, Stock Count scanner adapter | ADAPTED / HMX-PARTIAL | Draft → Confirm → In Progress → Complete → Validate and In Progress/Completed → Cancel are implemented. Confirm freezes the warehouse and creates a bounded balance snapshot; Validate posts exact location/lot gains or losses as immutable Stock Moves, updates product/balance/lot snapshots, records idempotency events, and releases the freeze atomically. Product barcode scanning now matches HMX's In Progress/scope/increment/new-manual-line contract. Stock Count unit-cost snapshots, dedicated gain/loss accounts, and a separate idempotent final-cost revaluation event are adapted; the local freeze conservatively locks the whole warehouse instead of permitting non-overlapping scopes. HMX approval, background generation above 1,000 lines, cost-block linkage, valuation permission, category/lot/package scanner flows, and reversal remain deferred. |
+| Reservations | HMX balance reservation services | `InventoryReservation`, `InventoryReservationAllocation` | ADAPTED | Draft → Reserve (full or explicit partial) → Release/Consume and Draft → Cancel are implemented. Candidate balance rows are bounded and locked in primary-key order, company- and vendor-owned active/non-expired stock is allocated by location priority plus FIFO/FEFO, ordinary outbound movements cannot consume reserved stock, and Consume posts one immutable Stock Move and balance event per exact allocation. Whole-warehouse Stock Count freeze blocks Reserve, Release, and Consume. Allocation amendment, backorder creation, and automatic order linkage remain deferred. |
 | Outbound picking | HMX `transfer` / `stock_demand` outbound workflow | `InventoryPicking`, `InventoryPickingLine` | ADAPTED | Draft → Confirm → Check Availability → Partially Available/Ready → Validate/Done, Unreserve, Cancel, and Reset to Draft are implemented. Demand lines carry requested, reserved, and operator-entered done quantities. Availability uses bounded batch reservation with deterministic locks; Validate posts immutable outbound moves/events and creates a Draft backorder for unmet demand. The generic responsive entity shell exposes header and line input on mobile. HMX approval, multi-step pick/pack shipment chains, immediate-transfer wizard choices, background validation, barcode scanning, and proof-of-delivery evidence remain deferred. |
-| Packing and delivery | HMX packages, multi-step shipment chains, POD | — | DEFERRED | No package hierarchy, carrier flow, specialized barcode execution, or proof-of-delivery capture yet. |
-| Routes and put-away | HMX routes/rules | — | DEFERRED | Location policy is present, but automated put-away, pull/push routes, cross-dock, and multi-step receipt/delivery are not implemented. |
-| Valuation and accounting | Inventory accounting extensions | existing Finance inventory accounting records | NOT VERIFIED | Similar records are not parity evidence. Cost layers, landed cost, valuation posting, reconciliation, rollback, and extension ownership need a separate audit. |
-| Barcode, dashboards, reports, imports, schedulers | Base and extension UI/services | partial AppHub dashboard and generic exports | DEFERRED | Existing generic pages are not claimed as HMX behavior parity. |
-| Fifteen Inventory extension add-ons | HMX extension manifests | multiple ERP modules | NOT VERIFIED | Each extension requires its own clean-room mapping and tests. |
+| Packing and delivery | HMX packages, multi-step shipment chains, POD | `InventoryPackage`, `InventoryPackageAllocation`, `InventoryPackageMovementHistory`, `InventoryProofOfDelivery` | ADAPTED | Package type/master data, bounded package allocation, append-only package/content history, lifecycle updates during Picking validation, signature/evidence validation, and mobile POD capture are implemented and exposed by the Inventory entity registry. Carrier flow, specialized barcode execution, and multi-step shipment chains remain deferred. |
+| Routes and put-away | HMX routes/rules | `InventoryRouteRule`, `InventoryPutawayRule`, `InventoryRouteExecution` | ADAPTED / HMX-PARTIAL | Explicit receipt-putaway/internal-pull/cross-dock route contracts, product/default put-away rules, and persisted multi-step execution exist. HMX-specific route wizard and asynchronous chain behavior remain unverified. |
+| Valuation and accounting | Inventory accounting extensions | `InventoryValuationSnapshot`, cost layers, landed cost, reconciliation + `modules.finance` | ADAPTED / HMX-PARTIAL | FIFO outbound valuation now consumes and records receipt layers; remaining-layer values drive valuation snapshots; Stock Count gain/loss overrides and final-cost revaluation events are supported. Product/variant/category Inventory account fallback is now implemented. Quantity/value/equal landed-cost allocation, Finance journal integration, reversal, and bounded reconciliation remain implemented. Native HMX stock-fin ledger/checks, warehouse-dimension accounting, negative-stock COGS revaluation, cost-block linkage, and valuation permission remain deferred. |
+| Goods Receipt → Accounting | HMX receiving/payables hand-off | Purchase Goods Receipt + Finance StockMove adapter + existing Invoice/Payment workflow | ADAPTED / MODULAR | All native StockMove writers (receipt, transfer/route, reservation/picking, stock count, vendor-owned receipt, and return) emit through one bounded, idempotent Finance valuation adapter. The received receipt exposes Purchase-owned `Create Vendor Bill`, which reuses PO provenance and creates a Draft vendor bill. Invoice posting and outgoing payment remain Finance-owned; Inventory has no bill or payment engine and standard receipt validation does not auto-pay. |
+| Barcode, dashboards, reports, imports, schedulers | Base and extension UI/services | Inventory scanner/overview/import views + management commands | ADAPTED / HMX-PARTIAL | Barcode lookup and responsive scanner are company-scoped; CSV import is bounded to 1,000 rows; overview/report/reconciliation commands and operational refresh are available. HMX-specific dashboards, mobile workflows, and scheduler payloads are not source-verified 1:1. |
+| Inventory extension add-ons | HMX extension manifests | `docs/hmx-inventory-addon-owner-audit.md` | PARTIAL / NOT VERIFIED | 19 directories are catalogued with local owners where a defensible mapping exists; NOT VERIFIED rows explicitly remain open for source-level workflow, security, rollback, UI, and scale parity. |
 
 ## Scale and migration contract
 
@@ -87,6 +209,8 @@ second parallel transfer implementation.
   Validate query counts do not grow with line count.
 - Interactive lists continue through the shared scoped, searched, paginated
   entity view; no Inventory service returns an unbounded result set.
+- Stock Count barcode imports accept at most 1,000 scan rows and resolve products
+  in bounded set-based queries before bulk-creating or bulk-updating lines.
 
 ## Verification recorded for the current foundation
 
@@ -109,14 +233,21 @@ second parallel transfer implementation.
   Stock Count freeze interoperability, reserved-stock protection for ordinary
   outbound movements, generic workflow dispatch, and 2-versus-12 allocation
   query-growth checks for Reserve and Release.
-- All 27 Inventory unit and PostgreSQL integration tests pass across the focused
-  module suite and isolated PostgreSQL concurrency test.
+- Five no-database registry tests, 15 Inventory foundation PostgreSQL tests, and
+  28 reservation/picking/count/package/POD PostgreSQL tests pass with the local
+  migration applied (48 focused tests total). The test database is reused with
+  `--keepdb` because the existing disposable database name already exists in
+  this environment.
 - Eight PostgreSQL Outbound Picking tests pass: full reserve-to-ledger lifecycle,
   partial availability and Draft backorder, unreserve/recheck replacement,
   cancel/reset, Stock Count freeze rollback, responsive line-form input,
   generic workflow dispatch, and 2-versus-12 line query-growth checks.
-- All 35 Inventory tests pass together, including the real PostgreSQL
-  reservation concurrency test.
+- The focused foundation and remaining Inventory module suites pass together
+  for 48 tests, including the real PostgreSQL reservation concurrency test.
+- Rollback-only PostgreSQL smokes passed for cross-dock source → intermediate →
+  destination execution, vendor receipt posting/reversal, vendor-owned
+  reservation consumption, and landed-cost allocation/reversal. Each smoke ran
+  inside a transaction and rolled its temporary rows back.
 - Six directly affected Purchase receipt, return, and transfer regressions pass,
   including their existing query-growth fixtures.
 - Python compilation, Django system check, migration drift (`No changes
@@ -132,7 +263,8 @@ second parallel transfer implementation.
 
 Purchase commit `c5eaab4` is deployed. Inventory foundation commit `e253611`,
 Stock Count commit `6f1f625`, Reservation commit `9754656`, and migrations
-`0001` through `0005` are in the same repository/worktree;
-Inventory migrations have only been applied to the isolated reusable test database. Production
-Inventory migration, legacy replay, replenishment evaluation, and smoke tests
-remain pending; this document does not claim Inventory is deployed or 1:1.
+`0001` through `0006` are in the same repository/worktree. Migrations `0007`
+through `0014` are applied to the local development database. Production
+Inventory migration, legacy replay, replenishment evaluation, accounting
+replay, and deployment remain pending; this document does not claim Inventory
+is deployed or 1:1.

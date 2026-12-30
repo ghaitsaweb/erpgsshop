@@ -1,0 +1,36 @@
+<section class="document-tab-card" aria-label="Purchase Request stock check">
+  <div>
+    <p class="eyebrow">HMX Purchase Inventory parity</p>
+    <h3>Stock Check Snapshot</h3>
+    {% with check=object.purchase_inventory_stock_checks.all|first %}
+      {% if check %}
+        <p>
+          Status:
+          {% if check.is_current %}<strong class="status-{{ check.status }}">{{ check.get_status_display }}</strong>
+          {% else %}<strong class="status-pending">Pending Stock Check</strong>{% endif %}
+          · checked {{ check.checked_at|date:"Y-m-d H:i" }}
+          {% if check.checked_by %}· by {{ check.checked_by }}{% endif %}
+        </p>
+        {% if not check.is_current %}<p class="message warning">Purchase Request lines changed after this snapshot. Run Check Stock again before submitting.</p>{% endif %}
+        {% if check.error_message %}<p class="message error">{{ check.error_message }}</p>{% endif %}
+        <div class="table-scroll">
+          <table>
+            <thead><tr><th>Product</th><th>Warehouse</th><th>Requested</th><th>On Hand</th><th>Reserved</th><th>Available</th><th>Incoming</th><th>Shortage</th><th>Recommendation</th></tr></thead>
+            <tbody>
+              {% for line in check.lines.all %}
+                <tr>
+                  <td>{{ line.product }}</td><td>{{ line.warehouse }}</td><td>{{ line.requested_qty }}</td>
+                  <td>{{ line.on_hand }}</td><td>{{ line.reserved }}</td><td>{{ line.available }}</td>
+                  <td>{{ line.incoming }}</td><td>{{ line.shortage }}</td>
+                  <td><span class="status-{{ line.recommendation }}">{{ line.get_recommendation_display }}</span></td>
+                </tr>
+              {% empty %}<tr><td colspan="9">No stockable lines were checked.</td></tr>{% endfor %}
+            </tbody>
+          </table>
+        </div>
+      {% else %}
+        <p>Stock has not been checked yet. Use <strong>Check Stock</strong> before submitting this Purchase Request.</p>
+      {% endif %}
+    {% endwith %}
+  </div>
+</section>

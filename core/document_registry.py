@@ -125,6 +125,11 @@ def _apply_tab_extensions(document_config):
                 )
                 if existing_index is not None:
                     if not override:
+                        expected_tab = {"key": key, **deepcopy(definition)}
+                        if tabs[existing_index] == expected_tab:
+                            pending.pop(key)
+                            progressed = True
+                            continue
                         raise ImproperlyConfigured(f"Document tab '{entity}.{key}' already exists.")
                     tabs.pop(existing_index)
                 if after is not None and not any(tab.get("key") == after for tab in tabs):
@@ -154,6 +159,8 @@ def apply_document_extensions(document_config):
         if entity not in document_config:
             raise ImproperlyConfigured(f"Document extension targets unknown entity '{entity}'.")
         if option in document_config[entity] and not override:
+            if document_config[entity][option] == value:
+                continue
             raise ImproperlyConfigured(f"Document option '{entity}.{option}' already exists.")
         document_config[entity][option] = deepcopy(value)
     for (entity, field), after in sorted(_HEADER_FIELD_EXTENSIONS.items()):
@@ -194,6 +201,8 @@ def apply_document_extensions(document_config):
             raise ImproperlyConfigured(f"Document action targets unknown entity '{entity}'.")
         actions = document_config[entity].setdefault("actions", {})
         if action in actions and not override:
+            if actions[action] == definition:
+                continue
             raise ImproperlyConfigured(f"Document action '{entity}.{action}' already exists.")
         actions[action] = deepcopy(definition)
     return document_config

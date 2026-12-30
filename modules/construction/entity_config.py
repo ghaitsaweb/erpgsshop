@@ -349,10 +349,10 @@ CONSTRUCTION_ENTITY_CONFIG = {
         construction_models.ConstructionMaterialDemandLine,
         "Material Demand Lines",
         "Material Demand Line",
-        [("demand", "Demand"), ("product", "Product"), ("requested_quantity", "Requested"), ("allocated_quantity", "Allocated"), ("delivered_quantity", "Delivered")],
+        [("demand", "Demand"), ("product", "Product"), ("cost_sheet_resource", "Cost Resource"), ("requested_quantity", "Requested"), ("allocated_quantity", "Allocated"), ("delivered_quantity", "Delivered")],
         ["demand__number", "product__sku", "product__name", "description"],
-        ["demand", "product", "description", "requested_quantity", "allocated_quantity", "delivered_quantity"],
-        ["demand", "demand__project", "product"],
+        ["demand", "product", "cost_sheet_resource", "description", "requested_quantity", "allocated_quantity", "delivered_quantity"],
+        ["demand", "demand__project", "product", "cost_sheet_resource"],
     ),
     "construction-procurement-allocations": _entry(
         construction_models.ConstructionProcurementAllocation,

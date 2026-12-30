@@ -2624,6 +2624,10 @@ def _build_document_tabs(document, form, line_sections, instance, user):
 
 
 def _document_context(request, entity, config, instance=None, mode="Create"):
+    # AppConfig.ready hooks may register module-owned fields after this module
+    # was imported. The registry is idempotent, so reapply it at request time
+    # and keep document-specific ownership outside shared core models.
+    apply_document_extensions(DOCUMENT_CONFIG)
     document = DOCUMENT_CONFIG[entity]
     model = config["model"]
     is_derived_line_total = entity in {"cash-advances", "expenses"}
@@ -4579,7 +4583,7 @@ def document_action(request, entity, pk, action):
         messages.error(request, "That workflow action is not available for the current status.")
         return redirect("entity_edit", entity=entity, pk=pk)
     approval_engine_decision = (
-        definition.get("approval_action") in {"approve", "reject"}
+        definition.get("approval_action") in {"submit", "approve", "reject"}
         and uses_approval_engine(instance)
     )
     if not approval_engine_decision and not _can_workflow(request.user, entity, action, instance):
@@ -4662,7 +4666,7 @@ def document_action(request, entity, pk, action):
                 instance.refresh_from_db(fields=[workflow_field, "updated_at"])
                 messages.success(request, f"{config['singular']} approval cancelled.")
                 return redirect("entity_edit", entity=entity, pk=pk)
-        if approval_action and uses_approval_engine(instance):
+        if approval_action in {"submit", "approve", "reject"} and uses_approval_engine(instance):
             try:
                 outcome = execute_registered_approval_action(
                     instance,
@@ -4822,6 +4826,11 @@ def document_action(request, entity, pk, action):
                     messages.success(request, f"Draft vendor bill created from {instance.number}.")
                     return redirect("entity_edit", entity="invoices", pk=invoice_id)
             if entity == "service-work-orders" and action == "create-bill":
+                invoice_id = getattr(instance, "_created_vendor_bill_id", None)
+                if invoice_id:
+                    messages.success(request, f"Draft vendor bill created from {instance.number}.")
+                    return redirect("entity_edit", entity="invoices", pk=invoice_id)
+            if entity == "goods-receipts" and action == "create-bill":
                 invoice_id = getattr(instance, "_created_vendor_bill_id", None)
                 if invoice_id:
                     messages.success(request, f"Draft vendor bill created from {instance.number}.")

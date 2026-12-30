@@ -35,6 +35,8 @@ BUDGET_MODELS = {
     "budgetproducttransfer",
     "budgetproductcarryover",
     "budgetproductchangerequest",
+    "purchasebudgetreservation",
+    "purchasebudgetcommitment",
     "productbudgetmovement",
 }
 

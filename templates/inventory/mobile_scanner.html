@@ -1,0 +1,46 @@
+{% extends "base.html" %}
+{% block title %}Inventory Scanner · ERP GSSHOP{% endblock %}
+{% block page_title %}Inventory Scanner{% endblock %}
+{% block content %}
+<section class="panel" style="max-width:680px;margin:auto">
+  <div class="panel-head"><div><p class="eyebrow">HMX mobile parity</p><h2>Scan location, lot, or package</h2></div></div>
+  <form method="post" class="stacked-form" data-barcode-scanner-form>
+    {% csrf_token %}
+    <label for="barcode-input">Barcode</label>
+    <div style="display:flex;gap:.5rem"><input id="barcode-input" class="form-control" name="barcode" value="{{ barcode }}" autofocus autocomplete="off" inputmode="numeric" data-barcode-input><button class="btn btn-primary" type="submit">Lookup</button></div>
+    <button class="btn btn-secondary" type="button" data-camera-scan>Use camera</button>
+  </form>
+  {% if error %}<p class="form-error">{{ error }}</p>{% endif %}
+  {% if result %}
+    <div class="notice notice-success" style="margin-top:1rem"><strong>{{ result.label }}</strong><small>{{ result.entity_type|title }} · {{ result.barcode }}</small><a class="btn btn-secondary" href="{{ result.url }}">Open record</a></div>
+  {% elif barcode and not error %}
+    <div class="notice" style="margin-top:1rem">No Inventory identity matched <strong>{{ barcode }}</strong>.</div>
+  {% endif %}
+</section>
+{% endblock %}
+{% block extra_js %}
+<script>
+(() => {
+  const button = document.querySelector('[data-camera-scan]');
+  const input = document.querySelector('[data-barcode-input]');
+  if (!button || !input) return;
+  button.addEventListener('click', async () => {
+    if (!('BarcodeDetector' in window) || !navigator.mediaDevices?.getUserMedia) {
+      input.focus();
+      return;
+    }
+    const stream = await navigator.mediaDevices.getUserMedia({video: {facingMode: 'environment'}}).catch(() => null);
+    if (!stream) return;
+    const video = document.createElement('video');
+    video.srcObject = stream; video.setAttribute('playsinline', ''); await video.play();
+    const detector = new BarcodeDetector();
+    const scan = async () => {
+      const codes = await detector.detect(video).catch(() => []);
+      if (codes[0]?.rawValue) { input.value = codes[0].rawValue; stream.getTracks().forEach(t => t.stop()); input.form.submit(); return; }
+      requestAnimationFrame(scan);
+    };
+    scan();
+  });
+})();
+</script>
+{% endblock %}

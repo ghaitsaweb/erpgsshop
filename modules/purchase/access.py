@@ -63,6 +63,7 @@ PURCHASE_ENTITIES = {
     "purchase-milestone-templates",
     "purchase-milestone-template-lines",
     "purchase-settings",
+    "purchase-taxes",
     "purchase-order-controls",
     "purchase-three-way-matches",
     "purchase-order-billing-plans",
@@ -72,6 +73,8 @@ PURCHASE_ENTITIES = {
     "budget-product-transfers",
     "budget-product-carry-overs",
     "budget-product-change-requests",
+    "purchase-budget-reservations",
+    "purchase-budget-commitments",
     "goods-receipts",
     "goods-receipt-lines",
     "purchase-return-requests",
@@ -139,6 +142,8 @@ READ_ONLY_PURCHASE_CONFIGURATION_ENTITIES = {
 SYSTEM_GENERATED_PURCHASE_ENTITIES = {
     "tender-document-completion-matrices",
     "tender-document-completion-lines",
+    "purchase-budget-reservations",
+    "purchase-budget-commitments",
 }
 
 BUDGET_ENTITIES = {
@@ -147,6 +152,8 @@ BUDGET_ENTITIES = {
     "budget-product-transfers",
     "budget-product-carry-overs",
     "budget-product-change-requests",
+    "purchase-budget-reservations",
+    "purchase-budget-commitments",
     "product-budget-movements",
 }
 

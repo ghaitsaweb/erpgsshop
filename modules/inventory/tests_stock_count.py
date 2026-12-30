@@ -8,6 +8,7 @@ from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 
 from core.models import Company, Product, StockMove, Warehouse
+from modules.finance.models import Account, AccountJournal, AccountingIntegrationEvent, InventoryAccountingSettings
 from modules.organization.models import Branch
 
 from .forms import InventoryStockCountLineForm
@@ -104,6 +105,176 @@ class InventoryStockCountWorkflowTests(TestCase):
         with self.assertRaisesMessage(ValidationError, "Only Completed"):
             validate_stock_count(stock_count, self.user)
         self.assertEqual(StockMove.objects.filter(reference=stock_count.name).count(), 1)
+
+    def test_count_adjustments_use_dedicated_gain_loss_accounts_and_cost_layers(self):
+        inventory_account = Account.objects.create(
+            company=self.company,
+            code="1100",
+            name="Inventory",
+            account_type=Account.AccountType.ASSET,
+        )
+        cogs_account = Account.objects.create(
+            company=self.company,
+            code="5100",
+            name="COGS",
+            account_type=Account.AccountType.EXPENSE,
+        )
+        variance_account = Account.objects.create(
+            company=self.company,
+            code="5190",
+            name="Inventory Variance",
+            account_type=Account.AccountType.EXPENSE,
+        )
+        gain_account = Account.objects.create(
+            company=self.company,
+            code="4200",
+            name="Stock Count Gain",
+            account_type=Account.AccountType.INCOME,
+        )
+        loss_account = Account.objects.create(
+            company=self.company,
+            code="5200",
+            name="Stock Count Loss",
+            account_type=Account.AccountType.EXPENSE,
+        )
+        journal = AccountJournal.objects.create(
+            company=self.company,
+            code="INV",
+            name="Inventory Journal",
+        )
+        InventoryAccountingSettings.objects.create(
+            company=self.company,
+            journal=journal,
+            inventory_account=inventory_account,
+            cogs_account=cogs_account,
+            variance_account=variance_account,
+            stock_count_gain_account=gain_account,
+            stock_count_loss_account=loss_account,
+            auto_post=False,
+        )
+
+        gain_product = self._product(4)
+        gain_product.purchase_price = Decimal("10")
+        gain_product.save(update_fields=["purchase_price", "updated_at"])
+        loss_product = self._product(5)
+        loss_product.purchase_price = Decimal("20")
+        loss_product.save(update_fields=["purchase_price", "updated_at"])
+        self._opening_stock(gain_product, Decimal("5"))
+        self._opening_stock(loss_product, Decimal("5"))
+
+        stock_count = self._count()
+        confirm_stock_count(stock_count, self.user)
+        lines = {
+            line.product_id: line for line in stock_count.lines.all()
+        }
+        lines[gain_product.pk].counted_qty = Decimal("7")
+        lines[gain_product.pk].save()
+        lines[loss_product.pk].counted_qty = Decimal("3")
+        lines[loss_product.pk].save()
+        complete_stock_count(stock_count, self.user)
+        validate_stock_count(stock_count, self.user)
+
+        gain_move = StockMove.objects.get(
+            inventory_stock_count_line__product=gain_product,
+        )
+        loss_move = StockMove.objects.get(
+            inventory_stock_count_line__product=loss_product,
+        )
+        gain_event = AccountingIntegrationEvent.objects.get(
+            source_id=gain_move.pk,
+            event_type="stock_in",
+        )
+        loss_event = AccountingIntegrationEvent.objects.get(
+            source_id=loss_move.pk,
+            event_type="stock_out",
+        )
+        self.assertEqual(gain_event.amount, Decimal("20.000000"))
+        self.assertEqual(gain_event.payload["lines"][1]["account_id"], gain_account.pk)
+        self.assertEqual(loss_event.amount, Decimal("40.000000"))
+        self.assertEqual(loss_event.payload["lines"][0]["account_id"], loss_account.pk)
+        self.assertEqual(loss_event.payload["lines"][1]["account_id"], inventory_account.pk)
+        gain_layer = gain_move.inventory_cost_layer
+        self.assertEqual(gain_layer.remaining_quantity, Decimal("2"))
+
+    def test_count_final_unit_cost_posts_idempotent_revaluation_event(self):
+        inventory_account = Account.objects.create(
+            company=self.company,
+            code="1100",
+            name="Inventory",
+            account_type=Account.AccountType.ASSET,
+        )
+        cogs_account = Account.objects.create(
+            company=self.company,
+            code="5100",
+            name="COGS",
+            account_type=Account.AccountType.EXPENSE,
+        )
+        variance_account = Account.objects.create(
+            company=self.company,
+            code="5190",
+            name="Inventory Variance",
+            account_type=Account.AccountType.EXPENSE,
+        )
+        revaluation_gain = Account.objects.create(
+            company=self.company,
+            code="4210",
+            name="Stock Count Revaluation Gain",
+            account_type=Account.AccountType.INCOME,
+        )
+        revaluation_loss = Account.objects.create(
+            company=self.company,
+            code="5210",
+            name="Stock Count Revaluation Loss",
+            account_type=Account.AccountType.EXPENSE,
+        )
+        journal = AccountJournal.objects.create(
+            company=self.company,
+            code="INV-REVAL",
+            name="Inventory Revaluation Journal",
+        )
+        InventoryAccountingSettings.objects.create(
+            company=self.company,
+            journal=journal,
+            inventory_account=inventory_account,
+            cogs_account=cogs_account,
+            variance_account=variance_account,
+            stock_count_revaluation_gain_account=revaluation_gain,
+            stock_count_revaluation_loss_account=revaluation_loss,
+            auto_post=False,
+        )
+
+        product = self._product(6)
+        product.purchase_price = Decimal("10")
+        product.save(update_fields=["purchase_price", "updated_at"])
+        self._opening_stock(product, Decimal("5"))
+        stock_count = self._count()
+        confirm_stock_count(stock_count, self.user)
+        line = stock_count.lines.get(product=product)
+        line.final_unit_cost = Decimal("12")
+        line.save()
+        complete_stock_count(stock_count, self.user)
+        validate_stock_count(stock_count, self.user)
+
+        event = AccountingIntegrationEvent.objects.get(
+            source_model="gsshop_inventory.inventorystockcountline",
+            source_id=line.pk,
+            event_type="stock_count_revaluation",
+        )
+        self.assertEqual(event.amount, Decimal("10.00"))
+        self.assertEqual(event.payload["lines"][0]["account_id"], inventory_account.pk)
+        self.assertEqual(event.payload["lines"][1]["account_id"], revaluation_gain.pk)
+
+        from modules.finance.services import post_inventory_stock_count_revaluations
+
+        post_inventory_stock_count_revaluations(stock_count, [line], self.user)
+        self.assertEqual(
+            AccountingIntegrationEvent.objects.filter(
+                source_model="gsshop_inventory.inventorystockcountline",
+                source_id=line.pk,
+                event_type="stock_count_revaluation",
+            ).count(),
+            1,
+        )
 
     def test_freeze_blocks_other_stock_moves_until_count_is_cancelled(self):
         product = self._product(2)

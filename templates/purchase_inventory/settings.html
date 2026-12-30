@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+{% block title %}Purchase Inventory Settings · ERP GSSHOP{% endblock %}
+{% block page_title %}Purchase Inventory Settings{% endblock %}
+{% block content %}
+  <section class="document-shell">
+    <header class="document-commandbar">
+      <div>
+        <p class="eyebrow">HMX Purchase Inventory parity</p>
+        <h2>{{ company.name }}</h2>
+      </div>
+      <a class="btn btn-secondary" href="{% url 'app_workspace' 'purchase' %}">Back to Purchase</a>
+    </header>
+    <form method="post" class="document-form">
+      {% csrf_token %}
+      {% if form.non_field_errors %}<div class="message error">{{ form.non_field_errors }}</div>{% endif %}
+      <section class="document-paper">
+        <div class="document-header-grid">
+          {% for field in form %}
+            <div class="form-field{% if field.errors %} has-error{% endif %}">
+              <label for="{{ field.id_for_label }}">{{ field.label }}</label>
+              {{ field }}
+              {% if field.help_text %}<small>{{ field.help_text }}</small>{% endif %}
+              {% for error in field.errors %}<p class="field-error">{{ error }}</p>{% endfor %}
+            </div>
+          {% endfor %}
+        </div>
+        <div class="document-commandbar__right">
+          <button class="btn btn-primary" type="submit">Save Settings</button>
+        </div>
+      </section>
+    </form>
+  </section>
+{% endblock %}

@@ -34,6 +34,7 @@ from .services import (
     cancel_purchase_order,
     close_purchase_order,
     confirm_purchase_order,
+    create_goods_receipt_vendor_bill,
     create_goods_receipts,
     create_purchase_vendor_bill,
     create_purchase_downpayment_bill,
@@ -50,12 +51,16 @@ from .invoice_extension import mark_purchase_vendor_bill_posted
 from modules.finance.models import (
     Account,
     AccountJournal,
+    AccountPayment,
+    AccountPaymentMethod,
+    AccountingIntegrationEvent,
     AccountingSettings,
     CommercialAccountingSettings,
+    InventoryAccountingSettings,
     JournalLine,
     ProductAccountMapping,
 )
-from modules.finance.services import cancel_invoice, post_invoice
+from modules.finance.services import cancel_invoice, post_invoice, register_invoice_payment
 
 
 class PurchaseReceivingParityTests(TestCase):
@@ -370,6 +375,152 @@ class PurchaseReceivingParityTests(TestCase):
         self.assertEqual(control.accounting_status, PurchaseOrderControl.AccountingStatus.BILLED)
         order.refresh_from_db()
         self.assertEqual(order.status, PurchaseOrder.Status.CONFIRMED)
+
+    def test_received_goods_receipt_hands_off_to_purchase_vendor_bill(self):
+        order, order_line = self.order_with_line(number="PO-GR-BILL-ACTION", quantity=Decimal("10"))
+        order.invoicing_policy = PurchaseOrder.InvoicingPolicy.RECEIVED
+        order.save(update_fields=["invoicing_policy", "updated_at"])
+        confirm_purchase_order(order, self.actor)
+        create_goods_receipts(order, self.actor)
+        receipt = GoodsReceipt.objects.get(order=order)
+        receipt_line = receipt.lines.get()
+        receipt_line.received_quantity = Decimal("4")
+        receipt_line.accepted_quantity = Decimal("4")
+        receipt_line.save(update_fields=["received_quantity", "accepted_quantity", "updated_at"])
+        self.post_receipt(receipt)
+
+        billed_receipt = create_goods_receipt_vendor_bill(receipt, self.actor)
+        invoice = Invoice.objects.get(pk=billed_receipt._created_vendor_bill_id)
+
+        self.assertEqual(billed_receipt.status, GoodsReceipt.Status.RECEIVED)
+        self.assertEqual(invoice.status, Invoice.Status.DRAFT)
+        self.assertEqual(invoice.lines.get().quantity, Decimal("4"))
+        self.assertEqual(invoice.purchase_accounting_documents.get().order_id, order.pk)
+        order_line.refresh_from_db()
+        self.assertEqual(order_line.billed_quantity, Decimal("0"))
+
+    def test_received_goods_receipt_posts_one_idempotent_valuation_event(self):
+        inventory_account = Account.objects.create(
+            company=self.company,
+            code="1300",
+            name="Inventory",
+            account_type=Account.AccountType.ASSET,
+        )
+        variance_account = Account.objects.create(
+            company=self.company,
+            code="5100",
+            name="Inventory Variance",
+            account_type=Account.AccountType.EXPENSE,
+        )
+        journal = AccountJournal.objects.create(
+            company=self.company,
+            code="INV",
+            name="Inventory Journal",
+            journal_type=AccountJournal.JournalType.GENERAL,
+            default_debit_account=inventory_account,
+            default_credit_account=variance_account,
+        )
+        InventoryAccountingSettings.objects.create(
+            company=self.company,
+            journal=journal,
+            inventory_account=inventory_account,
+            cogs_account=variance_account,
+            variance_account=variance_account,
+        )
+        order, _order_line = self.order_with_line(number="PO-GR-VALUATION", quantity=Decimal("2"))
+        confirm_purchase_order(order, self.actor)
+        create_goods_receipts(order, self.actor)
+        receipt = GoodsReceipt.objects.get(order=order)
+        self.post_receipt(receipt)
+
+        move = StockMove.objects.get(reference=receipt.number)
+        event = AccountingIntegrationEvent.objects.get(source_id=move.pk)
+        self.assertEqual(event.event_type, "stock_in")
+        self.assertEqual(event.status, AccountingIntegrationEvent.Status.POSTED)
+        self.assertIsNotNone(event.journal_entry_id)
+        self.assertEqual(AccountingIntegrationEvent.objects.filter(source_id=move.pk).count(), 1)
+
+    def test_goods_receipt_vendor_bill_posts_and_pays_through_finance(self):
+        payable = Account.objects.create(
+            company=self.company,
+            code="2100-E2E",
+            name="Trade Payable E2E",
+            account_type=Account.AccountType.LIABILITY,
+            allow_reconciliation=True,
+        )
+        expense = Account.objects.create(
+            company=self.company,
+            code="5100-E2E",
+            name="Purchase Expense E2E",
+            account_type=Account.AccountType.EXPENSE,
+        )
+        cash = Account.objects.create(
+            company=self.company,
+            code="1000-E2E",
+            name="Cash E2E",
+            account_type=Account.AccountType.ASSET,
+            allow_reconciliation=True,
+        )
+        purchase_journal = AccountJournal.objects.create(
+            company=self.company,
+            code="PUR-E2E",
+            name="Purchase Journal E2E",
+            journal_type=AccountJournal.JournalType.PURCHASE,
+            default_debit_account=expense,
+            default_credit_account=payable,
+        )
+        cash_journal = AccountJournal.objects.create(
+            company=self.company,
+            code="CASH-E2E",
+            name="Cash Journal E2E",
+            journal_type=AccountJournal.JournalType.CASH,
+            default_debit_account=cash,
+            default_credit_account=cash,
+        )
+        AccountPaymentMethod.objects.create(
+            company=self.company,
+            code="CASH-OUT-E2E",
+            name="Cash Out E2E",
+            direction="outgoing",
+            journal=cash_journal,
+        )
+        AccountingSettings.objects.create(
+            company=self.company,
+            default_payable_account=payable,
+        )
+        ProductAccountMapping.objects.create(
+            company=self.company,
+            product=self.product,
+            revenue_account=expense,
+            expense_account=expense,
+        )
+        order, _order_line = self.order_with_line(number="PO-GR-PAYMENT", quantity=Decimal("2"))
+        order.invoicing_policy = PurchaseOrder.InvoicingPolicy.RECEIVED
+        order.save(update_fields=["invoicing_policy", "updated_at"])
+        confirm_purchase_order(order, self.actor)
+        create_goods_receipts(order, self.actor)
+        receipt = GoodsReceipt.objects.get(order=order)
+        self.post_receipt(receipt)
+
+        billed_receipt = create_goods_receipt_vendor_bill(receipt, self.actor)
+        invoice = Invoice.objects.get(pk=billed_receipt._created_vendor_bill_id)
+        posted = post_invoice(invoice, self.actor)
+        payment_method = AccountPaymentMethod.objects.get(code="CASH-OUT-E2E")
+        paid = register_invoice_payment(
+            posted,
+            payment_amount=posted.total,
+            payment_date=posted.invoice_date,
+            payment_method=payment_method,
+            reference=receipt.number,
+            actor=self.actor,
+        )
+
+        invoice.refresh_from_db()
+        self.assertEqual(invoice.status, Invoice.Status.PAID)
+        self.assertEqual(invoice.paid_amount, invoice.total)
+        self.assertEqual(paid.status, AccountPayment.Status.RECONCILED)
+        self.assertEqual(paid.allocations.count(), 1)
+        self.assertEqual(paid.allocations.get().invoice_id, invoice.pk)
 
     def test_full_receipt_then_draft_bill_auto_closes_order(self):
         order, _order_line = self.order_with_line(

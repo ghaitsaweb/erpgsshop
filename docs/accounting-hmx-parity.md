@@ -65,10 +65,10 @@ This document tracks functional parity, not framework class-name parity. HMX use
 | Payroll configuration | Company journal/payable/bank defaults | MATCH | Final scenario verification |
 | Salary component mapping | Per-component account override | MATCH | Final scenario verification |
 | Payroll accrual/payment | Accounting event posting with component resolver | MATCH | Payslip smart-link presentation |
-| Inventory valuation | Automatic stock-move accounting | MATCH | Product/category precedence verification |
+| Inventory valuation | Automatic stock-move accounting with FIFO receipt-layer consumption, product/category account fallback, and idempotent Finance events | PARTIAL | HMX warehouse account resolver, immutable stock-fin ledger/checks, negative-stock COGS revaluation, and final warehouse-dimension reconciliation remain |
 | Landed cost | Dedicated document with equal/quantity/value allocation, approval, post, and reverse | MATCH | Final scenario verification |
 | Product usage | Usage type, accounting document, approval, cost center, post, and reverse | MATCH | Final scenario verification |
-| Stock count/block | Control documents, difference/block journal behavior, approval and reversal | MATCH | Final scenario verification |
+| Stock count/block | Stock Count freeze/validate, gain/loss account overrides, and immutable adjustment events | PARTIAL | HMX native cost-revaluation journal entries, approval/reversal parity, and stock-fin block linkage remain |
 | Transfer accounting | Paired transfer accounting document and audit journal | MATCH | Final scenario verification |
 | Inventory approval workflow | Waiting/approved/posted/reversed posting gate | MATCH | Final scenario verification |
 | Purchase accounting | Vendor document bridge and product account codes | MATCH | Partner-default presentation |
@@ -113,7 +113,7 @@ The source adapter registry is an extension contract, not evidence that a source
 | `core_expense_advance_accounting` | Disbursement, recognition, return, reimbursement, close/reverse | MATCH | Final scenario verification |
 | `core_hmx_hm3_accounting` | Pluggable outbound connector, HM3 multi-db session/OAuth1, customer/currency sync, invoice push, retry and status callback contract | MATCH | Endpoint credential/runtime verification |
 | `core_hr_accounting` | Payroll settings, component mapping, accrual/payment events | MATCH | Final scenario verification |
-| `core_inventory_accounting` | Valuation, landed cost, usage, count/block, transfer, approvals | MATCH | Final scenario verification |
+| `core_inventory_accounting` | Adapted valuation/FIFO layers, landed cost, usage, product/category Inventory account fallback, Stock Count gain/loss, transfer, and approval surfaces | PARTIAL | HMX `stock_fin_ledger` checks, negative-stock revaluation, native Stock Count revaluation JEs, and exact warehouse-dimension accounting remain |
 | `core_localization_accounting` | Discoverable country packs, profiles, templates, tax codes and audit | MATCH | Final scenario verification |
 | `core_localization_sales` | Sale-order localization header/lines, country-scoped tax selection, snapshots and balanced tax posting | MATCH | Final scenario verification |
 | `core_marketplace` | Provider-neutral order, receivable, fee, refund and wallet settlement adapter with idempotent post/reversal | MATCH | Final provider callback/scenario verification |

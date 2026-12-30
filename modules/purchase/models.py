@@ -52,6 +52,55 @@ def validate_purchase_document_attachment(value):
         raise ValidationError("Purchase attachments must contain a valid PDF, JPG, or PNG file.")
 
 
+def purchase_tax_components(instance, fallback_rate=Decimal("0")):
+    """Return a bounded, serializable HMX-style tax component list.
+
+    The legacy percentage field is deliberately retained as a fallback so old
+    documents and integrations continue to calculate identically after the
+    additive multi-tax relation is introduced.
+    """
+
+    rows = []
+    if getattr(instance, "pk", None):
+        manager = getattr(instance, "taxes", None)
+        if manager is not None:
+            rows = list(
+                manager.filter(active=True)
+                .order_by("pk")[:20]
+                .values("code", "name", "rate", "price_include")
+            )
+    if rows:
+        return rows
+    if fallback_rate:
+        return [
+            {
+                "code": "LEGACY",
+                "name": f"Tax {fallback_rate}%",
+                "rate": fallback_rate,
+                "price_include": False,
+            }
+        ]
+    return []
+
+
+def calculate_purchase_tax(base_amount, components):
+    """Calculate tax for at most 20 ordered components without per-row queries."""
+
+    tax = Decimal("0")
+    taxable = Decimal(base_amount or 0)
+    for component in components[:20]:
+        rate = Decimal(str(component.get("rate") or 0))
+        if not rate:
+            continue
+        if component.get("price_include"):
+            denominator = Decimal("1") + rate / Decimal("100")
+            tax += taxable - (taxable / denominator)
+            taxable = taxable / denominator
+        else:
+            tax += taxable * rate / Decimal("100")
+    return tax
+
+
 def purchase_document_attachment_upload_to(instance, filename):
     suffix = Path(filename).suffix.casefold()
     document_kind = "purchase-request" if instance.purchase_request_id else "purchase-order"
@@ -539,6 +588,13 @@ class PurchaseQuotation(TimeStampedModel):
     response_deadline = models.DateField(blank=True)
     expected_date = models.DateField(blank=True, null=True)
     currency = models.CharField(max_length=3, default="IDR")
+    global_discount_percent = models.DecimalField(
+        "Global Discount (%)",
+        max_digits=5,
+        decimal_places=2,
+        default=0,
+        validators=[MinValueValidator(0), MaxValueValidator(100)],
+    )
     quoted_amount = models.DecimalField(max_digits=18, decimal_places=2, default=0)
     status = models.CharField(
         max_length=32,
@@ -1102,6 +1158,13 @@ class BlanketOrder(PurchaseCostCenterStructuredFields, TimeStampedModel):
     cost_center = models.CharField(max_length=80, blank=True)
     date_start = models.DateField()
     date_end = models.DateField()
+    global_discount_percent = models.DecimalField(
+        "Global Discount (%)",
+        max_digits=5,
+        decimal_places=2,
+        default=0,
+        validators=[MinValueValidator(0), MaxValueValidator(100)],
+    )
     agreement_value = models.DecimalField(max_digits=18, decimal_places=2, default=0)
     untaxed_amount = models.DecimalField(max_digits=18, decimal_places=2, default=0, editable=False)
     tax_amount = models.DecimalField(max_digits=18, decimal_places=2, default=0, editable=False)
@@ -3197,6 +3260,41 @@ class PurchaseMilestoneTemplateLine(TimeStampedModel):
         return f"{self.template} - {self.milestone_name}"
 
 
+class PurchaseTax(TimeStampedModel):
+    """Company-scoped purchase tax definition used by the HMX tax relation.
+
+    ``tax_percent`` remains the backwards-compatible single-tax field on the
+    local line/provenance records.  New documents may attach several of these
+    definitions; the service layer serializes the ordered relation into the
+    immutable tax snapshot at approval/confirmation time.
+    """
+
+    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="purchase_taxes")
+    code = models.CharField(max_length=32)
+    name = models.CharField(max_length=120)
+    rate = models.DecimalField(
+        max_digits=7,
+        decimal_places=4,
+        validators=[MinValueValidator(0), MaxValueValidator(100)],
+    )
+    price_include = models.BooleanField(default=False)
+    active = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ["name", "pk"]
+        constraints = [
+            models.UniqueConstraint(fields=["company", "code"], name="unique_purchase_tax_code_per_company")
+        ]
+
+    def clean(self):
+        super().clean()
+        if self.code and self.code.strip() != self.code:
+            raise ValidationError({"code": "Tax code cannot have leading or trailing spaces."})
+
+    def __str__(self):
+        return f"{self.code} · {self.name} ({self.rate}%)"
+
+
 class PurchaseSetting(TimeStampedModel):
     class SequenceMode(models.TextChoices):
         AUTOMATIC = "auto", "Automatic"
@@ -3505,6 +3603,13 @@ class PurchaseOrderControl(PurchaseCostCenterStructuredFields, TimeStampedModel)
     confirmed_at = models.DateTimeField(blank=True, null=True, editable=False)
     revision_number = models.PositiveIntegerField(default=0)
     expiry_date = models.DateField(blank=True, null=True)
+    global_discount_percent = models.DecimalField(
+        "Global Discount (%)",
+        max_digits=5,
+        decimal_places=2,
+        default=0,
+        validators=[MinValueValidator(0), MaxValueValidator(100)],
+    )
     tax_percent = models.DecimalField(max_digits=5, decimal_places=2, default=0, validators=[MaxValueValidator(100)])
     discount_percent = models.DecimalField(max_digits=5, decimal_places=2, default=0, validators=[MaxValueValidator(100)])
     cost_center = models.CharField(max_length=80, blank=True)
@@ -3665,6 +3770,7 @@ class ProductBudget(TimeStampedModel):
     year = models.PositiveIntegerField(default=current_year)
     planned_amount = models.DecimalField(max_digits=18, decimal_places=2, default=0)
     reserved_amount = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+    committed_amount = models.DecimalField(max_digits=18, decimal_places=2, default=0)
     consumed_amount = models.DecimalField(max_digits=18, decimal_places=2, default=0)
     allow_overbudget = models.BooleanField(default=False)
     active = models.BooleanField(default=True)
@@ -3675,7 +3781,7 @@ class ProductBudget(TimeStampedModel):
 
     @property
     def available_amount(self):
-        return self.planned_amount - self.reserved_amount - self.consumed_amount
+        return self.planned_amount - self.reserved_amount - self.committed_amount - self.consumed_amount
 
     def __str__(self):
         return f"{self.product} ({self.year})"
@@ -3728,6 +3834,102 @@ class BudgetProductChangeRequest(TimeStampedModel):
 
     def __str__(self):
         return f"{self.budget} - {self.requested_amount}"
+
+
+class PurchaseBudgetReservation(TimeStampedModel):
+    """Purchase Request hold against one annual ProductBudget.
+
+    The row is an audit mirror of the reserved balance.  It is deliberately
+    owned by Purchase so a later PO can transfer only the amount it actually
+    consumes, leaving the remainder on the originating request.
+    """
+
+    class Status(models.TextChoices):
+        RESERVED = "reserved", "Reserved"
+        CONVERTED = "converted", "Converted to PO"
+        RELEASED = "released", "Released"
+
+    purchase_request = models.ForeignKey(
+        PurchaseRequest,
+        on_delete=models.CASCADE,
+        related_name="budget_reservations",
+    )
+    budget = models.ForeignKey(
+        ProductBudget,
+        on_delete=models.PROTECT,
+        related_name="purchase_request_reservations",
+    )
+    amount = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.RESERVED)
+    reserved_at = models.DateTimeField(default=timezone.now, editable=False)
+    released_at = models.DateTimeField(blank=True, null=True, editable=False)
+    release_reason = models.CharField(max_length=80, blank=True, editable=False)
+
+    class Meta:
+        ordering = ["purchase_request_id", "budget_id", "pk"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["purchase_request", "budget"],
+                name="unique_purchase_budget_reservation",
+            ),
+        ]
+        indexes = [
+            models.Index(fields=["purchase_request", "status"], name="purchase_budget_res_pr_status"),
+            models.Index(fields=["budget", "status"], name="pb_res_budget_status"),
+        ]
+
+    def __str__(self):
+        return f"{self.purchase_request} / {self.budget} / {self.amount}"
+
+
+class PurchaseBudgetCommitment(TimeStampedModel):
+    """Open or retained PO commitment against one ProductBudget."""
+
+    class Status(models.TextChoices):
+        OPEN = "open", "Open"
+        RELEASED = "released", "Released"
+        CLOSED = "closed", "Closed"
+
+    purchase_order = models.ForeignKey(
+        PurchaseOrder,
+        on_delete=models.CASCADE,
+        related_name="budget_commitments",
+    )
+    budget = models.ForeignKey(
+        ProductBudget,
+        on_delete=models.PROTECT,
+        related_name="purchase_order_commitments",
+    )
+    original_amount = models.DecimalField(max_digits=18, decimal_places=2, default=0, editable=False)
+    amount = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.OPEN)
+    source_request = models.ForeignKey(
+        PurchaseRequest,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="budget_commitments",
+        editable=False,
+    )
+    committed_at = models.DateTimeField(default=timezone.now, editable=False)
+    released_at = models.DateTimeField(blank=True, null=True, editable=False)
+    release_reason = models.CharField(max_length=80, blank=True, editable=False)
+
+    class Meta:
+        ordering = ["purchase_order_id", "budget_id", "pk"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["purchase_order", "budget"],
+                name="unique_purchase_budget_commitment",
+            ),
+        ]
+        indexes = [
+            models.Index(fields=["purchase_order", "status"], name="purchase_budget_com_po_status"),
+            models.Index(fields=["budget", "status"], name="pb_com_budget_status"),
+        ]
+
+    def __str__(self):
+        return f"{self.purchase_order} / {self.budget} / {self.amount}"
 
 
 class GoodsReceipt(TimeStampedModel):
@@ -3952,6 +4154,11 @@ class PurchaseQuotationLine(TimeStampedModel):
         validators=[MinValueValidator(0), MaxValueValidator(100)],
     )
     discount_percent = models.DecimalField(max_digits=5, decimal_places=2, default=0, validators=[MaxValueValidator(100)])
+    taxes = models.ManyToManyField(
+        "PurchaseTax",
+        blank=True,
+        related_name="quotation_lines",
+    )
     tax_snapshot = models.JSONField(default=dict, blank=True, editable=False)
     promised_date = models.DateField(blank=True, null=True)
     expiry_date = models.DateField(blank=True, null=True)
@@ -4001,7 +4208,10 @@ class PurchaseQuotationLine(TimeStampedModel):
     def tax_amount(self):
         if self.tax_snapshot:
             return Decimal(str(self.tax_snapshot.get("taxes_amount", "0")))
-        return self.untaxed_amount * self.tax_percent / Decimal("100")
+        return calculate_purchase_tax(
+            self.untaxed_amount,
+            purchase_tax_components(self, self.tax_percent),
+        )
 
     @property
     def total_amount(self):
@@ -4015,22 +4225,23 @@ class PurchaseQuotationLine(TimeStampedModel):
 
     def build_tax_snapshot(self):
         untaxed = self.untaxed_amount
-        tax = untaxed * self.tax_percent / Decimal("100")
+        components = purchase_tax_components(self, self.tax_percent)
+        tax = calculate_purchase_tax(untaxed, components)
         discount = (
             Decimal("0")
             if self.free_product
             else self.quantity * self.unit_price * self.discount_percent / Decimal("100")
         )
-        taxes = []
-        if self.tax_percent:
-            taxes.append(
-                {
-                    "name": f"Tax {self.tax_percent}%",
-                    "amount_type": "percent",
-                    "amount": str(self.tax_percent),
-                    "price_include": False,
-                }
-            )
+        taxes = [
+            {
+                "code": component.get("code", ""),
+                "name": component.get("name", "Tax"),
+                "amount_type": "percent",
+                "amount": str(component.get("rate", 0)),
+                "price_include": bool(component.get("price_include")),
+            }
+            for component in components
+        ]
         return {
             "taxes": taxes,
             "subtotal": str(untaxed + tax),
@@ -4097,6 +4308,14 @@ class PurchaseOrderLinePricingProvenance(PurchaseCostCenterStructuredFields, Tim
         related_name="purchase_order_pricing_provenance",
         blank=True,
         null=True,
+    )
+    purchase_request_line = models.ForeignKey(
+        PurchaseRequestLine,
+        on_delete=models.SET_NULL,
+        related_name="purchase_order_budget_provenance",
+        blank=True,
+        null=True,
+        editable=False,
     )
     blanket_order_line = models.ForeignKey(
         "BlanketOrderLine",
@@ -4171,6 +4390,11 @@ class PurchaseOrderLinePricingProvenance(PurchaseCostCenterStructuredFields, Tim
         validators=[MinValueValidator(0), MaxValueValidator(100)],
         editable=False,
     )
+    taxes = models.ManyToManyField(
+        "PurchaseTax",
+        blank=True,
+        related_name="purchase_order_lines",
+    )
     tax_snapshot = models.JSONField(default=dict, blank=True, editable=False)
 
     class Meta:
@@ -4191,7 +4415,10 @@ class PurchaseOrderLinePricingProvenance(PurchaseCostCenterStructuredFields, Tim
     def tax_amount(self):
         if self.tax_snapshot:
             return Decimal(str(self.tax_snapshot.get("taxes_amount", "0")))
-        return self.untaxed_amount * self.tax_percent / Decimal("100")
+        return calculate_purchase_tax(
+            self.untaxed_amount,
+            purchase_tax_components(self, self.tax_percent),
+        )
 
     @property
     def total_amount(self):
@@ -4201,7 +4428,8 @@ class PurchaseOrderLinePricingProvenance(PurchaseCostCenterStructuredFields, Tim
 
     def build_tax_snapshot(self):
         untaxed = self.untaxed_amount
-        tax = untaxed * self.tax_percent / Decimal("100")
+        components = purchase_tax_components(self, self.tax_percent)
+        tax = calculate_purchase_tax(untaxed, components)
         rental_multiplier = Decimal(self.total_rental_duration or 1) if self.is_rental else Decimal("1")
         discount = (
             Decimal("0")
@@ -4212,16 +4440,16 @@ class PurchaseOrderLinePricingProvenance(PurchaseCostCenterStructuredFields, Tim
             * self.discount_percent
             / Decimal("100")
         )
-        taxes = []
-        if self.tax_percent:
-            taxes.append(
-                {
-                    "name": f"Tax {self.tax_percent}%",
-                    "amount_type": "percent",
-                    "amount": str(self.tax_percent),
-                    "price_include": False,
-                }
-            )
+        taxes = [
+            {
+                "code": component.get("code", ""),
+                "name": component.get("name", "Tax"),
+                "amount_type": "percent",
+                "amount": str(component.get("rate", 0)),
+                "price_include": bool(component.get("price_include")),
+            }
+            for component in components
+        ]
         return {
             "taxes": taxes,
             "subtotal": str(untaxed + tax),
@@ -4727,6 +4955,11 @@ class BlanketOrderLine(PurchaseCostCenterStructuredFields, TimeStampedModel):
         default=0,
         validators=[MinValueValidator(0), MaxValueValidator(100)],
     )
+    taxes = models.ManyToManyField(
+        "PurchaseTax",
+        blank=True,
+        related_name="blanket_order_lines",
+    )
     tax_snapshot = models.JSONField(default=dict, blank=True, editable=False)
     minimum_release_quantity = models.DecimalField(max_digits=18, decimal_places=3, default=0)
     free_product = models.BooleanField(default=False, editable=False)
@@ -4780,7 +5013,10 @@ class BlanketOrderLine(PurchaseCostCenterStructuredFields, TimeStampedModel):
     def tax_amount(self):
         if self.tax_snapshot:
             return Decimal(str(self.tax_snapshot.get("taxes_amount", "0")))
-        return self.untaxed_amount * self.tax_percent / Decimal("100")
+        return calculate_purchase_tax(
+            self.untaxed_amount,
+            purchase_tax_components(self, self.tax_percent),
+        )
 
     @property
     def total_amount(self):
@@ -4794,17 +5030,18 @@ class BlanketOrderLine(PurchaseCostCenterStructuredFields, TimeStampedModel):
 
     def build_tax_snapshot(self):
         untaxed = self.untaxed_amount
-        tax = untaxed * self.tax_percent / Decimal("100")
-        taxes = []
-        if self.tax_percent:
-            taxes.append(
-                {
-                    "name": f"Tax {self.tax_percent}%",
-                    "amount_type": "percent",
-                    "amount": str(self.tax_percent),
-                    "price_include": False,
-                }
-            )
+        components = purchase_tax_components(self, self.tax_percent)
+        tax = calculate_purchase_tax(untaxed, components)
+        taxes = [
+            {
+                "code": component.get("code", ""),
+                "name": component.get("name", "Tax"),
+                "amount_type": "percent",
+                "amount": str(component.get("rate", 0)),
+                "price_include": bool(component.get("price_include")),
+            }
+            for component in components
+        ]
         return {
             "taxes": taxes,
             "subtotal": str(untaxed + tax),
@@ -5135,6 +5372,7 @@ class ProductBudgetMovement(TimeStampedModel):
         RESERVE = "reserve", "Reserve"
         RELEASE = "release", "Release"
         CONSUME = "consume", "Consume"
+        COMMIT = "commit", "Commit"
         REVERSE = "reverse", "Reverse Consume"
         ADJUST = "adjust", "Adjustment"
 
@@ -5144,7 +5382,13 @@ class ProductBudgetMovement(TimeStampedModel):
     movement_date = models.DateField(default=timezone.localdate)
     amount = models.DecimalField(max_digits=18, decimal_places=2, validators=[MinValueValidator(Decimal("0.01"))])
     status = models.CharField(max_length=16, choices=ApprovalStatus.choices, default=ApprovalStatus.DRAFT)
-    requested_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="purchase_budget_movements")
+    requested_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="purchase_budget_movements",
+        blank=True,
+        null=True,
+    )
     approved_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         on_delete=models.SET_NULL,

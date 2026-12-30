@@ -26,6 +26,7 @@ urlpatterns = [
     path("", include("modules.hr.urls")),
     path("", include("core.urls")),
     path("", include("modules.purchase.urls")),
+    path("", include("modules.inventory.urls")),
 ]
 
 for addon_urlconf in discover_urlconfs():

@@ -120,6 +120,60 @@
 
     <main class="main-content">
       <header class="topbar">
+        <div class="desktop-topbar-left">
+          <a class="desktop-app-launcher" href="{% url 'app_manager' %}" data-app-switcher-open aria-label="Switch application" title="Switch application">⇄</a>
+          {% if current_nav_app %}
+            <a class="desktop-app-brand" href="{{ current_nav_app.launch_url }}">
+              <span class="desktop-app-brand-mark app-tone-{{ current_nav_app|app_category_key }}">
+                <svg aria-hidden="true"><use href="{% static 'img/app-icons.svg' %}#icon-{{ current_nav_app|app_icon_key }}"></use></svg>
+              </span>
+              <strong>{{ current_nav_app.name }}</strong>
+            </a>
+          {% else %}
+            <a class="desktop-app-brand" href="{% url 'dashboard' %}"><strong>ERP GSSHOP</strong></a>
+          {% endif %}
+          <div class="desktop-menu-search" data-desktop-menu-search>
+            <label class="menu-search" for="desktop-menu-search-input">
+              <span aria-hidden="true">⌕</span>
+              <input id="desktop-menu-search-input" type="search" placeholder="Search menus..." autocomplete="off" aria-label="Search menus">
+            </label>
+            <div class="desktop-menu-search-results" id="desktop-menu-search-results" hidden>
+              <p class="nav-label">Search results</p>
+              {% for item in global_menu_items %}
+                <a class="global-menu-result" data-desktop-global-menu-item data-search="{{ item.search }}" href="{{ item.url }}">
+                  <span class="nav-icon">{{ item.label|slice:":1" }}</span>
+                  <span><strong>{{ item.label }}</strong><small>{{ item.app }} · {{ item.group }}{% if item.installed %} · Installed{% endif %}</small></span>
+                </a>
+              {% endfor %}
+              <p class="menu-empty" id="desktop-menu-search-empty" hidden>No matching menu.</p>
+            </div>
+          </div>
+          <nav class="desktop-primary-nav" aria-label="Application navigation">
+            {% for section in nav_sections %}
+              <details class="desktop-nav-menu" data-desktop-nav-menu data-desktop-nav-item data-desktop-nav-index="{{ forloop.counter }}">
+                <summary>{{ section.label }}{% if section.items %}<i aria-hidden="true">⌄</i>{% endif %}</summary>
+                {% if section.items %}
+                  <div class="desktop-nav-dropdown">
+                    {% include "apphub/_desktop_nav_menu_items.html" with menu_items=section.items only %}
+                  </div>
+                {% endif %}
+              </details>
+            {% endfor %}
+            <details class="desktop-nav-menu desktop-nav-more-menu" data-desktop-nav-menu data-desktop-nav-more hidden>
+              <summary>More<i aria-hidden="true">⌄</i></summary>
+              <div class="desktop-nav-dropdown desktop-nav-more-dropdown">
+                {% for section in nav_sections %}
+                  <details class="desktop-nav-more-section" data-desktop-nav-overflow-item="{{ forloop.counter }}" hidden>
+                    <summary>{{ section.label }}<i aria-hidden="true">›</i></summary>
+                    <div class="desktop-nav-more-items">
+                      {% include "apphub/_desktop_nav_menu_items.html" with menu_items=section.items only %}
+                    </div>
+                  </details>
+                {% endfor %}
+              </div>
+            </details>
+          </nav>
+        </div>
         <div class="topbar-primary">
           <button class="sidebar-toggle" type="button" data-sidebar-open aria-controls="shell-sidebar" aria-expanded="false" aria-label="Open navigation" title="Open navigation">
             <span aria-hidden="true">•••</span>
@@ -321,6 +375,9 @@
       const globalResults = document.getElementById('global-menu-results');
       const globalEmpty = document.getElementById('global-menu-search-empty');
       const menuEmpty = document.getElementById('menu-search-empty');
+      const desktopInput = document.getElementById('desktop-menu-search-input');
+      const desktopResults = document.getElementById('desktop-menu-search-results');
+      const desktopEmpty = document.getElementById('desktop-menu-search-empty');
       if (input) {
         input.addEventListener('input', () => {
           const query = input.value.trim().toLowerCase().replace(/\s+/g, ' ');
@@ -385,6 +442,29 @@
         });
       }
 
+      if (desktopInput) {
+        desktopInput.addEventListener('input', () => {
+          const query = desktopInput.value.trim().toLowerCase().replace(/\s+/g, ' ');
+          const terms = query.split(' ').filter(Boolean);
+          let matches = 0;
+          desktopResults.hidden = !query;
+          desktopResults.querySelectorAll('[data-desktop-global-menu-item]').forEach((item) => {
+            const haystack = (item.dataset.search || item.textContent).toLowerCase();
+            const visible = Boolean(query) && terms.every((term) => haystack.includes(term));
+            item.hidden = !visible;
+            if (visible) matches += 1;
+          });
+          desktopEmpty.hidden = !query || matches > 0;
+        });
+        desktopInput.addEventListener('keydown', (event) => {
+          if (event.key === 'Escape') {
+            desktopInput.value = '';
+            desktopInput.dispatchEvent(new Event('input'));
+            desktopInput.blur();
+          }
+        });
+      }
+
       const switcher = document.getElementById('application-switcher');
       const applicationSearch = document.getElementById('application-search-input');
       const applicationEmpty = document.getElementById('application-search-empty');
@@ -429,6 +509,7 @@
   <script src="{% static 'js/organization-form-scope.js' %}"></script>
   <script src="{% static 'js/relation-selector.js' %}"></script>
   <script src="{% static 'js/responsive-shell.js' %}"></script>
+  <script src="{% static 'js/desktop-navigation.js' %}"></script>
   <script src="{% static 'js/smart-actions.js' %}"></script>
   {% if can_use_developer_mode %}<script src="{% static 'js/developer-mode.js' %}"></script>{% endif %}
   {% block extra_js %}{% endblock %}

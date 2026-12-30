@@ -1,0 +1,20 @@
+{% for item in menu_items %}
+  {% if item.children %}
+    <details class="desktop-nav-nested" open>
+      <summary>{{ item.label }}<i aria-hidden="true">›</i></summary>
+      <div class="desktop-nav-nested-items">
+        {% include "apphub/_desktop_nav_menu_items.html" with menu_items=item.children only %}
+      </div>
+    </details>
+  {% elif item.name %}
+    <a class="desktop-nav-link" href="{% url item.name %}">{{ item.label }}</a>
+  {% elif item.app_slug %}
+    <a class="desktop-nav-link" href="{% url 'app_workspace' item.app_slug %}">{{ item.label }}</a>
+  {% elif item.entity %}
+    <a class="desktop-nav-link" href="{% url 'entity_list' item.entity %}">{{ item.label }}</a>
+  {% elif item.feature %}
+    <a class="desktop-nav-link" href="{% url item.feature_url_name item.feature %}">{{ item.label }}</a>
+  {% elif item.url %}
+    <a class="desktop-nav-link" href="{{ item.url }}">{{ item.label }}</a>
+  {% endif %}
+{% endfor %}

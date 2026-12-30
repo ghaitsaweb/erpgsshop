@@ -382,9 +382,14 @@ def snapshot_project_accounts(project_id):
 
 def procurement_budget_decision(resource, requested_quantity, unit_rate):
     requested = requested_quantity * unit_rate
-    available = max(resource.revised_cost - resource.utilised_budget, ZERO)
-    exposure = requested - available
-    ratio = (requested / resource.revised_cost * HUNDRED) if resource.revised_cost else HUNDRED
+    existing_exposure = (
+        resource.utilised_budget
+        + resource.procurement_reserved_amount
+        + resource.procurement_committed_amount
+    )
+    available = max(resource.revised_cost - existing_exposure, ZERO)
+    exposure = existing_exposure + requested - resource.revised_cost
+    ratio = ((existing_exposure + requested) / resource.revised_cost * HUNDRED) if resource.revised_cost else HUNDRED
     policy = resource.cost_sheet_item.cost_sheet
     if policy.procurement_validation_level == "block" and (exposure > 0 or ratio > policy.procurement_block_threshold):
         decision = "block"
@@ -392,7 +397,13 @@ def procurement_budget_decision(resource, requested_quantity, unit_rate):
         decision = "warn"
     else:
         decision = "allow"
-    snapshot = {"requested": str(requested), "available": str(available), "exposure": str(exposure), "ratio": str(ratio)}
+    snapshot = {
+        "requested": str(requested),
+        "existing_exposure": str(existing_exposure),
+        "available": str(available),
+        "exposure": str(exposure),
+        "ratio": str(ratio),
+    }
     digest = hashlib.sha256(json.dumps(snapshot, sort_keys=True).encode()).hexdigest()
     return decision, snapshot, digest
 
@@ -680,26 +691,9 @@ def create_claim_invoice(claim_id):
 
 @transaction.atomic
 def create_purchase_request_from_demand(demand_id, user):
-    demand = ConstructionMaterialDemand.objects.select_for_update().select_related("project__company").get(pk=demand_id)
-    lines = list(demand.lines.select_related("product"))
-    if not lines:
-        raise ValidationError("Add at least one material demand line.")
-    request, created = PurchaseRequest.objects.get_or_create(
-        company=demand.project.company, number=f"CST-PR-{demand.pk}",
-        defaults={
-            "requestor": user, "request_date": demand.request_date, "required_date": demand.required_date,
-            "justification": f"Construction material demand {demand.number}", "notes": demand.notes,
-        },
-    )
-    if created:
-        PurchaseRequestLine.objects.bulk_create([
-            PurchaseRequestLine(
-                request=request, product=line.product, description=line.description or line.product.name,
-                quantity=line.requested_quantity, estimated_unit_price=line.product.purchase_price,
-            )
-            for line in lines
-        ])
-    return request
+    from .procurement import create_construction_purchase_request
+
+    return create_construction_purchase_request(demand_id, user)
 
 
 def _normalise_boq_rows(raw_rows):

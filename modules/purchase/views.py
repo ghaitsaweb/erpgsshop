@@ -63,6 +63,9 @@ from .services import (
     create_purchase_request_tender,
     create_purchase_tender_rfqs,
     duplicate_purchase_order_template,
+    auto_route_purchase_orders,
+    auto_route_purchase_quotations,
+    auto_route_purchase_requests,
     purchase_tender_rfq_candidates,
     save_tender_award_allocations,
     send_purchase_quotation_email,
@@ -254,6 +257,145 @@ def purchase_tender_onchange(request):
             }
         }
     )
+
+
+@login_required
+@require_GET
+def purchase_document_onchange(request):
+    """Return bounded product/template defaults for Purchase document forms.
+
+    This endpoint is deliberately read-only.  It mirrors HMX edit-time
+    onchange behavior while keeping the final validation and persistence in
+    the normal Purchase form transaction.
+    """
+
+    entity = request.GET.get("entity", "").strip()
+    if entity not in {"purchase-requests", "purchase-quotations", "purchases", "blanket-orders"}:
+        return JsonResponse({"detail": "Unsupported Purchase document."}, status=400)
+    if not can_purchase_entity_action(request.user, entity, "change"):
+        return JsonResponse({"detail": "You do not have permission to edit this Purchase document."}, status=403)
+    template_id = request.GET.get("order_template_id", "").strip()
+    product_id = request.GET.get("product_id", "").strip()
+    company_id = request.GET.get("company_id", "").strip()
+    if bool(template_id) == bool(product_id):
+        return JsonResponse({"detail": "Select one Purchase onchange source."}, status=400)
+
+    if template_id:
+        if not template_id.isdigit():
+            return JsonResponse({"detail": "Order Template is invalid."}, status=400)
+        template = get_object_or_404(
+            scope_purchase_queryset(
+                request.user,
+                "purchase-order-templates",
+                PurchaseOrderTemplate.objects.select_related("order_type", "vendor").filter(active=True),
+            ),
+            pk=int(template_id),
+        )
+        if company_id.isdigit() and template.company_id != int(company_id):
+            return JsonResponse({"detail": "Order Template must belong to the document company."}, status=400)
+        lines = list(
+            PurchaseOrderTemplateLine.objects.filter(order_template_id=template.pk)
+            .select_related("product")
+            .order_by("sequence", "pk")[: MAX_PURCHASE_DOCUMENT_LINES + 1]
+        )
+        if len(lines) > MAX_PURCHASE_DOCUMENT_LINES:
+            return JsonResponse({"detail": f"Order Template exceeds {MAX_PURCHASE_DOCUMENT_LINES} lines."}, status=400)
+        return JsonResponse(
+            {
+                "order_type_id": template.order_type_id,
+                "vendor_id": template.vendor_id,
+                "payment_terms": template.payment_terms,
+                "delivery_terms": template.delivery_terms,
+                "legal_terms": template.legal_terms,
+                "lines": [
+                    {
+                        "product_id": line.product_id,
+                        "description": line.description or line.product.name,
+                        "quantity": str(line.quantity),
+                        "unit_price": str(line.price),
+                        "target_unit_price": str(line.price),
+                        "agreed_quantity": str(line.quantity),
+                    }
+                    for line in lines
+                ],
+            }
+        )
+
+    if not product_id.isdigit():
+        return JsonResponse({"detail": "Product is invalid."}, status=400)
+    from core.models import Product
+
+    product = get_object_or_404(
+        scope_purchase_queryset(request.user, entity, Product.objects.filter(active=True)),
+        pk=int(product_id),
+    )
+    if company_id.isdigit() and product.company_id != int(company_id):
+        return JsonResponse({"detail": "Product must belong to the document company."}, status=400)
+    return JsonResponse(
+        {
+            "product": {
+                "id": product.pk,
+                "description": product.name,
+                "unit": product.unit,
+                "unit_price": str(product.purchase_price),
+                "target_unit_price": str(product.purchase_price),
+            }
+        }
+    )
+
+
+@login_required
+@require_POST
+def purchase_team_bulk_route(request, entity):
+    """HMX-style list action for bounded PR/RFQ/PO team assignment."""
+    mapping = {
+        "purchase-requests": (PurchaseRequest, auto_route_purchase_requests),
+        "purchase-quotations": (PurchaseQuotation, auto_route_purchase_quotations),
+        "purchases": (PurchaseOrder, auto_route_purchase_orders),
+    }
+    config = mapping.get(entity)
+    if config is None or not can_purchase_entity_action(request.user, entity, "change"):
+        messages.error(request, "You do not have permission to assign Purchase Teams.")
+        return redirect("entity_list", entity=entity)
+    try:
+        selected_ids = []
+        seen = set()
+        for raw_id in request.POST.getlist("selected_ids"):
+            if not str(raw_id).isdigit() or int(raw_id) <= 0:
+                raise ValidationError("The selected record list is invalid.")
+            value = int(raw_id)
+            if value not in seen:
+                selected_ids.append(value)
+                seen.add(value)
+        if not selected_ids:
+            raise ValidationError("Select at least one Purchase document first.")
+        if len(selected_ids) > 500:
+            raise ValidationError("Select no more than 500 Purchase documents at a time.")
+        model, route = config
+        scoped_ids = set(
+            scope_purchase_queryset(request.user, entity, model.objects.filter(pk__in=selected_ids))
+            .values_list("pk", flat=True)
+        )
+        if scoped_ids != set(selected_ids):
+            raise ValidationError("The selection changed or is outside your access scope.")
+        changed = route(model.objects.filter(pk__in=selected_ids).order_by("pk"), request.user)
+    except ValidationError as exc:
+        messages.error(request, " ".join(exc.messages))
+    else:
+        messages.success(request, "Purchase Team routing completed." if changed else "No unassigned document matched an active Purchase Team.")
+    return redirect(request.POST.get("next") or reverse("entity_list", kwargs={"entity": entity}))
+
+
+def purchase_requests_team_bulk_route(request):
+    return purchase_team_bulk_route(request, "purchase-requests")
+
+
+def purchase_quotations_team_bulk_route(request):
+    return purchase_team_bulk_route(request, "purchase-quotations")
+
+
+def purchases_team_bulk_route(request):
+    return purchase_team_bulk_route(request, "purchases")
 
 
 def _purchase_analysis_response(request, *, entity, builder):

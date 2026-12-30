@@ -5,6 +5,10 @@ from django.forms import BaseInlineFormSet
 from core.forms import StyledModelForm
 
 from .models import (
+    InventoryCostLayer,
+    InventoryLandedCost,
+    InventoryLandedCostAllocation,
+    InventoryLandedCostLine,
     InventoryLocation,
     InventoryLotSerial,
     InventoryPackage,
@@ -14,10 +18,17 @@ from .models import (
     InventoryPickingLine,
     InventoryProofOfDelivery,
     InventoryReorderRule,
+    InventoryPutawayRule,
+    InventoryRouteRule,
     InventoryReservation,
+    InventoryRouteExecution,
+    InventoryRouteStep,
     InventoryStockBalance,
     InventoryStockCount,
     InventoryStockCountLine,
+    InventoryTransfer,
+    InventoryTransferLine,
+    InventoryVendorReceipt,
 )
 
 
@@ -97,6 +108,115 @@ class InventoryReorderRuleForm(StyledModelForm):
         ]
 
 
+class InventoryTransferForm(StyledModelForm):
+    class Meta:
+        model = InventoryTransfer
+        fields = [
+            "company",
+            "branch",
+            "reference",
+            "source_warehouse",
+            "destination_warehouse",
+            "transfer_date",
+            "notes",
+        ]
+        widgets = {
+            "transfer_date": forms.DateInput(attrs={"type": "date"}),
+        }
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields["reference"].required = False
+        if self.instance.pk and self.instance.status != InventoryTransfer.Status.DRAFT:
+            for field in self.fields.values():
+                field.disabled = True
+
+
+class InventoryTransferLineForm(StyledModelForm):
+    class Meta:
+        model = InventoryTransferLine
+        fields = [
+            "transfer",
+            "product",
+            "quantity",
+            "source_location",
+            "destination_location",
+            "lot",
+            "ownership_type",
+            "owner_vendor",
+        ]
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        transfer = getattr(self.instance, "transfer", None)
+        if self.instance.pk or (transfer and transfer.status != InventoryTransfer.Status.DRAFT):
+            for field_name in (
+                "transfer",
+                "product",
+                "quantity",
+                "source_location",
+                "destination_location",
+                "lot",
+                "ownership_type",
+                "owner_vendor",
+            ):
+                self.fields[field_name].disabled = True
+
+
+class InventoryTransferLineFormSet(BaseInlineFormSet):
+    MAX_LINES = 250
+
+    def clean(self):
+        super().clean()
+        if any(self.errors):
+            return
+        active_forms = [
+            form
+            for form in self.forms
+            if form.cleaned_data and not form.cleaned_data.get("DELETE")
+        ]
+        if len(active_forms) > self.MAX_LINES:
+            raise forms.ValidationError(
+                f"An Inventory Transfer supports at most {self.MAX_LINES} lines."
+            )
+        if self.instance.status != InventoryTransfer.Status.DRAFT and any(
+            form.cleaned_data.get("DELETE")
+            for form in self.forms
+            if form.cleaned_data
+        ):
+            raise forms.ValidationError("Only Draft Inventory Transfer lines can be deleted.")
+
+
+class InventoryPutawayRuleForm(StyledModelForm):
+    class Meta:
+        model = InventoryPutawayRule
+        fields = [
+            "company",
+            "warehouse",
+            "product",
+            "destination_location",
+            "priority",
+            "active",
+        ]
+
+
+class InventoryRouteRuleForm(StyledModelForm):
+    class Meta:
+        model = InventoryRouteRule
+        fields = [
+            "company",
+            "warehouse",
+            "code",
+            "name",
+            "route_type",
+            "source_location",
+            "destination_location",
+            "intermediate_location",
+            "sequence",
+            "active",
+        ]
+
+
 class InventoryReservationForm(StyledModelForm):
     class Meta:
         model = InventoryReservation
@@ -107,6 +227,8 @@ class InventoryReservationForm(StyledModelForm):
             "product",
             "location",
             "lot",
+            "ownership_type",
+            "owner_vendor",
             "requested_quantity",
             "allow_partial",
             "notes",
@@ -461,3 +583,53 @@ class InventoryStockCountLineForm(StyledModelForm):
             instance.save()
             self.save_m2m()
         return instance
+
+
+class InventoryLandedCostForm(StyledModelForm):
+    class Meta:
+        model = InventoryLandedCost
+        fields = [
+            "company", "warehouse", "reference", "cost_date", "allocation_method",
+            "total_amount", "approval_status", "notes",
+        ]
+        widgets = {"cost_date": forms.DateInput(attrs={"type": "date"})}
+
+
+class InventoryLandedCostLineForm(StyledModelForm):
+    class Meta:
+        model = InventoryLandedCostLine
+        fields = ["landed_cost", "description", "amount", "expense_account", "sequence"]
+
+
+class InventoryLandedCostAllocationForm(StyledModelForm):
+    class Meta:
+        model = InventoryLandedCostAllocation
+        fields = ["landed_cost", "stock_move", "cost_layer", "quantity", "allocated_amount"]
+
+
+class InventoryRouteExecutionForm(StyledModelForm):
+    class Meta:
+        model = InventoryRouteExecution
+        fields = [
+            "company", "branch", "warehouse", "route_rule", "reference", "product",
+            "lot", "quantity", "approval_status", "notes",
+        ]
+
+
+class InventoryRouteStepForm(StyledModelForm):
+    class Meta:
+        model = InventoryRouteStep
+        fields = [
+            "execution", "sequence", "step_type", "source_location",
+            "destination_location", "status",
+        ]
+
+
+class InventoryVendorReceiptForm(StyledModelForm):
+    class Meta:
+        model = InventoryVendorReceipt
+        fields = [
+            "company", "warehouse", "vendor", "product", "location", "lot",
+            "reference", "receipt_date", "quantity", "unit_cost", "notes",
+        ]
+        widgets = {"receipt_date": forms.DateInput(attrs={"type": "date"})}

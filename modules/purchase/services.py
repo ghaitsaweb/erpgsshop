@@ -24,6 +24,11 @@ from core.models import Contact, Invoice, InvoiceLine, Product, PurchaseOrder, P
 from modules.inventory.services import apply_stock_moves_to_balances
 
 from .access import PURCHASE_MANAGER
+from .budget import (
+    close_purchase_order_budget,
+    commit_purchase_order_budget,
+    release_purchase_order_budget,
+)
 from .models import (
     ApprovalStatus,
     AwardStrategy,
@@ -592,6 +597,51 @@ def auto_route_purchase_orders(documents, actor=None):
     return bool(new_controls or updated_controls)
 
 
+@transaction.atomic
+def auto_route_purchase_quotations(documents, actor=None):
+    """Assign Purchase Teams to a bounded RFQ selection, newest-first."""
+    del actor
+    ids = _bounded_routing_ids(documents, label="Purchase Quotation")
+    if not ids:
+        return False
+    quotations = list(
+        PurchaseQuotation.objects.select_for_update(of=("self",))
+        .select_related("order_type", "team", "vendor__purchase_vendor_profile__category")
+        .prefetch_related(
+            Prefetch("order_type__product_categories", to_attr="_routing_product_categories")
+        )
+        .filter(pk__in=ids)
+    )
+    if len(quotations) != len(ids):
+        raise ValidationError("One or more Purchase Quotations no longer exist.")
+    by_id = {record.pk: record for record in quotations}
+    ordered = [by_id[record_id] for record_id in ids]
+    team_configs = _routing_teams({record.company_id for record in ordered})
+    assigned_team_ids = {record.team_id for record in ordered if record.team_id}
+    changed = []
+    now = timezone.now()
+    for record in ordered:
+        if record.team_id:
+            continue
+        profile = getattr(record.vendor, "purchase_vendor_profile", None)
+        team = _next_routing_team(
+            team_configs,
+            company_id=record.company_id,
+            assigned_team_ids=assigned_team_ids,
+            order_type=record.order_type,
+            vendor_category_id=profile.category_id if profile else None,
+        )
+        if team is None:
+            continue
+        record.team_id = team.pk
+        record.updated_at = now
+        assigned_team_ids.add(team.pk)
+        changed.append(record)
+    if changed:
+        PurchaseQuotation.objects.bulk_update(changed, ["team", "updated_at"], batch_size=500)
+    return bool(changed)
+
+
 def auto_route_purchase_request_action(instance, actor):
     instance._auto_routed = auto_route_purchase_requests(instance, actor)
     instance.refresh_from_db()
@@ -600,6 +650,12 @@ def auto_route_purchase_request_action(instance, actor):
 
 def auto_route_purchase_order_action(instance, actor):
     instance._auto_routed = auto_route_purchase_orders(instance, actor)
+    instance.refresh_from_db()
+    return instance
+
+
+def auto_route_purchase_quotation_action(instance, actor):
+    instance._auto_routed = auto_route_purchase_quotations(instance, actor)
     instance.refresh_from_db()
     return instance
 
@@ -1137,7 +1193,6 @@ def _advance_request_line_status(line):
 
 def purchase_request_before_workflow(*, instance, action, actor):
     """Mirror HMX line-level state changes around the generic PR approval shell."""
-    del actor
     line_queryset = PurchaseRequestLine.objects.filter(request_id=instance.pk)
     line_rows = _require_bounded(
         list(
@@ -1192,6 +1247,9 @@ def purchase_request_before_workflow(*, instance, action, actor):
             updated_at=now,
         )
     elif action == "reset":
+        from .budget import release_purchase_request_budget
+
+        release_purchase_request_budget(instance, actor, reason="reset")
         line_queryset.update(
             line_status=PurchaseRequestLine.Status.DRAFT,
             approved_quantity=ZERO,
@@ -1203,9 +1261,15 @@ def purchase_request_before_workflow(*, instance, action, actor):
             updated_at=now,
         )
     elif action == "close":
+        from .budget import release_purchase_request_budget
+
+        release_purchase_request_budget(instance, actor, reason="closed")
         line_queryset.exclude(
             line_status__in=[PurchaseRequestLine.Status.REJECTED, PurchaseRequestLine.Status.EXPIRED]
         ).update(line_status=PurchaseRequestLine.Status.CLOSED, updated_at=now)
+    from modules.construction.procurement import sync_construction_purchase_request_allocations
+
+    sync_construction_purchase_request_allocations(instance)
 
 
 def register_purchase_workflow_hooks():
@@ -1333,6 +1397,12 @@ def approve_purchase_request_lines(purchase_request, *, decisions, actor=None, r
         ],
         batch_size=500,
     )
+    # Add-ons may validate the persisted line decisions before the approval
+    # transaction is committed. The dedicated action key avoids re-running the
+    # core Purchase line-state hook, which would overwrite partial approvals.
+    from modules.apphub.workflow_hooks import run_before_workflow_hooks
+
+    run_before_workflow_hooks(locked, "stock-check-approve", actor)
     locked.refresh_from_db(fields=["status", "updated_at"])
     locked._approval_advanced = not outcome.completed
     locked._approval_instance_id = outcome.instance.pk
@@ -4711,6 +4781,13 @@ def _apply_blanket_totals(blanket, lines, *, save=True):
     """Apply HMX-style untaxed/tax/total amounts from an already bounded line set."""
     untaxed = sum((line.untaxed_amount for line in lines), ZERO)
     tax = sum((line.tax_amount for line in lines), ZERO)
+    global_discount = max(
+        min(Decimal(str(blanket.global_discount_percent or 0)), HUNDRED),
+        ZERO,
+    )
+    factor = Decimal("1") - global_discount / HUNDRED
+    untaxed = (untaxed * factor).quantize(Decimal("0.01"))
+    tax = (tax * factor).quantize(Decimal("0.01"))
     blanket.agreement_value = untaxed
     blanket.untaxed_amount = untaxed
     blanket.tax_amount = tax
@@ -6964,6 +7041,7 @@ def transition_direct_purchase(direct_purchase, action, actor=None):
         [
             PurchaseOrderLinePricingProvenance(
                 order_line=order_line,
+                purchase_request_line_id=direct_line.request_line_id,
                 price_source=PurchaseQuotationLine.PriceSource.MANUAL,
                 price_source_note=f"Direct Purchase {locked.number}",
                 **assignment_kwargs(
@@ -8266,6 +8344,7 @@ def _generate_tender_purchase_orders(locked, winning_bids, allocations, tender_l
         [
             PurchaseOrderLinePricingProvenance(
                 order_line=order_line,
+                purchase_request_line_id=tender_source_by_order_line_object[id(order_line)].request_line_id,
                 price_source=PurchaseQuotationLine.PriceSource.MANUAL,
                 price_source_note=f"Tender {locked.number} award",
                 **assignment_kwargs(
@@ -8751,6 +8830,7 @@ def transition_purchase_quotation(quotation, action, actor=None):
                 "blanket_order_line",
                 "blanket_order_line__blanket_order",
             )
+            .prefetch_related("taxes")
             .order_by("pk")[: MAX_PURCHASE_DOCUMENT_LINES + 1]
         ),
         limit=MAX_PURCHASE_DOCUMENT_LINES,
@@ -8793,7 +8873,14 @@ def transition_purchase_quotation(quotation, action, actor=None):
             ["tax_snapshot", "updated_at"],
             batch_size=500,
         )
-    locked.quoted_amount = sum((line.total_amount for line in quote_lines), ZERO)
+    gross_quote_amount = sum((line.total_amount for line in quote_lines), ZERO)
+    global_discount = max(
+        min(Decimal(str(locked.global_discount_percent or 0)), HUNDRED),
+        ZERO,
+    )
+    locked.quoted_amount = (
+        gross_quote_amount * (Decimal("1") - global_discount / HUNDRED)
+    ).quantize(Decimal("0.01"))
 
     number = (
         allocate_purchase_document_number(
@@ -8843,36 +8930,52 @@ def transition_purchase_quotation(quotation, action, actor=None):
         quote_line.pk: order_line
         for quote_line, order_line in zip(quote_lines, order_lines)
     }
-    PurchaseOrderLinePricingProvenance.objects.bulk_create(
-        [
-            PurchaseOrderLinePricingProvenance(
-                order_line=order_line_by_quote_line_id[line.pk],
-                quotation_line=line,
-                blanket_order_line_id=line.blanket_order_line_id,
-                free_product=line.free_product,
-                free_product_source_order_line=(
-                    order_line_by_quote_line_id.get(line.free_product_source_line_id)
-                    if line.free_product_source_line_id
-                    else None
-                ),
-                price_source=line.price_source,
-                applied_pricelist_id=line.applied_pricelist_id,
-                applied_pricelist_tier_id=line.applied_pricelist_tier_id,
-                price_source_note=line.price_source_note,
-                discount_formula=line.discount_formula,
-                tax_percent=line.tax_percent,
-                discount_percent=line.discount_percent,
-                expected_date=line.promised_date or locked.expected_date,
-                expiry_date=line.expiry_date or locked.response_deadline,
-                **assignment_kwargs(
-                    line.request_line or line.blanket_order_line,
-                    parent=locked.request or locked.blanket_order,
-                ),
-            )
-            for line in quote_lines
-        ],
+    provenance_rows = [
+        PurchaseOrderLinePricingProvenance(
+            order_line=order_line_by_quote_line_id[line.pk],
+            quotation_line=line,
+            purchase_request_line_id=(
+                line.request_line_id
+                or getattr(line.blanket_order_line, "request_line_id", None)
+            ),
+            blanket_order_line_id=line.blanket_order_line_id,
+            free_product=line.free_product,
+            free_product_source_order_line=(
+                order_line_by_quote_line_id.get(line.free_product_source_line_id)
+                if line.free_product_source_line_id
+                else None
+            ),
+            price_source=line.price_source,
+            applied_pricelist_id=line.applied_pricelist_id,
+            applied_pricelist_tier_id=line.applied_pricelist_tier_id,
+            price_source_note=line.price_source_note,
+            discount_formula=line.discount_formula,
+            tax_percent=line.tax_percent,
+            discount_percent=line.discount_percent,
+            expected_date=line.promised_date or locked.expected_date,
+            expiry_date=line.expiry_date or locked.response_deadline,
+            **assignment_kwargs(
+                line.request_line or line.blanket_order_line,
+                parent=locked.request or locked.blanket_order,
+            ),
+        )
+        for line in quote_lines
+    ]
+    created_provenance = PurchaseOrderLinePricingProvenance.objects.bulk_create(
+        provenance_rows,
         batch_size=500,
     )
+    tax_through = PurchaseOrderLinePricingProvenance.taxes.through
+    tax_links = [
+        tax_through(
+            purchaseorderlinepricingprovenance_id=provenance.pk,
+            purchasetax_id=tax.pk,
+        )
+        for provenance, quote_line in zip(created_provenance, quote_lines)
+        for tax in list(quote_line.taxes.all())[:20]
+    ]
+    if tax_links:
+        tax_through.objects.bulk_create(tax_links, batch_size=500, ignore_conflicts=True)
     PurchaseOrderControl.objects.create(
         order=order,
         quotation=locked,
@@ -8880,12 +8983,14 @@ def transition_purchase_quotation(quotation, action, actor=None):
         order_template_id=locked.order_template_id,
         expiry_date=locked.response_deadline,
         expected_date=locked.expected_date,
+        global_discount_percent=locked.global_discount_percent,
         **assignment_kwargs(locked.request or locked.blanket_order),
     )
     snapshot_purchase_order_commercial_defaults(
         order,
         template_override=bool(locked.order_template_id),
     )
+    recalculate_purchase_order_total(order)
     for line_id, quantity in quantities_by_request_line.items():
         request_line = request_lines[line_id]
         request_line.ordered_quantity += quantity
@@ -8934,6 +9039,12 @@ def recalculate_purchase_order_total(order):
         ),
         ZERO,
     )
+    control = PurchaseOrderControl.objects.filter(order_id=order.pk).only("global_discount_percent").first()
+    global_discount = max(
+        min(Decimal(str(getattr(control, "global_discount_percent", 0) or 0)), HUNDRED),
+        ZERO,
+    )
+    total = (total * (Decimal("1") - global_discount / HUNDRED)).quantize(Decimal("0.01"))
     PurchaseOrder.objects.filter(pk=order.pk).update(total=total, updated_at=timezone.now())
     order.total = total
     return order
@@ -8950,6 +9061,11 @@ def recalculate_purchase_quotation_total(quotation):
         label="RFQ",
     )
     total = sum((line.total_amount for line in lines), ZERO)
+    global_discount = max(
+        min(Decimal(str(quotation.global_discount_percent or 0)), HUNDRED),
+        ZERO,
+    )
+    total = (total * (Decimal("1") - global_discount / HUNDRED)).quantize(Decimal("0.01"))
     PurchaseQuotation.objects.filter(pk=quotation.pk).update(
         quoted_amount=total,
         updated_at=timezone.now(),
@@ -9980,6 +10096,31 @@ def create_purchase_vendor_bill(order, actor=None):
     return locked
 
 
+@transaction.atomic
+def create_goods_receipt_vendor_bill(receipt, actor=None):
+    """Create the Purchase-owned vendor bill after a Goods Receipt is posted.
+
+    HMX keeps the receipt/inventory event in the receiving flow and hands the
+    payable document to Accounting through Purchase. Reuse the existing PO
+    billing service so invoice posting, three-way match, and payment all
+    remain in the single Finance workflow.
+    """
+    locked = (
+        GoodsReceipt.objects.select_for_update()
+        .select_related("order")
+        .get(pk=_pk(receipt))
+    )
+    if locked.status != GoodsReceipt.Status.RECEIVED:
+        raise ValidationError("A vendor bill can only be created from a received goods receipt.")
+    if locked.order.invoicing_policy != PurchaseOrder.InvoicingPolicy.RECEIVED:
+        raise ValidationError(
+            "Set the Purchase Order invoicing policy to Received quantities before creating a bill from a Goods Receipt."
+        )
+    billed_order = create_purchase_vendor_bill(locked.order, actor)
+    locked._created_vendor_bill_id = billed_order._created_vendor_bill_id
+    return locked
+
+
 def _receiving_totals(lines):
     stock_lines = [line for line in lines if _stockable(line)]
     ordered = sum((line.quantity for line in stock_lines), ZERO)
@@ -10399,6 +10540,10 @@ def confirm_purchase_order(order, actor=None):
             ["tax_snapshot", "updated_at"],
             batch_size=500,
         )
+    commit_purchase_order_budget(locked, lines, actor)
+    from modules.construction.procurement import sync_construction_purchase_order_allocations
+
+    sync_construction_purchase_order_allocations(locked)
     _sync_service_work_orders_locked(locked, lines, activate=True)
     auto_route_purchase_orders(locked, actor)
     control = PurchaseOrderControl.objects.select_for_update().filter(order_id=locked.pk).first()
@@ -10544,6 +10689,10 @@ def receive_goods_receipt(receipt, actor):
         order_line.updated_at = now
         changed_order_lines.append(order_line)
     PurchaseOrderLine.objects.bulk_update(changed_order_lines, ["received_quantity", "updated_at"])
+
+    from modules.construction.procurement import sync_construction_purchase_order_allocations
+
+    sync_construction_purchase_order_allocations(locked.order)
 
     locked.status = GoodsReceipt.Status.RECEIVED
     locked.save(update_fields=["status", "updated_at"])
@@ -10789,8 +10938,12 @@ def close_purchase_order(order, actor=None):
             raise ValidationError("Post or cancel every Purchase down-payment and settlement bill before closing.")
         if _posted_purchase_downpayment_balance(billing_plan_id) > 0:
             raise ValidationError("Settle the posted Purchase down payment before closing the Purchase Order.")
+    close_purchase_order_budget(locked, actor)
     locked.status = PurchaseOrder.Status.CLOSED
     locked.save(update_fields=["status", "updated_at"])
+    from modules.construction.procurement import sync_construction_purchase_order_allocations
+
+    sync_construction_purchase_order_allocations(locked)
     return locked
 
 
@@ -10938,6 +11091,10 @@ def cancel_purchase_order(order, actor, *, acknowledge_received_return=False):
         _recompute_request_rfq_progress(
             [line_id for line_id in request_line_ids if line_id]
         )
+    release_purchase_order_budget(locked, actor, reason="cancelled")
+    from modules.construction.procurement import sync_construction_purchase_order_allocations
+
+    sync_construction_purchase_order_allocations(locked)
     sync_purchase_three_way_match({locked.pk})
     return locked
 
@@ -10967,6 +11124,7 @@ def handle_purchase_document_action(
         handlers = {
             "inspect": inspect_goods_receipt,
             "receive": receive_goods_receipt,
+            "create-bill": create_goods_receipt_vendor_bill,
             "reject": reject_goods_receipt,
             "cancel": cancel_goods_receipt,
         }

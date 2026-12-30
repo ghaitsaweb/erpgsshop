@@ -1,0 +1,37 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="panel" style="max-width:860px;margin:auto">
+  <div class="panel-head">
+    <div><p class="eyebrow">Physical count</p><h2>Barcode Scanner · {{ stock_count.name }}</h2></div>
+    <span class="status-pill">{{ stock_count.get_status_display }}</span>
+  </div>
+  <p>Scan a stockable product barcode to add or increment its counting line. Scanning is available only while the Stock Count is In Progress.</p>
+  {% if error %}<p class="form-error">{{ error }}</p>{% endif %}
+  {% if stock_count.status == "in_progress" %}
+  <form method="post" class="stacked-form" data-stock-count-scanner-form>
+    {% csrf_token %}
+    <label for="stock-count-barcode">Product barcode</label>
+    <div style="display:flex;gap:.5rem">
+      <input id="stock-count-barcode" class="form-control" name="barcode" autofocus autocomplete="off" inputmode="numeric" required data-stock-count-barcode>
+      <input class="form-control" name="qty" value="1" type="number" min="0.001" step="0.001" style="max-width:140px" aria-label="Quantity">
+      <button class="btn btn-primary" type="submit">Add scan</button>
+    </div>
+  </form>
+  {% else %}
+  <p class="notice">This Stock Count is not open for scanning.</p>
+  {% endif %}
+  {% if result %}<p class="notice notice-success">Imported {{ result|length }} product scan group(s).</p>{% endif %}
+  <div class="table-wrap" style="margin-top:1rem">
+    <table>
+      <thead><tr><th>Product</th><th>Location</th><th>System Qty</th><th>Counted Qty</th><th>Difference</th></tr></thead>
+      <tbody>
+      {% for line in lines %}
+        <tr><td>{{ line.product }}</td><td>{{ line.location.complete_name }}</td><td>{{ line.system_qty }}</td><td>{{ line.counted_qty }}</td><td>{{ line.difference_qty }}</td></tr>
+      {% empty %}
+        <tr><td colspan="5">No counting lines yet.</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+{% endblock %}

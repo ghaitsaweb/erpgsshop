@@ -4,6 +4,13 @@ from .models import (
     InventoryBalanceEvent,
     InventoryLocation,
     InventoryLotSerial,
+    InventoryCostLayer,
+    InventoryCostLayerConsumption,
+    InventoryLandedCost,
+    InventoryLandedCostAllocation,
+    InventoryLandedCostLine,
+    InventoryMovementDetail,
+    InventoryPutawayRule,
     InventoryPackage,
     InventoryPackageAllocation,
     InventoryPackageMovementHistory,
@@ -15,15 +22,26 @@ from .models import (
     InventoryReplenishmentSnapshot,
     InventoryReservation,
     InventoryReservationAllocation,
+    InventoryRouteRule,
+    InventoryRouteExecution,
+    InventoryRouteStep,
     InventoryStockBalance,
     InventoryStockCount,
     InventoryStockCountLine,
     InventoryStockFreeze,
+    InventoryTransfer,
+    InventoryTransferLine,
+    InventoryValuationSnapshot,
+    InventoryValuationReconciliation,
+    InventoryVendorReceipt,
 )
 
 
 admin.site.register(InventoryLocation)
 admin.site.register(InventoryLotSerial)
+admin.site.register(InventoryMovementDetail)
+admin.site.register(InventoryPutawayRule)
+admin.site.register(InventoryRouteRule)
 admin.site.register(InventoryPackageType)
 admin.site.register(InventoryPackage)
 admin.site.register(InventoryPackageAllocation)
@@ -40,3 +58,15 @@ admin.site.register(InventoryReservationAllocation)
 admin.site.register(InventoryStockCount)
 admin.site.register(InventoryStockCountLine)
 admin.site.register(InventoryStockFreeze)
+admin.site.register(InventoryTransfer)
+admin.site.register(InventoryTransferLine)
+admin.site.register(InventoryValuationSnapshot)
+admin.site.register(InventoryCostLayer)
+admin.site.register(InventoryCostLayerConsumption)
+admin.site.register(InventoryLandedCost)
+admin.site.register(InventoryLandedCostLine)
+admin.site.register(InventoryLandedCostAllocation)
+admin.site.register(InventoryValuationReconciliation)
+admin.site.register(InventoryRouteExecution)
+admin.site.register(InventoryRouteStep)
+admin.site.register(InventoryVendorReceipt)

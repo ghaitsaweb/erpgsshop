@@ -507,7 +507,20 @@ def _purchase_receiving_analytics(user, params, *, today=None):
 
 def _status_rows(queryset, field="status"):
     rows = queryset.values(field).annotate(total=Count("id")).order_by(field)
-    return [{"label": row[field] or "Unassigned", "total": row["total"]} for row in rows]
+    rows = [{"label": row[field] or "Unassigned", "total": row["total"]} for row in rows]
+    grand_total = sum(row["total"] for row in rows)
+    for row in rows:
+        row["share"] = round((row["total"] * 100 / grand_total), 2) if grand_total else 0
+    return rows
+
+
+def _share_rows(rows):
+    """Attach bounded percentage widths to a pre-computed dashboard breakdown."""
+    rows = list(rows or [])[:8]
+    grand_total = sum(int(row.get("total") or 0) for row in rows)
+    for row in rows:
+        row["share"] = round((int(row.get("total") or 0) * 100 / grand_total), 2) if grand_total else 0
+    return rows
 
 
 def _order_analytics(user):
@@ -582,6 +595,7 @@ def _lifecycle_analytics(user):
         {"label": "Purchase Tender", "total": tenders.count()},
         {"label": "Blanket Order", "total": blanket_orders.count()},
     ]
+    breakdown = _share_rows(breakdown)
     totals = {row["label"]: row["total"] for row in breakdown}
     return {
         "metrics": [

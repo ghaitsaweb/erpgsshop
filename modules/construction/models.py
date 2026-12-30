@@ -255,6 +255,12 @@ class ConstructionBOQItem(TimeStampedModel):
     commercial_tax_percent = models.DecimalField(max_digits=7, decimal_places=4, default=0)
     commercial_revenue = models.DecimalField(max_digits=18, decimal_places=2, default=0, editable=False)
     procurement_method = models.CharField(max_length=16, choices=ProcurementMethod.choices, default=ProcurementMethod.PURCHASE)
+    procurement_reserved_quantity = models.DecimalField(max_digits=18, decimal_places=3, default=0, editable=False)
+    procurement_reserved_amount = models.DecimalField(max_digits=18, decimal_places=2, default=0, editable=False)
+    procurement_committed_quantity = models.DecimalField(max_digits=18, decimal_places=3, default=0, editable=False)
+    procurement_committed_amount = models.DecimalField(max_digits=18, decimal_places=2, default=0, editable=False)
+    procurement_remaining_quantity = models.DecimalField(max_digits=18, decimal_places=3, default=0, editable=False)
+    procurement_remaining_amount = models.DecimalField(max_digits=18, decimal_places=2, default=0, editable=False)
 
     class Meta:
         ordering = ["boq", "sequence", "id"]
@@ -336,6 +342,12 @@ class ConstructionCostSheetItem(TimeStampedModel):
     planned_end = models.DateField(blank=True, null=True)
     execution_progress = models.DecimalField(max_digits=7, decimal_places=2, default=0)
     procurement_quantity_compatible = models.BooleanField(default=True)
+    procurement_reserved_quantity = models.DecimalField(max_digits=18, decimal_places=3, default=0, editable=False)
+    procurement_reserved_amount = models.DecimalField(max_digits=18, decimal_places=2, default=0, editable=False)
+    procurement_committed_quantity = models.DecimalField(max_digits=18, decimal_places=3, default=0, editable=False)
+    procurement_committed_amount = models.DecimalField(max_digits=18, decimal_places=2, default=0, editable=False)
+    procurement_remaining_quantity = models.DecimalField(max_digits=18, decimal_places=3, default=0, editable=False)
+    procurement_remaining_amount = models.DecimalField(max_digits=18, decimal_places=2, default=0, editable=False)
 
     class Meta:
         ordering = ["cost_sheet", "id"]
@@ -880,6 +892,21 @@ class ConstructionMaterialDemand(TimeStampedModel):
 class ConstructionMaterialDemandLine(TimeStampedModel):
     demand = models.ForeignKey(ConstructionMaterialDemand, on_delete=models.CASCADE, related_name="lines")
     product = models.ForeignKey(Product, on_delete=models.PROTECT, related_name="construction_material_demands")
+    cost_sheet_resource = models.ForeignKey(
+        "ConstructionCostSheetResource",
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="material_demand_lines",
+    )
+    purchase_request_line = models.ForeignKey(
+        PurchaseRequestLine,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="construction_material_demand_lines",
+        editable=False,
+    )
     description = models.CharField(max_length=240, blank=True)
     requested_quantity = models.DecimalField(max_digits=18, decimal_places=3, default=1)
     allocated_quantity = models.DecimalField(max_digits=18, decimal_places=3, default=0)
@@ -889,6 +916,11 @@ class ConstructionMaterialDemandLine(TimeStampedModel):
         ordering = ["demand", "id"]
 
     def clean(self):
+        if self.cost_sheet_resource_id:
+            if self.cost_sheet_resource.product_id and self.cost_sheet_resource.product_id != self.product_id:
+                raise ValidationError({"cost_sheet_resource": "Resource product must match the demand product."})
+            if self.demand_id and self.cost_sheet_resource.cost_sheet_item.cost_sheet.project_id != self.demand.project_id:
+                raise ValidationError({"cost_sheet_resource": "Resource must belong to the demand project."})
         if self.allocated_quantity > self.requested_quantity:
             raise ValidationError({"allocated_quantity": "Allocated quantity cannot exceed requested quantity."})
         if self.delivered_quantity > self.allocated_quantity:
@@ -1063,6 +1095,12 @@ class ConstructionCostSheetResource(TimeStampedModel):
     utilised_budget = models.DecimalField(max_digits=18, decimal_places=2, default=0)
     onsite_stock_quantity = models.DecimalField(max_digits=18, decimal_places=3, default=0)
     procurement_quantity_compatible = models.BooleanField(default=True)
+    procurement_reserved_quantity = models.DecimalField(max_digits=18, decimal_places=3, default=0, editable=False)
+    procurement_reserved_amount = models.DecimalField(max_digits=18, decimal_places=2, default=0, editable=False)
+    procurement_committed_quantity = models.DecimalField(max_digits=18, decimal_places=3, default=0, editable=False)
+    procurement_committed_amount = models.DecimalField(max_digits=18, decimal_places=2, default=0, editable=False)
+    procurement_remaining_quantity = models.DecimalField(max_digits=18, decimal_places=3, default=0, editable=False)
+    procurement_remaining_amount = models.DecimalField(max_digits=18, decimal_places=2, default=0, editable=False)
     opening_balance_reference = models.CharField(max_length=120, blank=True)
     notes = models.TextField(blank=True)
 

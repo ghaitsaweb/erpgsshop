@@ -7,6 +7,11 @@ from core.models import PurchaseOrder
 from modules.approval_workflow.adapters import register_approval_adapter
 
 from .models import PurchaseRequest, PurchaseTender
+from .budget import (
+    release_purchase_order_budget,
+    release_purchase_request_budget,
+    reserve_purchase_request_budget,
+)
 from .services import (
     cancel_purchase_order,
     confirm_purchase_order,
@@ -50,8 +55,12 @@ def apply_purchase_order_approval_result(order, action, actor, reason=""):
     if action == "approve":
         return confirm_purchase_order(order, actor)
     if action == "reject":
+        release_purchase_order_budget(order, actor, reason="rejected")
         order.status = PurchaseOrder.Status.REJECTED
         order.save(update_fields=["status", "updated_at"])
+        from modules.construction.procurement import sync_construction_purchase_order_allocations
+
+        sync_construction_purchase_order_allocations(order)
         return order
     return _unsupported(order, action)
 
@@ -115,12 +124,14 @@ def apply_purchase_request_result(purchase_request, action, actor, reason=""):
         purchase_request.status = PurchaseRequest.Status.APPROVED
         purchase_request.rejection_reason = ""
         purchase_request.save(update_fields=["status", "rejection_reason", "updated_at"])
+        reserve_purchase_request_budget(purchase_request, actor)
         return purchase_request
     if action == "reject":
         purchase_request_before_workflow(instance=purchase_request, action="reject", actor=actor)
         purchase_request.status = PurchaseRequest.Status.REJECTED
         purchase_request.rejection_reason = reason.strip()
         purchase_request.save(update_fields=["status", "rejection_reason", "updated_at"])
+        release_purchase_request_budget(purchase_request, actor, reason="rejected")
         return purchase_request
     return _unsupported(purchase_request, action)
 

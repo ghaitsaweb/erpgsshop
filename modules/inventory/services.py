@@ -5,15 +5,20 @@ from uuid import uuid4
 
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
-from django.db.models import Q, Sum
+from django.db.models import Case, DecimalField, ExpressionWrapper, F, Q, Sum, When
 from django.utils import timezone
 
 from core.models import Product, StockMove, Warehouse
 
 from .models import (
     InventoryBalanceEvent,
+    InventoryCostLayer,
     InventoryLocation,
+    InventoryLandedCost,
+    InventoryLandedCostAllocation,
+    InventoryLandedCostLine,
     InventoryLotSerial,
+    InventoryMovementDetail,
     InventoryPackage,
     InventoryPackageAllocation,
     InventoryPackageMovementHistory,
@@ -23,10 +28,19 @@ from .models import (
     InventoryReservation,
     InventoryReservationAllocation,
     InventoryReplenishmentSnapshot,
+    InventoryRouteExecution,
+    InventoryRouteRule,
+    InventoryRouteStep,
     InventoryStockCount,
     InventoryStockCountLine,
     InventoryStockFreeze,
     InventoryStockBalance,
+    InventoryPutawayRule,
+    InventoryTransfer,
+    InventoryTransferLine,
+    InventoryValuationSnapshot,
+    InventoryValuationReconciliation,
+    InventoryVendorReceipt,
 )
 
 
@@ -41,8 +55,21 @@ MAX_RESERVATION_BATCH = 250
 MAX_BATCH_RESERVATION_CANDIDATES = 5000
 MAX_PICKING_LINES = 250
 MAX_PACKAGE_ALLOCATIONS = 500
+MAX_INVENTORY_TRANSFER_LINES = 250
+MAX_PUTAWAY_RULES = 2000
+MAX_VALUATION_ROWS = 5000
+MAX_COST_LAYER_BATCH = 1000
+MAX_RECONCILIATION_ROWS = 5000
+MAX_OPERATIONAL_LOCATION_BATCH = 100
 DEFAULT_LOCATION_ROOT = "Stock"
 DEFAULT_LOCATION_NAME = "Main Stock"
+
+
+def _emit_inventory_accounting_events(stock_moves, **kwargs):
+    """Cross the Inventory → Finance boundary through the shared adapter."""
+    from modules.finance.services import post_inventory_stock_moves
+
+    return post_inventory_stock_moves(stock_moves, **kwargs)
 
 
 def _package_history_row(
@@ -556,6 +583,600 @@ def ensure_default_internal_locations(warehouse_ids):
     return internal_by_warehouse
 
 
+def resolve_inventory_putaway_location(product_id, warehouse_id, fallback_location):
+    """Resolve the highest-priority active put-away rule in one bounded query."""
+    rules = list(
+        InventoryPutawayRule.objects.filter(
+            company_id=fallback_location.company_id,
+            warehouse_id=warehouse_id,
+            active=True,
+        )
+        .filter(Q(product_id=product_id) | Q(product__isnull=True))
+        .select_related("destination_location")
+        .order_by("priority", "-product_id", "pk")[:2]
+    )
+    return rules[0].destination_location if rules else fallback_location
+
+
+@transaction.atomic
+def materialize_inventory_valuation(company_id, *, warehouse_ids=None, as_of=None):
+    """Materialize company-owned on-hand value by warehouse and product."""
+    valuation_date = as_of or timezone.localdate()
+    query = InventoryStockBalance.objects.filter(
+        company_id=company_id,
+        ownership_type=InventoryStockBalance.OwnershipType.COMPANY,
+        owner_vendor__isnull=True,
+    )
+    if warehouse_ids:
+        query = query.filter(warehouse_id__in=sorted(set(warehouse_ids)))
+    cost_expr = Case(
+        When(unit_cost__gt=ZERO, then=F("unit_cost")),
+        default=F("product__purchase_price"),
+        output_field=DecimalField(max_digits=18, decimal_places=6),
+    )
+    value_expr = ExpressionWrapper(
+        F("qty_on_hand") * cost_expr,
+        output_field=DecimalField(max_digits=30, decimal_places=6),
+    )
+    rows = list(
+        query.order_by()
+        .values("warehouse_id", "product_id")
+        .annotate(
+            quantity=Sum("qty_on_hand"),
+            total_value=Sum(value_expr),
+        )[: MAX_VALUATION_ROWS + 1]
+    )
+    if len(rows) > MAX_VALUATION_ROWS:
+        raise ValidationError(f"Inventory valuation exceeds the limit of {MAX_VALUATION_ROWS} rows.")
+    layer_query = InventoryCostLayer.objects.filter(
+        company_id=company_id,
+        status=InventoryCostLayer.Status.ACTIVE,
+        remaining_quantity__gt=ZERO,
+    )
+    if warehouse_ids:
+        layer_query = layer_query.filter(warehouse_id__in=sorted(set(warehouse_ids)))
+    layer_value_expr = ExpressionWrapper(
+        F("remaining_quantity") * F("unit_cost"),
+        output_field=DecimalField(max_digits=30, decimal_places=6),
+    )
+    layer_rows = list(
+        layer_query.order_by()
+        .values("warehouse_id", "product_id")
+        .annotate(
+            quantity=Sum("remaining_quantity"),
+            total_value=Sum(layer_value_expr),
+        )[: MAX_VALUATION_ROWS + 1]
+    )
+    if len(layer_rows) > MAX_VALUATION_ROWS:
+        raise ValidationError(f"Inventory valuation exceeds the limit of {MAX_VALUATION_ROWS} rows.")
+    # Prefer the remaining receipt-layer value whenever a layer exists. The
+    # balance cost remains the compatibility fallback for legacy positions that
+    # have not yet been replayed into InventoryCostLayer.
+    combined_rows = {
+        (row["warehouse_id"], row["product_id"]): row for row in rows
+    }
+    for layer_row in layer_rows:
+        combined_rows[(layer_row["warehouse_id"], layer_row["product_id"])] = layer_row
+    rows = list(combined_rows.values())
+    rows.sort(key=lambda row: (row["warehouse_id"], row["product_id"]))
+    if len(rows) > MAX_VALUATION_ROWS:
+        raise ValidationError(f"Inventory valuation exceeds the limit of {MAX_VALUATION_ROWS} rows.")
+    existing = {
+        (row.warehouse_id, row.product_id): row
+        for row in InventoryValuationSnapshot.objects.select_for_update(of=("self",)).filter(
+            company_id=company_id,
+            valuation_date=valuation_date,
+            warehouse_id__in=sorted({row["warehouse_id"] for row in rows}) or [-1],
+        )
+    }
+    new_rows = []
+    changed_rows = []
+    for row in rows:
+        quantity = row["quantity"] or ZERO
+        total_value = row["total_value"] or ZERO
+        unit_cost = (total_value / quantity) if quantity else ZERO
+        snapshot = existing.get((row["warehouse_id"], row["product_id"]))
+        if snapshot is None:
+            new_rows.append(
+                InventoryValuationSnapshot(
+                    company_id=company_id,
+                    warehouse_id=row["warehouse_id"],
+                    product_id=row["product_id"],
+                    valuation_date=valuation_date,
+                    quantity=quantity,
+                    unit_cost=unit_cost,
+                    total_value=total_value,
+                )
+            )
+        else:
+            snapshot.quantity = quantity
+            snapshot.unit_cost = unit_cost
+            snapshot.total_value = total_value
+            snapshot.updated_at = timezone.now()
+            changed_rows.append(snapshot)
+    if new_rows:
+        InventoryValuationSnapshot.objects.bulk_create(new_rows, batch_size=500)
+    if changed_rows:
+        InventoryValuationSnapshot.objects.bulk_update(
+            changed_rows,
+            ["quantity", "unit_cost", "total_value", "updated_at"],
+            batch_size=500,
+        )
+    return len(rows)
+
+
+def inventory_valuation_report(company_id, *, warehouse_ids=None, as_of=None):
+    """Refresh and return a bounded, read-only valuation report."""
+    valuation_date = as_of or timezone.localdate()
+    materialize_inventory_valuation(
+        company_id,
+        warehouse_ids=warehouse_ids,
+        as_of=valuation_date,
+    )
+    query = (
+        InventoryValuationSnapshot.objects.filter(
+            company_id=company_id,
+            valuation_date=valuation_date,
+        )
+        .select_related("company", "warehouse", "product")
+        .order_by("warehouse__code", "product__sku", "pk")
+    )
+    if warehouse_ids:
+        query = query.filter(warehouse_id__in=sorted(set(warehouse_ids)))
+    rows = list(query[: MAX_VALUATION_ROWS + 1])
+    if len(rows) > MAX_VALUATION_ROWS:
+        raise ValidationError(
+            f"Inventory valuation report exceeds the limit of {MAX_VALUATION_ROWS} rows."
+        )
+    return rows
+
+
+@transaction.atomic
+def ensure_inventory_cost_layers(stock_moves, *, unit_cost_overrides=None):
+    """Materialize one FIFO/AVCO source layer for bounded inbound moves."""
+    moves = [move for move in stock_moves if move.direction == StockMove.Direction.IN]
+    if len(moves) > MAX_COST_LAYER_BATCH:
+        raise ValidationError(
+            f"Cost-layer materialization supports at most {MAX_COST_LAYER_BATCH} inbound moves."
+        )
+    move_ids = sorted({move.pk for move in moves if move.pk})
+    if not move_ids:
+        return 0
+    existing = set(
+        InventoryCostLayer.objects.filter(stock_move_id__in=move_ids).values_list(
+            "stock_move_id", flat=True
+        )
+    )
+    product_ids = sorted({move.product_id for move in moves})
+    products = Product.objects.filter(pk__in=product_ids).only("pk", "purchase_price")
+    purchase_prices = {product.pk: Decimal(str(product.purchase_price or ZERO)) for product in products}
+    unit_cost_overrides = {
+        int(move_id): Decimal(str(unit_cost))
+        for move_id, unit_cost in (unit_cost_overrides or {}).items()
+        if unit_cost is not None
+    }
+    layers = []
+    for move in moves:
+        if move.pk in existing:
+            continue
+        unit_cost = unit_cost_overrides.get(
+            move.pk,
+            purchase_prices.get(move.product_id, ZERO),
+        )
+        layers.append(
+            InventoryCostLayer(
+                company_id=move.company_id,
+                warehouse_id=move.warehouse_id,
+                product_id=move.product_id,
+                stock_move_id=move.pk,
+                layer_date=move.movement_date,
+                source_type="stock_move",
+                reference=move.reference or f"MOVE-{move.pk}",
+                quantity=move.quantity,
+                remaining_quantity=move.quantity,
+                unit_cost=unit_cost,
+                total_cost=move.quantity * unit_cost,
+            )
+        )
+    if layers:
+        InventoryCostLayer.objects.bulk_create(layers, batch_size=500, ignore_conflicts=True)
+    return len(layers)
+
+
+@transaction.atomic
+def post_inventory_landed_cost(landed_cost, actor):
+    """Post landed cost to receipt layers, balances, and Finance integration."""
+    if actor is None:
+        raise ValidationError("A user is required to post landed cost.")
+    locked = (
+        InventoryLandedCost.objects.select_for_update(of=("self",))
+        .select_related("warehouse")
+        .get(pk=getattr(landed_cost, "pk", landed_cost))
+    )
+    if locked.status != InventoryLandedCost.Status.DRAFT:
+        raise ValidationError("Only Draft landed costs can be posted.")
+    if locked.approval_status != InventoryLandedCost.ApprovalStatus.APPROVED:
+        raise ValidationError("Landed cost must be approved before posting.")
+    lines = list(locked.lines.order_by("sequence", "pk")[: MAX_INVENTORY_TRANSFER_LINES + 1])
+    allocations = list(
+        locked.allocations.select_for_update(of=("self",))
+        .select_related("stock_move", "cost_layer")
+        .order_by("pk")[: MAX_INVENTORY_TRANSFER_LINES + 1]
+    )
+    if len(lines) > MAX_INVENTORY_TRANSFER_LINES or len(allocations) > MAX_INVENTORY_TRANSFER_LINES:
+        raise ValidationError("Landed cost supports at most 250 lines and allocations.")
+    line_total = sum((line.amount for line in lines), ZERO)
+    total = locked.total_amount or line_total
+    if total <= ZERO:
+        raise ValidationError("Landed cost must have a positive total amount.")
+    if line_total and line_total != total:
+        raise ValidationError("Landed cost total must equal the sum of its cost lines.")
+    if not allocations:
+        raise ValidationError("Select at least one inbound Stock Move allocation.")
+    moves = [allocation.stock_move for allocation in allocations]
+    if any(
+        move.company_id != locked.company_id
+        or move.warehouse_id != locked.warehouse_id
+        or move.direction != StockMove.Direction.IN
+        for move in moves
+    ):
+        raise ValidationError("Every landed-cost allocation must be an inbound move in the selected warehouse.")
+    ensure_inventory_cost_layers(moves)
+    layers = {
+        layer.stock_move_id: layer
+        for layer in InventoryCostLayer.objects.select_for_update(of=("self",))
+        .filter(stock_move_id__in=[move.pk for move in moves])
+        .order_by("stock_move_id")
+    }
+    if len(layers) != len({move.pk for move in moves}):
+        raise ValidationError("One or more landed-cost receipt layers are missing.")
+    weights = []
+    for allocation in allocations:
+        layer = layers[allocation.stock_move_id]
+        weights.append(
+            allocation.quantity
+            if locked.allocation_method == InventoryLandedCost.AllocationMethod.QUANTITY
+            else layer.total_cost
+            if locked.allocation_method == InventoryLandedCost.AllocationMethod.VALUE
+            else Decimal("1")
+        )
+    weight_total = sum(weights, ZERO)
+    if weight_total <= ZERO:
+        raise ValidationError("Landed cost allocation weights must be positive.")
+    allocated_total = ZERO
+    now = timezone.now()
+    for index, allocation in enumerate(allocations):
+        amount = allocation.allocated_amount or (total * weights[index] / weight_total)
+        if index == len(allocations) - 1:
+            amount = total - allocated_total
+        if amount < ZERO:
+            raise ValidationError("Landed cost allocation cannot be negative.")
+        allocation.allocated_amount = amount
+        allocation.cost_layer = layers[allocation.stock_move_id]
+        allocated_total += amount
+        layer = layers[allocation.stock_move_id]
+        layer.adjusted_amount += amount
+        layer.total_cost += amount
+        layer.unit_cost = layer.total_cost / layer.quantity
+        layer.updated_at = now
+    if allocated_total != total:
+        raise ValidationError("Landed cost allocation total does not reconcile to the document total.")
+    InventoryLandedCostAllocation.objects.bulk_update(
+        allocations, ["allocated_amount", "cost_layer", "updated_at"], batch_size=250
+    )
+    InventoryCostLayer.objects.bulk_update(
+        list(layers.values()), ["adjusted_amount", "total_cost", "unit_cost", "updated_at"], batch_size=250
+    )
+    detail_rows = {
+        row.stock_move_id: row
+        for row in InventoryMovementDetail.objects.filter(stock_move_id__in=[move.pk for move in moves])
+    }
+    balance_key_filter = Q(pk__in=[])
+    for allocation in allocations:
+        detail = detail_rows.get(allocation.stock_move_id)
+        if detail:
+            balance_key_filter |= Q(
+                company_id=allocation.stock_move.company_id,
+                warehouse_id=allocation.stock_move.warehouse_id,
+                product_id=allocation.stock_move.product_id,
+                location_id=detail.location_id,
+                lot_id=detail.lot_id,
+                ownership_type=detail.ownership_type,
+                owner_vendor_id=detail.owner_vendor_id,
+            )
+    balance_rows = list(
+        InventoryStockBalance.objects.select_for_update(of=("self",))
+        .filter(balance_key_filter)
+        .order_by("pk")[: MAX_INVENTORY_TRANSFER_LINES + 1]
+    )
+    if len(balance_rows) > MAX_INVENTORY_TRANSFER_LINES:
+        raise ValidationError("Landed cost balance scope exceeds 250 positions.")
+    balances_by_key = {
+        (
+            balance.company_id,
+            balance.warehouse_id,
+            balance.product_id,
+            balance.location_id,
+            balance.lot_id,
+            balance.ownership_type,
+            balance.owner_vendor_id,
+        ): balance
+        for balance in balance_rows
+    }
+    balances = []
+    for allocation in allocations:
+        detail = detail_rows.get(allocation.stock_move_id)
+        if detail is None:
+            continue
+        balance = balances_by_key.get(
+            (
+                allocation.stock_move.company_id,
+                allocation.stock_move.warehouse_id,
+                allocation.stock_move.product_id,
+                detail.location_id,
+                detail.lot_id,
+                detail.ownership_type,
+                detail.owner_vendor_id,
+            )
+        )
+        if balance and balance.qty_on_hand > ZERO:
+            base_value = balance.qty_on_hand * balance.unit_cost
+            balance.unit_cost = (base_value + allocation.allocated_amount) / balance.qty_on_hand
+            balance.updated_at = now
+            balances.append(balance)
+    if balances:
+        InventoryStockBalance.objects.bulk_update(balances, ["unit_cost", "updated_at"], batch_size=250)
+    accounting_event = None
+    try:
+        from modules.finance.models import AccountingIntegrationEvent, InventoryAccountingSettings
+        from modules.finance.services import post_integration_event
+
+        settings_row = InventoryAccountingSettings.objects.filter(company_id=locked.company_id).first()
+        if settings_row:
+            clearing = settings_row.landed_cost_clearing_account_id or settings_row.variance_account_id
+            accounting_event, _created = AccountingIntegrationEvent.objects.get_or_create(
+                company_id=locked.company_id,
+                source_model=locked._meta.label_lower,
+                source_id=locked.pk,
+                event_type="inventory_landed_cost",
+                defaults={
+                    "source_module": "inventory",
+                    "reference": locked.reference,
+                    "event_date": locked.cost_date,
+                    "amount": total,
+                    "payload": {
+                        "journal_id": settings_row.journal_id,
+                        "lines": [
+                            {"account_id": settings_row.inventory_account_id, "debit": str(total), "credit": "0", "description": locked.reference},
+                            {"account_id": clearing, "debit": "0", "credit": str(total), "description": locked.reference},
+                        ],
+                    },
+                },
+            )
+            if settings_row.auto_post and accounting_event.status != AccountingIntegrationEvent.Status.POSTED:
+                accounting_event = post_integration_event(accounting_event, actor)
+    except ImportError:
+        accounting_event = None
+    locked.status = InventoryLandedCost.Status.POSTED
+    locked.posted_by = actor
+    locked.posted_at = now
+    locked.accounting_event = accounting_event
+    locked.save(update_fields=["status", "posted_by", "posted_at", "accounting_event", "updated_at"])
+    return locked
+
+
+@transaction.atomic
+def reverse_inventory_landed_cost(landed_cost, actor):
+    """Reverse cost-layer and accounting effects without deleting history."""
+    locked = InventoryLandedCost.objects.select_for_update(of=("self",)).select_related("accounting_event").get(
+        pk=getattr(landed_cost, "pk", landed_cost)
+    )
+    if locked.status != InventoryLandedCost.Status.POSTED:
+        raise ValidationError("Only posted landed costs can be reversed.")
+    allocations = list(locked.allocations.select_for_update(of=("self",)).select_related("cost_layer").order_by("pk")[: MAX_INVENTORY_TRANSFER_LINES + 1])
+    now = timezone.now()
+    detail_by_move = {
+        row.stock_move_id: row
+        for row in InventoryMovementDetail.objects.filter(
+            stock_move_id__in=[allocation.stock_move_id for allocation in allocations]
+        )
+    }
+    layers = []
+    affected_positions = set()
+    for allocation in allocations:
+        layer = allocation.cost_layer
+        if layer is None:
+            continue
+        layer.adjusted_amount -= allocation.allocated_amount
+        layer.total_cost -= allocation.allocated_amount
+        layer.unit_cost = layer.total_cost / layer.quantity if layer.quantity else ZERO
+        layer.updated_at = now
+        layers.append(layer)
+        detail = detail_by_move.get(allocation.stock_move_id)
+        if detail:
+            affected_positions.add((
+                allocation.stock_move.company_id,
+                allocation.stock_move.warehouse_id,
+                allocation.stock_move.product_id,
+                detail.location_id,
+                detail.lot_id,
+                detail.ownership_type,
+                detail.owner_vendor_id,
+            ))
+    if layers:
+        InventoryCostLayer.objects.bulk_update(layers, ["adjusted_amount", "total_cost", "unit_cost", "updated_at"], batch_size=250)
+    if affected_positions:
+        balances = list(
+            InventoryStockBalance.objects.select_for_update(of=("self",)).filter(
+                company_id__in=sorted({position[0] for position in affected_positions}),
+                warehouse_id__in=sorted({position[1] for position in affected_positions}),
+                product_id__in=sorted({position[2] for position in affected_positions}),
+                location_id__in=sorted({position[3] for position in affected_positions}),
+            )
+        )
+        layer_rows = list(InventoryCostLayer.objects.filter(
+            stock_move__company_id=locked.company_id,
+            stock_move__warehouse_id__in=sorted({position[1] for position in affected_positions}),
+            stock_move__product_id__in=sorted({position[2] for position in affected_positions}),
+            status=InventoryCostLayer.Status.ACTIVE,
+            remaining_quantity__gt=ZERO,
+        ).values("stock_move_id", "total_cost", "remaining_quantity")[: MAX_COST_LAYER_BATCH + 1])
+        if len(layer_rows) > MAX_COST_LAYER_BATCH:
+            raise ValidationError(
+                f"Cost-layer rollback supports at most {MAX_COST_LAYER_BATCH} layers."
+            )
+        layer_totals = {}
+        for layer in layer_rows:
+            layer_totals[layer["stock_move_id"]] = (
+                layer["total_cost"], layer["remaining_quantity"]
+            )
+        move_details = {
+            row.stock_move_id: row
+            for row in InventoryMovementDetail.objects.filter(
+                stock_move_id__in=sorted(layer_totals)
+            )
+        }
+        changed_balances = []
+        for balance in balances:
+            total_value = ZERO
+            total_qty = ZERO
+            for move_id, (total_cost, remaining_qty) in layer_totals.items():
+                detail = move_details.get(move_id)
+                if detail and (
+                    detail.location_id == balance.location_id
+                    and detail.lot_id == balance.lot_id
+                    and detail.ownership_type == balance.ownership_type
+                    and detail.owner_vendor_id == balance.owner_vendor_id
+                ):
+                    total_value += total_cost
+                    total_qty += remaining_qty
+            if total_qty > ZERO and balance.qty_on_hand > ZERO:
+                balance.unit_cost = total_value / total_qty
+                balance.updated_at = now
+                changed_balances.append(balance)
+        if changed_balances:
+            InventoryStockBalance.objects.bulk_update(
+                changed_balances, ["unit_cost", "updated_at"], batch_size=250
+            )
+    if locked.accounting_event_id:
+        from modules.finance.services import reverse_integration_event
+        reverse_integration_event(locked.accounting_event, actor)
+    locked.status = InventoryLandedCost.Status.REVERSED
+    locked.reversed_by = actor
+    locked.reversed_at = now
+    locked.save(update_fields=["status", "reversed_by", "reversed_at", "updated_at"])
+    return locked
+
+
+@transaction.atomic
+def reconcile_inventory_valuation(company_id, *, as_of=None, warehouse_ids=None):
+    """Compare materialized Inventory value with posted Inventory accounting events."""
+    reconciliation_date = as_of or timezone.localdate()
+    materialize_inventory_valuation(company_id, warehouse_ids=warehouse_ids, as_of=reconciliation_date)
+    snapshots = list(
+        InventoryValuationSnapshot.objects.filter(company_id=company_id, valuation_date=reconciliation_date)
+        .values("warehouse_id")
+        .annotate(inventory_value=Sum("total_value"))
+        [: MAX_RECONCILIATION_ROWS + 1]
+    )
+    if len(snapshots) > MAX_RECONCILIATION_ROWS:
+        raise ValidationError(
+            f"Inventory reconciliation exceeds the limit of {MAX_RECONCILIATION_ROWS} warehouses."
+        )
+    try:
+        from modules.finance.models import AccountingIntegrationEvent
+        event_totals = AccountingIntegrationEvent.objects.filter(
+            company_id=company_id,
+            status=AccountingIntegrationEvent.Status.POSTED,
+            event_type__in=["stock_in", "stock_out", "inventory_landed_cost"],
+        ).values("event_type").annotate(total=Sum("amount"))
+        event_by_type = {row["event_type"]: row["total"] or ZERO for row in event_totals}
+        accounting_value = (
+            event_by_type.get("stock_in", ZERO)
+            - event_by_type.get("stock_out", ZERO)
+            + event_by_type.get("inventory_landed_cost", ZERO)
+        )
+    except ImportError:
+        accounting_value = ZERO
+    rows = []
+    for row in snapshots:
+        inventory_value = row["inventory_value"] or ZERO
+        variance = inventory_value - accounting_value
+        rows.append(
+            InventoryValuationReconciliation(
+                company_id=company_id,
+                warehouse_id=row["warehouse_id"],
+                reconciliation_date=reconciliation_date,
+                inventory_value=inventory_value,
+                accounting_value=accounting_value,
+                variance=variance,
+                status=(InventoryValuationReconciliation.Status.MATCHED if variance == ZERO else InventoryValuationReconciliation.Status.VARIANCE),
+                notes="Accounting event comparison is company-scoped; warehouse allocation requires a Finance dimension.",
+            )
+        )
+    if rows:
+        InventoryValuationReconciliation.objects.bulk_create(
+            rows,
+            update_conflicts=True,
+            update_fields=["inventory_value", "accounting_value", "variance", "status", "notes", "updated_at"],
+            unique_fields=["company", "warehouse", "reconciliation_date"],
+            batch_size=MAX_RECONCILIATION_ROWS,
+        )
+    return rows
+
+
+def refresh_inventory_location_capacity(location_ids):
+    """Refresh bounded occupied/available volume snapshots after stock writes.
+
+    Lot dimensions are optional, so only balances attached to a dimensional lot
+    contribute occupied volume. Locations without configured dimensions remain
+    Not Configured/Incomplete while still retaining the deterministic snapshot.
+    """
+    location_ids = sorted({int(value) for value in location_ids if value})
+    if not location_ids:
+        return 0
+    locations = list(
+        InventoryLocation.objects.filter(pk__in=location_ids).order_by("pk")
+    )
+    occupied_by_location = {
+        row["location_id"]: row["occupied"] or ZERO
+        for row in InventoryStockBalance.objects.filter(
+            location_id__in=location_ids,
+            lot__unit_volume__isnull=False,
+        )
+        .order_by()
+        .values("location_id")
+        .annotate(
+            occupied=Sum(
+                ExpressionWrapper(
+                    F("qty_on_hand") * F("lot__unit_volume"),
+                    output_field=DecimalField(max_digits=30, decimal_places=12),
+                )
+            )
+        )
+    }
+    changed = []
+    now = timezone.now()
+    for location in locations:
+        location.occupied_volume = occupied_by_location.get(location.pk, ZERO)
+        location._refresh_capacity_fields()
+        location.updated_at = now
+        changed.append(location)
+    if changed:
+        InventoryLocation.objects.bulk_update(
+            changed,
+            [
+                "occupied_volume",
+                "available_volume",
+                "fulfilment_percent",
+                "capacity_status",
+                "updated_at",
+            ],
+            batch_size=500,
+        )
+    return len(changed)
+
+
 @transaction.atomic
 def apply_stock_moves_to_balances(stock_moves, *, allow_negative=False):
     """Apply immutable core stock moves once to HMX-style warehouse balances."""
@@ -583,24 +1204,91 @@ def apply_stock_moves_to_balances(stock_moves, *, allow_negative=False):
     frozen_warehouse_ids = {move.warehouse_id for move in pending}
     _assert_warehouses_not_frozen(frozen_warehouse_ids)
     locations = ensure_default_internal_locations(move.warehouse_id for move in pending)
-    keys = {(move.product_id, locations[move.warehouse_id].pk) for move in pending}
+    movement_details = {
+        row.stock_move_id: row
+        for row in InventoryMovementDetail.objects.filter(stock_move_id__in=[move.pk for move in pending])
+        .select_related("location", "lot", "owner_vendor")
+    }
+    putaway_rules = list(
+        InventoryPutawayRule.objects.filter(
+            warehouse_id__in=sorted(frozen_warehouse_ids),
+            active=True,
+        )
+        .filter(Q(product_id__in=sorted({move.product_id for move in pending})) | Q(product__isnull=True))
+        .select_related("destination_location")
+        .order_by("warehouse_id", "priority", "-product_id", "pk")[: MAX_PUTAWAY_RULES + 1]
+    )
+    if len(putaway_rules) > MAX_PUTAWAY_RULES:
+        raise ValidationError(f"Put-away rules exceed the limit of {MAX_PUTAWAY_RULES}.")
+    putaway_exact = {}
+    putaway_default = {}
+    for rule in putaway_rules:
+        if rule.product_id:
+            putaway_exact.setdefault((rule.warehouse_id, rule.product_id), rule.destination_location)
+        else:
+            putaway_default.setdefault(rule.warehouse_id, rule.destination_location)
+    movement_locations = {}
+    for move in pending:
+        detail = movement_details.get(move.pk)
+        if detail:
+            movement_locations[move.pk] = detail.location
+        elif move.direction == StockMove.Direction.IN:
+            movement_locations[move.pk] = putaway_exact.get(
+                (move.warehouse_id, move.product_id),
+                putaway_default.get(move.warehouse_id, locations[move.warehouse_id]),
+            )
+        else:
+            movement_locations[move.pk] = locations[move.warehouse_id]
+    keys = set()
+    for move in pending:
+        detail = movement_details.get(move.pk)
+        keys.add(
+            (
+                move.product_id,
+                movement_locations[move.pk].pk,
+                detail.lot_id if detail else None,
+                detail.ownership_type if detail else InventoryStockBalance.OwnershipType.COMPANY,
+                detail.owner_vendor_id if detail else None,
+            )
+        )
     product_ids = sorted({key[0] for key in keys})
     location_ids = sorted({key[1] for key in keys})
+    lot_ids = sorted({key[2] for key in keys if key[2]})
+    vendor_ids = sorted({key[4] for key in keys if key[4]})
     locations_by_id = {row.pk: row for row in locations.values()}
+    locations_by_id.update(
+        {
+            row.pk: row
+            for row in InventoryLocation.objects.filter(pk__in=location_ids).order_by("pk")
+        }
+    )
+    lot_filter = Q(lot__isnull=True)
+    if lot_ids:
+        lot_filter |= Q(lot_id__in=lot_ids)
 
+    ownership_filter = Q(
+        ownership_type=InventoryStockBalance.OwnershipType.COMPANY,
+        owner_vendor__isnull=True,
+    )
+    if vendor_ids:
+        ownership_filter |= Q(
+            ownership_type=InventoryStockBalance.OwnershipType.VENDOR,
+            owner_vendor_id__in=vendor_ids,
+        )
     balances = {
-        (row.product_id, row.location_id): row
+        (row.product_id, row.location_id, row.lot_id, row.ownership_type, row.owner_vendor_id): row
         for row in InventoryStockBalance.objects.select_for_update(of=("self",)).filter(
             product_id__in=product_ids,
             location_id__in=location_ids,
-            lot__isnull=True,
-            ownership_type=InventoryStockBalance.OwnershipType.COMPANY,
-            owner_vendor__isnull=True,
+        ).filter(
+            lot_filter,
+            ownership_filter,
         )
     }
     missing_balances = []
-    for product_id, location_id in sorted(keys):
-        if (product_id, location_id) in balances:
+    for product_id, location_id, lot_id, ownership_type, owner_vendor_id in sorted(keys):
+        key = (product_id, location_id, lot_id, ownership_type, owner_vendor_id)
+        if key in balances:
             continue
         location = locations_by_id[location_id]
         missing_balances.append(
@@ -609,6 +1297,9 @@ def apply_stock_moves_to_balances(stock_moves, *, allow_negative=False):
                 product_id=product_id,
                 warehouse_id=location.warehouse_id,
                 location_id=location_id,
+                lot_id=lot_id,
+                ownership_type=ownership_type,
+                owner_vendor_id=owner_vendor_id,
                 qty_on_hand=ZERO,
                 qty_reserved=ZERO,
                 qty_available=ZERO,
@@ -621,13 +1312,13 @@ def apply_stock_moves_to_balances(stock_moves, *, allow_negative=False):
             batch_size=500,
         )
         balances = {
-            (row.product_id, row.location_id): row
+            (row.product_id, row.location_id, row.lot_id, row.ownership_type, row.owner_vendor_id): row
             for row in InventoryStockBalance.objects.select_for_update(of=("self",)).filter(
                 product_id__in=product_ids,
                 location_id__in=location_ids,
-                lot__isnull=True,
-                ownership_type=InventoryStockBalance.OwnershipType.COMPANY,
-                owner_vendor__isnull=True,
+            ).filter(
+                lot_filter,
+                ownership_filter,
             )
         }
 
@@ -640,10 +1331,25 @@ def apply_stock_moves_to_balances(stock_moves, *, allow_negative=False):
     earliest_incoming = {}
     moves_by_key = {}
     for move in pending:
-        location = locations[move.warehouse_id]
-        key = (move.product_id, location.pk)
-        if move.company_id != location.company_id or move.product.company_id != location.company_id:
+        detail = movement_details.get(move.pk)
+        location = movement_locations[move.pk]
+        lot_id = detail.lot_id if detail else None
+        ownership_type = detail.ownership_type if detail else InventoryStockBalance.OwnershipType.COMPANY
+        owner_vendor_id = detail.owner_vendor_id if detail else None
+        key = (move.product_id, location.pk, lot_id, ownership_type, owner_vendor_id)
+        if (
+            move.company_id != location.company_id
+            or move.product.company_id != location.company_id
+            or location.warehouse_id != move.warehouse_id
+        ):
             raise ValidationError("Stock move product, warehouse, and company must use one company scope.")
+        if detail and detail.lot_id and detail.lot.product_id != move.product_id:
+            raise ValidationError("Movement lot must belong to the Stock Move product.")
+        if ownership_type == InventoryStockBalance.OwnershipType.VENDOR:
+            if not owner_vendor_id or detail.owner_vendor.company_id != move.company_id:
+                raise ValidationError("Vendor-owned movement requires a vendor in the Stock Move company.")
+        elif owner_vendor_id:
+            raise ValidationError("Company-owned movement cannot carry an owner vendor.")
         delta = move.quantity if move.direction == StockMove.Direction.IN else -move.quantity
         deltas[key] += delta
         latest_move[key] = move
@@ -657,7 +1363,7 @@ def apply_stock_moves_to_balances(stock_moves, *, allow_negative=False):
     for key, delta in deltas.items():
         balance = balances[key]
         resulting = balance.qty_on_hand + delta
-        if not allow_negative and resulting < balance.qty_reserved:
+        if not allow_negative and resulting < max(balance.qty_reserved, ZERO):
             raise ValidationError(
                 f"Insufficient stock for {balance.product} in {balance.warehouse}. "
                 f"Available: {balance.qty_available}."
@@ -674,6 +1380,7 @@ def apply_stock_moves_to_balances(stock_moves, *, allow_negative=False):
         ["qty_on_hand", "qty_available", "last_move", "incoming_date", "updated_at"],
         batch_size=500,
     )
+    refresh_inventory_location_capacity(location_ids)
     InventoryBalanceEvent.objects.bulk_create(
         [
             InventoryBalanceEvent(
@@ -686,6 +1393,8 @@ def apply_stock_moves_to_balances(stock_moves, *, allow_negative=False):
         ],
         batch_size=500,
     )
+    ensure_inventory_cost_layers(pending)
+    _emit_inventory_accounting_events(pending)
     return len(pending)
 
 
@@ -836,6 +1545,16 @@ def confirm_stock_count(stock_count, actor):
                 lot_id=balance.lot_id,
                 system_qty=balance.qty_on_hand,
                 counted_qty=counted,
+                unit_cost=(
+                    balance.unit_cost
+                    if balance.unit_cost > ZERO
+                    else (balance.product.purchase_price or ZERO)
+                ),
+                final_unit_cost=(
+                    balance.unit_cost
+                    if balance.unit_cost > ZERO
+                    else (balance.product.purchase_price or ZERO)
+                ),
                 difference_qty=counted - balance.qty_on_hand,
                 line_source=InventoryStockCountLine.LineSource.BALANCE,
             )
@@ -862,6 +1581,12 @@ def confirm_stock_count(stock_count, actor):
                 "Narrow the product scope."
             )
         anchor = _zero_stock_anchor(locked, locations)
+        zero_product_costs = {
+            row["pk"]: row["purchase_price"] or ZERO
+            for row in Product.objects.filter(pk__in=zero_product_ids).values(
+                "pk", "purchase_price"
+            )
+        }
         lines.extend(
             InventoryStockCountLine(
                 stock_count=locked,
@@ -869,6 +1594,8 @@ def confirm_stock_count(stock_count, actor):
                 location_id=anchor.pk,
                 system_qty=ZERO,
                 counted_qty=ZERO,
+                unit_cost=zero_product_costs.get(product_id, ZERO),
+                final_unit_cost=zero_product_costs.get(product_id, ZERO),
                 difference_qty=ZERO,
                 line_source=InventoryStockCountLine.LineSource.NO_STOCK,
             )
@@ -1074,6 +1801,57 @@ def validate_stock_count(stock_count, actor):
     ]
     if stock_moves:
         StockMove.objects.bulk_create(stock_moves, batch_size=500)
+        InventoryMovementDetail.objects.bulk_create(
+            [
+                InventoryMovementDetail(
+                    stock_move=move,
+                    location_id=line.location_id,
+                    lot_id=line.lot_id,
+                )
+                for line, move in zip(adjustment_lines, stock_moves)
+            ],
+            batch_size=500,
+        )
+
+    stock_count_account_overrides = {}
+    if stock_moves:
+        # Stock Count adjustments are bulk-created by design, so materialize
+        # their inbound receipt layer explicitly before crossing into Finance.
+        ensure_inventory_cost_layers(
+            stock_moves,
+            unit_cost_overrides={
+                move.pk: line.unit_cost
+                for line, move in zip(adjustment_lines, stock_moves)
+                if move.direction == StockMove.Direction.IN
+            },
+        )
+        from modules.finance.models import InventoryAccountingSettings
+
+        accounting_config = InventoryAccountingSettings.objects.filter(
+            company_id=locked.company_id
+        ).first()
+        if accounting_config:
+            gain_account_id = (
+                locked.inv_gain_account_id
+                or accounting_config.stock_count_gain_account_id
+                or accounting_config.variance_account_id
+            )
+            loss_account_id = (
+                locked.inv_loss_account_id
+                or accounting_config.stock_count_loss_account_id
+                or accounting_config.variance_account_id
+            )
+            for line, move in zip(adjustment_lines, stock_moves):
+                if line.difference_qty > ZERO:
+                    stock_count_account_overrides[move.pk] = {
+                        "debit_account_id": accounting_config.inventory_account_id,
+                        "credit_account_id": gain_account_id,
+                    }
+                elif line.difference_qty < ZERO:
+                    stock_count_account_overrides[move.pk] = {
+                        "debit_account_id": loss_account_id,
+                        "credit_account_id": accounting_config.inventory_account_id,
+                    }
 
     now = timezone.now()
     for product in products.values():
@@ -1113,11 +1891,22 @@ def validate_stock_count(stock_count, actor):
             ],
             batch_size=500,
         )
+        _emit_inventory_accounting_events(
+            stock_moves,
+            account_overrides=stock_count_account_overrides,
+        )
+        refresh_inventory_location_capacity(
+            [balance.location_id for balance in changed_balances]
+        )
     InventoryStockCountLine.objects.bulk_update(
         lines,
         ["difference_qty", "adjustment_stock_move", "updated_at"],
         batch_size=500,
     )
+
+    from modules.finance.services import post_inventory_stock_count_revaluations
+
+    post_inventory_stock_count_revaluations(locked, lines, actor)
 
     affected_lot_ids = sorted({line.lot_id for line in adjustment_lines if line.lot_id})
     if affected_lot_ids:
@@ -1256,8 +2045,8 @@ def reserve_inventory(reservation, actor):
         company_id=locked.company_id,
         warehouse_id=locked.warehouse_id,
         product_id=locked.product_id,
-        ownership_type=InventoryStockBalance.OwnershipType.COMPANY,
-        owner_vendor__isnull=True,
+        ownership_type=locked.ownership_type,
+        owner_vendor_id=locked.owner_vendor_id,
         location__usage=InventoryLocation.Usage.INTERNAL,
         location__active=True,
         location__is_expired_location=False,
@@ -1447,7 +2236,10 @@ def consume_inventory_reservation(reservation, actor):
             raise ValidationError("Reserved stock is no longer sufficient; consumption was rolled back.")
 
     product = Product.objects.select_for_update(of=("self",)).get(pk=locked.product_id)
-    if product.current_stock < total_quantity:
+    if (
+        locked.ownership_type == InventoryStockBalance.OwnershipType.COMPANY
+        and product.current_stock < total_quantity
+    ):
         raise ValidationError(
             f"Global product stock is insufficient. Available: {product.current_stock}."
         )
@@ -1466,6 +2258,19 @@ def consume_inventory_reservation(reservation, actor):
         for allocation in allocations
     ]
     StockMove.objects.bulk_create(stock_moves, batch_size=500)
+    InventoryMovementDetail.objects.bulk_create(
+        [
+            InventoryMovementDetail(
+                stock_move=move,
+                location_id=balances[allocation.balance_id].location_id,
+                lot_id=balances[allocation.balance_id].lot_id,
+                ownership_type=locked.ownership_type,
+                owner_vendor_id=locked.owner_vendor_id,
+            )
+            for allocation, move in zip(allocations, stock_moves)
+        ],
+        batch_size=500,
+    )
 
     now = timezone.now()
     events = []
@@ -1494,14 +2299,16 @@ def consume_inventory_reservation(reservation, actor):
         batch_size=500,
     )
     InventoryBalanceEvent.objects.bulk_create(events, batch_size=500)
+    _emit_inventory_accounting_events(stock_moves)
     InventoryReservationAllocation.objects.bulk_update(
         allocations,
         ["stock_move"],
         batch_size=500,
     )
-    product.current_stock -= total_quantity
-    product.updated_at = now
-    Product.objects.bulk_update([product], ["current_stock", "updated_at"])
+    if locked.ownership_type == InventoryStockBalance.OwnershipType.COMPANY:
+        product.current_stock -= total_quantity
+        product.updated_at = now
+        Product.objects.bulk_update([product], ["current_stock", "updated_at"])
 
     if affected_lot_ids:
         lot_totals = {
@@ -1891,6 +2698,8 @@ def consume_inventory_reservations_batch(reservations, actor):
             balance.company_id != reservation.company_id
             or balance.product_id != reservation.product_id
             or balance.warehouse_id != reservation.warehouse_id
+            or balance.ownership_type != reservation.ownership_type
+            or balance.owner_vendor_id != reservation.owner_vendor_id
         ):
             raise ValidationError("A Reservation allocation moved outside its original scope.")
         if not balance.location.active or balance.location.is_expired_location:
@@ -1907,7 +2716,8 @@ def consume_inventory_reservations_batch(reservations, actor):
 
     product_deltas = defaultdict(Decimal)
     for reservation in locked:
-        product_deltas[reservation.product_id] += reservation.reserved_quantity
+        if reservation.ownership_type == InventoryStockBalance.OwnershipType.COMPANY:
+            product_deltas[reservation.product_id] += reservation.reserved_quantity
     products = Product.objects.select_for_update(of=("self",)).filter(
         pk__in=sorted(product_deltas)
     ).in_bulk()
@@ -1934,6 +2744,19 @@ def consume_inventory_reservations_batch(reservations, actor):
             )
         )
     StockMove.objects.bulk_create(stock_moves, batch_size=500)
+    InventoryMovementDetail.objects.bulk_create(
+        [
+            InventoryMovementDetail(
+                stock_move=move,
+                location_id=balances[allocation.balance_id].location_id,
+                lot_id=balances[allocation.balance_id].lot_id,
+                ownership_type=reservation_by_id[allocation.reservation_id].ownership_type,
+                owner_vendor_id=reservation_by_id[allocation.reservation_id].owner_vendor_id,
+            )
+            for allocation, move in zip(allocations, stock_moves)
+        ],
+        batch_size=500,
+    )
 
     now = timezone.now()
     events = []
@@ -1962,20 +2785,22 @@ def consume_inventory_reservations_batch(reservations, actor):
         batch_size=500,
     )
     InventoryBalanceEvent.objects.bulk_create(events, batch_size=500)
+    _emit_inventory_accounting_events(stock_moves)
     InventoryReservationAllocation.objects.bulk_update(
         allocations,
         ["stock_move"],
         batch_size=500,
     )
-    for product_id, quantity in product_deltas.items():
-        product = products[product_id]
-        product.current_stock -= quantity
-        product.updated_at = now
-    Product.objects.bulk_update(
-        list(products.values()),
-        ["current_stock", "updated_at"],
-        batch_size=MAX_RESERVATION_BATCH,
-    )
+    if product_deltas:
+        for product_id, quantity in product_deltas.items():
+            product = products[product_id]
+            product.current_stock -= quantity
+            product.updated_at = now
+        Product.objects.bulk_update(
+            list(products.values()),
+            ["current_stock", "updated_at"],
+            batch_size=MAX_RESERVATION_BATCH,
+        )
 
     if affected_lot_ids:
         lot_totals = {
@@ -2520,4 +3345,656 @@ def evaluate_replenishment_rules(reorder_rules, *, as_of=None):
             ],
             batch_size=MAX_REPLENISHMENT_RULE_BATCH,
         )
+    _materialize_internal_replenishment_transfers(
+        [*new_snapshots, *changed_snapshots],
+        transfer_date=evaluation_date,
+    )
     return due_count
+
+
+@transaction.atomic
+def _materialize_internal_replenishment_transfers(snapshots, *, transfer_date):
+    """Create linked Draft transfers for due Internal snapshots in one batch."""
+    snapshot_ids = sorted({snapshot.pk for snapshot in snapshots if snapshot.pk})
+    if not snapshot_ids:
+        return 0
+    candidates = list(
+        InventoryReplenishmentSnapshot.objects.select_for_update(of=("self",))
+        .filter(
+            pk__in=snapshot_ids,
+            status=InventoryReplenishmentSnapshot.Status.DUE,
+            route=InventoryReorderRule.Route.INTERNAL,
+            inventory_transfer__isnull=True,
+            suggested_quantity__gt=ZERO,
+        )
+        .select_related("product", "warehouse", "source_warehouse")
+        .order_by("pk")[: MAX_REPLENISHMENT_RULE_BATCH + 1]
+    )
+    if len(candidates) > MAX_REPLENISHMENT_RULE_BATCH:
+        raise ValidationError(
+            f"Internal replenishment transfer creation supports at most "
+            f"{MAX_REPLENISHMENT_RULE_BATCH} snapshots."
+        )
+    if not candidates:
+        return 0
+    transfers = []
+    for snapshot in candidates:
+        if snapshot.source_warehouse_id == snapshot.warehouse_id:
+            raise ValidationError("Internal replenishment source and destination warehouses must differ.")
+        if snapshot.source_warehouse.company_id != snapshot.company_id:
+            raise ValidationError("Internal replenishment warehouses must use one company scope.")
+        transfers.append(
+            InventoryTransfer(
+                company_id=snapshot.company_id,
+                branch_id=snapshot.branch_id,
+                reference=f"IT-REP-{transfer_date:%Y%m%d}-{uuid4().hex[:8].upper()}",
+                source_warehouse_id=snapshot.source_warehouse_id,
+                destination_warehouse_id=snapshot.warehouse_id,
+                transfer_date=transfer_date,
+                notes=f"Generated automatically from Inventory replenishment snapshot {snapshot.pk}.",
+            )
+        )
+    # scale-guard: allow SG003 — complete Internal-route hand-off is bounded by
+    # the validated 250-snapshot evaluation transaction.
+    InventoryTransfer.objects.bulk_create(
+        transfers,
+        batch_size=MAX_REPLENISHMENT_RULE_BATCH,
+    )
+    InventoryTransferLine.objects.bulk_create(
+        [
+            InventoryTransferLine(
+                transfer=transfer,
+                product_id=snapshot.product_id,
+                quantity=snapshot.suggested_quantity,
+            )
+            for snapshot, transfer in zip(candidates, transfers)
+        ],
+        batch_size=MAX_REPLENISHMENT_RULE_BATCH,
+    )
+    now = timezone.now()
+    for snapshot, transfer in zip(candidates, transfers):
+        snapshot.inventory_transfer_id = transfer.pk
+        snapshot.updated_at = now
+    InventoryReplenishmentSnapshot.objects.bulk_update(
+        candidates,
+        ["inventory_transfer", "updated_at"],
+        batch_size=MAX_REPLENISHMENT_RULE_BATCH,
+    )
+    return len(transfers)
+
+
+@transaction.atomic
+def create_purchase_request_from_replenishment(snapshot, actor):
+    """Create one idempotent Purchase Request for a due Buy snapshot.
+
+    Inventory owns the replenishment decision; Purchase owns the resulting
+    procurement document. The link is persisted on the snapshot so retries
+    return the original request instead of creating duplicate demand.
+    """
+    from modules.purchase.models import PurchaseRequest, PurchaseRequestLine
+
+    if not actor or not getattr(actor, "is_authenticated", False):
+        raise ValidationError("A logged-in user is required to create a Purchase Request.")
+    locked = (
+        InventoryReplenishmentSnapshot.objects.select_for_update(of=("self",))
+        .select_related("product", "warehouse", "vendor")
+        .get(pk=snapshot.pk)
+    )
+    if locked.purchase_request_id:
+        return locked
+    if locked.status != InventoryReplenishmentSnapshot.Status.DUE:
+        raise ValidationError("Only a due replenishment snapshot can create a Purchase Request.")
+    if locked.route != InventoryReorderRule.Route.BUY:
+        raise ValidationError("Only Buy replenishment snapshots can create a Purchase Request.")
+    if locked.suggested_quantity <= ZERO:
+        raise ValidationError("The replenishment snapshot has no positive suggested quantity.")
+
+    suffix = uuid4().hex[:8].upper()
+    vendor_note = (
+        f" Suggested vendor: {locked.vendor.name}."
+        if locked.vendor_id
+        else " No vendor was configured on the reorder rule."
+    )
+    purchase_request = PurchaseRequest.objects.create(
+        company_id=locked.company_id,
+        number=f"PR-INV-{timezone.localdate():%Y%m%d}-{suffix}",
+        requestor=actor,
+        request_date=timezone.localdate(),
+        required_date=locked.need_by_date,
+        destination_warehouse_id=locked.warehouse_id,
+        justification=(
+            f"Inventory replenishment for {locked.product.sku} at "
+            f"{locked.warehouse.code}."
+        ),
+        notes=(
+            f"Generated from Inventory replenishment snapshot {locked.pk}."
+            f"{vendor_note}"
+        ),
+        status=PurchaseRequest.Status.DRAFT,
+    )
+    PurchaseRequestLine.objects.create(
+        request=purchase_request,
+        product_id=locked.product_id,
+        description=f"Replenish {locked.product.sku} - {locked.product.name}",
+        quantity=locked.suggested_quantity,
+        expected_date=locked.need_by_date,
+        destination_warehouse_id=locked.warehouse_id,
+        line_status=PurchaseRequestLine.Status.DRAFT,
+    )
+    locked.purchase_request_id = purchase_request.pk
+    locked.updated_at = timezone.now()
+    locked.save(update_fields=["purchase_request", "updated_at"])
+    return locked
+
+
+@transaction.atomic
+def create_inventory_transfer_from_replenishment(snapshot, actor):
+    """Create one native Inventory Transfer for a due Internal rule."""
+    if not actor or not getattr(actor, "is_authenticated", False):
+        raise ValidationError("A logged-in user is required to create an Inventory Transfer.")
+    locked = (
+        InventoryReplenishmentSnapshot.objects.select_for_update(of=("self",))
+        .select_related("product", "warehouse", "source_warehouse")
+        .get(pk=snapshot.pk)
+    )
+    if locked.inventory_transfer_id:
+        return locked
+    if locked.status != InventoryReplenishmentSnapshot.Status.DUE:
+        raise ValidationError("Only a due replenishment snapshot can create an Inventory Transfer.")
+    if locked.route != InventoryReorderRule.Route.INTERNAL:
+        raise ValidationError("Only Internal replenishment snapshots can create an Inventory Transfer.")
+    if not locked.source_warehouse_id:
+        raise ValidationError("The Internal replenishment rule has no source warehouse.")
+    if locked.suggested_quantity <= ZERO:
+        raise ValidationError("The replenishment snapshot has no positive suggested quantity.")
+
+    suffix = uuid4().hex[:8].upper()
+    transfer = InventoryTransfer.objects.create(
+        company_id=locked.company_id,
+        branch_id=locked.branch_id,
+        reference=f"IT-REP-{timezone.localdate():%Y%m%d}-{suffix}",
+        source_warehouse_id=locked.source_warehouse_id,
+        destination_warehouse_id=locked.warehouse_id,
+        transfer_date=timezone.localdate(),
+        notes=f"Generated from Inventory replenishment snapshot {locked.pk} by {actor}. ",
+    )
+    InventoryTransferLine.objects.create(
+        transfer=transfer,
+        product_id=locked.product_id,
+        quantity=locked.suggested_quantity,
+    )
+    locked.inventory_transfer_id = transfer.pk
+    locked.updated_at = timezone.now()
+    locked.save(update_fields=["inventory_transfer", "updated_at"])
+    return locked
+
+
+def _locked_inventory_transfer_with_lines(transfer):
+    transfer_id = getattr(transfer, "pk", transfer)
+    locked = (
+        InventoryTransfer.objects.select_for_update(of=("self",))
+        .select_related("source_warehouse", "destination_warehouse")
+        .get(pk=transfer_id)
+    )
+    lines = list(
+        InventoryTransferLine.objects.select_for_update(of=("self",))
+        .filter(transfer_id=locked.pk)
+        .select_related("product")
+        .order_by("pk")[: MAX_INVENTORY_TRANSFER_LINES + 1]
+    )
+    if len(lines) > MAX_INVENTORY_TRANSFER_LINES:
+        raise ValidationError(
+            f"Inventory Transfer supports at most {MAX_INVENTORY_TRANSFER_LINES} lines."
+        )
+    if not lines:
+        raise ValidationError("Add at least one Inventory Transfer line.")
+    if locked.source_warehouse_id == locked.destination_warehouse_id:
+        raise ValidationError("Source and destination warehouses must differ.")
+    if locked.source_warehouse.company_id != locked.destination_warehouse.company_id:
+        raise ValidationError("Source and destination warehouses must belong to one company.")
+    for line in lines:
+        if line.quantity <= ZERO:
+            raise ValidationError("Every transfer quantity must be greater than zero.")
+        if line.product.company_id != locked.source_warehouse.company_id:
+            raise ValidationError("Every transfer product must belong to the warehouse company.")
+        if line.source_location_id and line.source_location.warehouse_id != locked.source_warehouse_id:
+            raise ValidationError("Source location must belong to the source warehouse.")
+        if line.destination_location_id and line.destination_location.warehouse_id != locked.destination_warehouse_id:
+            raise ValidationError("Destination location must belong to the destination warehouse.")
+        if line.lot_id and line.lot.product_id != line.product_id:
+            raise ValidationError("Transfer lot must belong to the transfer product.")
+        if line.ownership_type == InventoryStockBalance.OwnershipType.VENDOR and not line.owner_vendor_id:
+            raise ValidationError("Vendor-owned transfer requires an owner vendor.")
+        if line.ownership_type == InventoryStockBalance.OwnershipType.COMPANY and line.owner_vendor_id:
+            raise ValidationError("Company-owned transfer cannot have an owner vendor.")
+        if line.owner_vendor_id and line.owner_vendor.company_id != locked.source_warehouse.company_id:
+            raise ValidationError("Transfer owner vendor must belong to the transfer company.")
+    return locked, lines
+
+
+@transaction.atomic
+def ready_inventory_transfer(transfer, actor=None):
+    locked, _lines = _locked_inventory_transfer_with_lines(transfer)
+    if locked.status != InventoryTransfer.Status.DRAFT:
+        raise ValidationError("Only a Draft Inventory Transfer can be marked Ready.")
+    if getattr(locked, "approval_status", "approved") != "approved":
+        raise ValidationError("Inventory Transfer must be approved before it can be marked Ready.")
+    locked.status = InventoryTransfer.Status.READY
+    locked.save(update_fields=["status", "updated_at"])
+    return locked
+
+
+@transaction.atomic
+def dispatch_inventory_transfer(transfer, actor=None):
+    locked, _lines = _locked_inventory_transfer_with_lines(transfer)
+    if locked.status != InventoryTransfer.Status.READY:
+        raise ValidationError("Only a Ready Inventory Transfer can be dispatched.")
+    locked.status = InventoryTransfer.Status.IN_TRANSIT
+    locked.save(update_fields=["status", "updated_at"])
+    return locked
+
+
+@transaction.atomic
+def complete_inventory_transfer(transfer, actor):
+    locked, lines = _locked_inventory_transfer_with_lines(transfer)
+    if locked.status != InventoryTransfer.Status.IN_TRANSIT:
+        raise ValidationError("Only an In Transit Inventory Transfer can be completed.")
+    if actor is None:
+        raise ValidationError("A user is required to post Inventory Transfers.")
+    if any(line.source_stock_move_id or line.destination_stock_move_id for line in lines):
+        raise ValidationError("This Inventory Transfer already has posted stock movements.")
+
+    product_ids = sorted({line.product_id for line in lines})
+    products = Product.objects.select_for_update().in_bulk(product_ids)
+    requested = defaultdict(Decimal)
+    for line in lines:
+        requested[line.product_id] += line.quantity
+    source_balances = {
+        row["product_id"]: row["balance"] or ZERO
+        for row in StockMove.objects.filter(
+            company_id=locked.source_warehouse.company_id,
+            warehouse_id=locked.source_warehouse_id,
+            product_id__in=product_ids,
+        )
+        .order_by()
+        .values("product_id")
+        .annotate(
+            balance=Sum(
+                Case(
+                    When(direction=StockMove.Direction.IN, then=F("quantity")),
+                    default=-F("quantity"),
+                    output_field=DecimalField(max_digits=18, decimal_places=3),
+                )
+            )
+        )
+    }
+    for product_id, quantity in requested.items():
+        available = source_balances.get(product_id, ZERO)
+        if available < quantity:
+            raise ValidationError(
+                f"Insufficient stock for {products[product_id]} in "
+                f"{locked.source_warehouse}. Available: {available}."
+            )
+
+    note = f"Inventory transfer {locked.reference}."
+    stock_moves = []
+    for line in lines:
+        stock_moves.extend(
+            [
+                StockMove(
+                    company_id=locked.source_warehouse.company_id,
+                    product_id=line.product_id,
+                    warehouse_id=locked.source_warehouse_id,
+                    direction=StockMove.Direction.OUT,
+                    quantity=line.quantity,
+                    reference=locked.reference,
+                    movement_date=locked.transfer_date,
+                    note=note,
+                    created_by=actor,
+                ),
+                StockMove(
+                    company_id=locked.destination_warehouse.company_id,
+                    product_id=line.product_id,
+                    warehouse_id=locked.destination_warehouse_id,
+                    direction=StockMove.Direction.IN,
+                    quantity=line.quantity,
+                    reference=locked.reference,
+                    movement_date=locked.transfer_date,
+                    note=note,
+                    created_by=actor,
+                ),
+            ]
+        )
+    StockMove.objects.bulk_create(stock_moves, batch_size=MAX_INVENTORY_TRANSFER_LINES * 2)
+    default_locations = ensure_default_internal_locations(
+        [locked.source_warehouse_id, locked.destination_warehouse_id]
+    )
+    movement_details = []
+    for index, line in enumerate(lines):
+        movement_details.extend(
+            [
+                InventoryMovementDetail(
+                    stock_move=stock_moves[index * 2],
+                    location_id=(
+                        line.source_location_id
+                        or default_locations[locked.source_warehouse_id].pk
+                    ),
+                    lot_id=line.lot_id,
+                    ownership_type=line.ownership_type,
+                    owner_vendor_id=line.owner_vendor_id,
+                ),
+                InventoryMovementDetail(
+                    stock_move=stock_moves[index * 2 + 1],
+                    location_id=(
+                        line.destination_location_id
+                        or default_locations[locked.destination_warehouse_id].pk
+                    ),
+                    lot_id=line.lot_id,
+                    ownership_type=line.ownership_type,
+                    owner_vendor_id=line.owner_vendor_id,
+                ),
+            ]
+        )
+    InventoryMovementDetail.objects.bulk_create(
+        movement_details,
+        batch_size=MAX_INVENTORY_TRANSFER_LINES * 2,
+    )
+    apply_stock_moves_to_balances(stock_moves)
+    now = timezone.now()
+    for index, line in enumerate(lines):
+        line.source_stock_move_id = stock_moves[index * 2].pk
+        line.destination_stock_move_id = stock_moves[index * 2 + 1].pk
+        line.updated_at = now
+    InventoryTransferLine.objects.bulk_update(
+        lines,
+        ["source_stock_move", "destination_stock_move", "updated_at"],
+        batch_size=MAX_INVENTORY_TRANSFER_LINES,
+    )
+    locked.status = InventoryTransfer.Status.DONE
+    locked.save(update_fields=["status", "updated_at"])
+    return locked
+
+
+@transaction.atomic
+def cancel_inventory_transfer(transfer, actor=None):
+    transfer_id = getattr(transfer, "pk", transfer)
+    locked = InventoryTransfer.objects.select_for_update().get(pk=transfer_id)
+    if locked.status not in {InventoryTransfer.Status.DRAFT, InventoryTransfer.Status.READY}:
+        raise ValidationError("Only a Draft or Ready Inventory Transfer can be cancelled.")
+    locked.status = InventoryTransfer.Status.CANCELLED
+    locked.save(update_fields=["status", "updated_at"])
+    return locked
+
+
+def submit_inventory_approval(target, actor=None):
+    del actor
+    if getattr(target, "status", None) != target.Status.DRAFT:
+        raise ValidationError("Only Draft Inventory documents can be submitted for approval.")
+    target.approval_status = target.ApprovalStatus.PENDING
+    target.save(update_fields=["approval_status", "updated_at"])
+    return target
+
+
+def inventory_approval_lifecycle(target, action, actor=None, reason=""):
+    del actor, reason
+    if action == "reset" and target.approval_status == target.ApprovalStatus.REJECTED:
+        target.approval_status = target.ApprovalStatus.APPROVED
+        target.save(update_fields=["approval_status", "updated_at"])
+        return target
+    if action == "cancel" and target.status == target.Status.DRAFT:
+        target.status = target.Status.CANCELLED
+        target.save(update_fields=["status", "updated_at"])
+        return target
+    raise ValidationError("This Inventory document has no supported approval lifecycle action.")
+
+
+def inventory_approval_result(target, action, actor=None, reason=""):
+    del actor
+    if target.approval_status != target.ApprovalStatus.PENDING:
+        raise ValidationError("Only a pending Inventory approval can be decided.")
+    if action == "approve":
+        target.approval_status = target.ApprovalStatus.APPROVED
+    elif action == "reject":
+        target.approval_status = target.ApprovalStatus.REJECTED
+        if hasattr(target, "notes") and reason:
+            target.notes = f"{target.notes}\nRejected: {reason}".strip()
+    else:
+        raise ValidationError("Unsupported Inventory approval decision.")
+    fields = ["approval_status", "updated_at"]
+    if hasattr(target, "notes") and action == "reject":
+        fields.append("notes")
+    target.save(update_fields=fields)
+    return target
+
+
+@transaction.atomic
+def create_inventory_route_execution(route_rule, *, product, quantity, actor, lot=None, notes=""):
+    if actor is None:
+        raise ValidationError("A user is required to create a route execution.")
+    rule = InventoryRouteRule.objects.select_related(
+        "warehouse", "source_location", "destination_location", "intermediate_location"
+    ).get(pk=getattr(route_rule, "pk", route_rule))
+    if not rule.active:
+        raise ValidationError("Only active route rules can create executions.")
+    if not rule.source_location_id or not rule.destination_location_id:
+        raise ValidationError("Route rules require source and destination locations before execution.")
+    execution = InventoryRouteExecution.objects.create(
+        company_id=rule.company_id,
+        branch_id=rule.warehouse.branch_id,
+        warehouse_id=rule.warehouse_id,
+        route_rule=rule,
+        product=product,
+        lot=lot,
+        quantity=quantity,
+        created_by=actor,
+        notes=notes,
+    )
+    pairs = []
+    if rule.route_type == InventoryRouteRule.RouteType.CROSS_DOCK and rule.intermediate_location_id:
+        pairs = [
+            ("cross_dock_in", rule.source_location, rule.intermediate_location),
+            ("cross_dock_out", rule.intermediate_location, rule.destination_location),
+        ]
+    else:
+        pairs = [(rule.route_type, rule.source_location, rule.destination_location)]
+    InventoryRouteStep.objects.bulk_create(
+        [
+            InventoryRouteStep(
+                execution=execution,
+                sequence=(index + 1) * 10,
+                step_type=step_type,
+                source_location=source,
+                destination_location=destination,
+            )
+            for index, (step_type, source, destination) in enumerate(pairs)
+        ],
+        batch_size=10,
+    )
+    return execution
+
+
+@transaction.atomic
+def start_inventory_route_execution(execution, actor=None):
+    locked = InventoryRouteExecution.objects.select_for_update(of=("self",)).get(pk=getattr(execution, "pk", execution))
+    if locked.approval_status != InventoryRouteExecution.ApprovalStatus.APPROVED:
+        raise ValidationError("Route execution must be approved before starting.")
+    if locked.status != InventoryRouteExecution.Status.DRAFT:
+        raise ValidationError("Only Draft route executions can start.")
+    if not locked.steps.exists():
+        raise ValidationError("Route execution has no steps.")
+    locked.status = InventoryRouteExecution.Status.IN_PROGRESS
+    locked.save(update_fields=["status", "updated_at"])
+    return locked
+
+
+@transaction.atomic
+def complete_inventory_route_step(execution, actor):
+    if actor is None:
+        raise ValidationError("A user is required to complete a route step.")
+    locked = InventoryRouteExecution.objects.select_for_update(of=("self",)).select_related("product", "warehouse", "lot").get(pk=getattr(execution, "pk", execution))
+    if locked.status != InventoryRouteExecution.Status.IN_PROGRESS:
+        raise ValidationError("Only an In Progress route execution can complete a step.")
+    step = (
+        InventoryRouteStep.objects.select_for_update(of=("self",))
+        .filter(execution_id=locked.pk, status=InventoryRouteStep.Status.PENDING)
+        .select_related("source_location", "destination_location")
+        .order_by("sequence", "pk")
+        .first()
+    )
+    if step is None:
+        raise ValidationError("No pending route step remains.")
+    balance_query = InventoryStockBalance.objects.select_for_update(of=("self",)).filter(
+        company_id=locked.company_id,
+        warehouse_id=locked.warehouse_id,
+        product_id=locked.product_id,
+        location_id=step.source_location_id,
+        lot_id=locked.lot_id,
+        ownership_type=InventoryStockBalance.OwnershipType.COMPANY,
+        owner_vendor__isnull=True,
+    )
+    balance = balance_query.first()
+    if balance is None or balance.qty_available < locked.quantity:
+        raise ValidationError("The route source location has insufficient available stock.")
+    moves = [
+        StockMove(
+            company_id=locked.company_id,
+            product_id=locked.product_id,
+            warehouse_id=locked.warehouse_id,
+            direction=StockMove.Direction.OUT,
+            quantity=locked.quantity,
+            reference=locked.reference,
+            movement_date=timezone.localdate(),
+            note=f"Route step {step.step_type} out.",
+            created_by=actor,
+        ),
+        StockMove(
+            company_id=locked.company_id,
+            product_id=locked.product_id,
+            warehouse_id=locked.warehouse_id,
+            direction=StockMove.Direction.IN,
+            quantity=locked.quantity,
+            reference=locked.reference,
+            movement_date=timezone.localdate(),
+            note=f"Route step {step.step_type} in.",
+            created_by=actor,
+        ),
+    ]
+    StockMove.objects.bulk_create(moves, batch_size=2)
+    InventoryMovementDetail.objects.bulk_create(
+        [
+            InventoryMovementDetail(stock_move=moves[0], location=step.source_location, lot=locked.lot),
+            InventoryMovementDetail(stock_move=moves[1], location=step.destination_location, lot=locked.lot),
+        ],
+        batch_size=2,
+    )
+    apply_stock_moves_to_balances(moves)
+    now = timezone.now()
+    step.status = InventoryRouteStep.Status.DONE
+    step.source_stock_move_id = moves[0].pk
+    step.destination_stock_move_id = moves[1].pk
+    step.completed_at = now
+    step.updated_at = now
+    step.save(update_fields=["status", "source_stock_move", "destination_stock_move", "completed_at", "updated_at"])
+    if not InventoryRouteStep.objects.filter(execution_id=locked.pk, status=InventoryRouteStep.Status.PENDING).exists():
+        locked.status = InventoryRouteExecution.Status.DONE
+        locked.completed_by = actor
+        locked.completed_at = now
+        locked.save(update_fields=["status", "completed_by", "completed_at", "updated_at"])
+    return locked
+
+
+@transaction.atomic
+def cancel_inventory_route_execution(execution, actor=None):
+    locked = InventoryRouteExecution.objects.select_for_update(of=("self",)).get(pk=getattr(execution, "pk", execution))
+    if locked.status not in {InventoryRouteExecution.Status.DRAFT, InventoryRouteExecution.Status.IN_PROGRESS}:
+        raise ValidationError("Only Draft or In Progress route executions can be cancelled.")
+    locked.status = InventoryRouteExecution.Status.CANCELLED
+    locked.save(update_fields=["status", "updated_at"])
+    locked.steps.filter(status=InventoryRouteStep.Status.PENDING).update(status=InventoryRouteStep.Status.CANCELLED, updated_at=timezone.now())
+    return locked
+
+
+@transaction.atomic
+def post_inventory_vendor_receipt(receipt, actor):
+    if actor is None:
+        raise ValidationError("A user is required to post a vendor receipt.")
+    locked = InventoryVendorReceipt.objects.select_for_update(of=("self",)).select_related("vendor", "product", "location").get(pk=getattr(receipt, "pk", receipt))
+    if locked.status != InventoryVendorReceipt.Status.DRAFT:
+        raise ValidationError("Only Draft vendor receipts can be posted.")
+    move = StockMove.objects.bulk_create([
+        StockMove(
+            company_id=locked.company_id,
+            product_id=locked.product_id,
+            warehouse_id=locked.warehouse_id,
+            direction=StockMove.Direction.IN,
+            quantity=locked.quantity,
+            reference=locked.reference,
+            movement_date=locked.receipt_date,
+            note=f"Vendor-owned receipt from {locked.vendor}.",
+            created_by=actor,
+        )
+    ], batch_size=1)[0]
+    InventoryMovementDetail.objects.create(
+        stock_move=move,
+        location=locked.location,
+        lot=locked.lot,
+        ownership_type=InventoryStockBalance.OwnershipType.VENDOR,
+        owner_vendor=locked.vendor,
+    )
+    apply_stock_moves_to_balances([move])
+    layer = InventoryCostLayer.objects.filter(stock_move_id=move.pk).first()
+    if layer is not None:
+        layer.unit_cost = locked.unit_cost
+        layer.total_cost = locked.quantity * locked.unit_cost
+        layer.remaining_quantity = locked.quantity
+        layer.updated_at = timezone.now()
+        layer.save(update_fields=["unit_cost", "total_cost", "remaining_quantity", "updated_at"])
+        InventoryStockBalance.objects.filter(
+            company_id=locked.company_id,
+            warehouse_id=locked.warehouse_id,
+            product_id=locked.product_id,
+            location_id=locked.location_id,
+            lot_id=locked.lot_id,
+            ownership_type=InventoryStockBalance.OwnershipType.VENDOR,
+            owner_vendor_id=locked.vendor_id,
+        ).update(unit_cost=locked.unit_cost, updated_at=timezone.now())
+    now = timezone.now()
+    locked.status = InventoryVendorReceipt.Status.POSTED
+    locked.stock_move_id = move.pk
+    locked.posted_by = actor
+    locked.posted_at = now
+    locked.save(update_fields=["status", "stock_move", "posted_by", "posted_at", "updated_at"])
+    return locked
+
+
+@transaction.atomic
+def reverse_inventory_vendor_receipt(receipt, actor):
+    if actor is None:
+        raise ValidationError("A user is required to reverse a vendor receipt.")
+    locked = InventoryVendorReceipt.objects.select_for_update(of=("self",)).select_related("stock_move", "vendor", "location", "lot").get(pk=getattr(receipt, "pk", receipt))
+    if locked.status != InventoryVendorReceipt.Status.POSTED or not locked.stock_move_id:
+        raise ValidationError("Only a posted vendor receipt can be reversed.")
+    move = StockMove.objects.bulk_create([
+        StockMove(
+            company_id=locked.company_id,
+            product_id=locked.product_id,
+            warehouse_id=locked.warehouse_id,
+            direction=StockMove.Direction.OUT,
+            quantity=locked.quantity,
+            reference=f"REV-{locked.reference}"[:80],
+            movement_date=timezone.localdate(),
+            note=f"Reversal of vendor receipt {locked.reference}.",
+            created_by=actor,
+        )
+    ], batch_size=1)[0]
+    InventoryMovementDetail.objects.create(
+        stock_move=move,
+        location=locked.location,
+        lot=locked.lot,
+        ownership_type=InventoryStockBalance.OwnershipType.VENDOR,
+        owner_vendor=locked.vendor,
+    )
+    apply_stock_moves_to_balances([move])
+    locked.status = InventoryVendorReceipt.Status.REVERSED
+    locked.save(update_fields=["status", "updated_at"])
+    return locked

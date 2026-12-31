@@ -101,6 +101,47 @@ def _post_stock_move_once(*, product, warehouse, quantity, direction, reference,
     )
 
 
+def _is_stocked_pos_product(product):
+    return product.product_type != Product.ProductType.SERVICE
+
+
+def _post_pos_order_stock(order, *, direction, actor, reference_prefix, note):
+    profile = order.session.register.profile
+    if profile is None:
+        raise ValidationError("Assign an active POS profile before posting stock.")
+    for line in order.lines.select_related("product"):
+        if not _is_stocked_pos_product(line.product):
+            continue
+        _post_stock_move_once(
+            product=line.product,
+            warehouse=profile.warehouse,
+            quantity=line.quantity,
+            direction=direction,
+            reference=f"{reference_prefix}-{line.pk}",
+            actor=actor,
+            note=note,
+        )
+
+
+def _post_pos_return_stock(return_lines, *, order, actor):
+    profile = order.session.register.profile
+    if profile is None:
+        raise ValidationError("Assign an active POS profile before posting returned stock.")
+    for return_line in return_lines:
+        product = return_line.source_line.product
+        if not _is_stocked_pos_product(product):
+            continue
+        _post_stock_move_once(
+            product=product,
+            warehouse=profile.warehouse,
+            quantity=return_line.quantity,
+            direction=StockMove.Direction.IN,
+            reference=f"POS-RETURN-{return_line.return_reference}-{return_line.pk}",
+            actor=actor,
+            note=f"POS return: {order.number}",
+        )
+
+
 def _payment_reversal_balances(order):
     """Return each positive tender and its still-refundable balance."""
     rows = []
@@ -638,6 +679,13 @@ def refund_terminal_order(*, order, actor):
     locked.status = POSOrder.Status.REFUNDED
     locked.return_state = "returned"
     locked.save(update_fields=["status", "return_state", "updated_at"])
+    _post_pos_order_stock(
+        locked,
+        direction=StockMove.Direction.IN,
+        actor=actor,
+        reference_prefix=f"POS-REFUND-{locked.number}",
+        note=f"POS full refund: {locked.number}",
+    )
     if locked.restaurant_table_id:
         table = RestaurantTable.objects.select_for_update().get(pk=locked.restaurant_table_id)
         if not POSOrder.objects.filter(
@@ -716,7 +764,7 @@ def process_terminal_return(*, order, action, return_type, actor, line_quantitie
         source_order=locked, status=POSReturnLine.Status.AUTHORIZED,
         **({"return_reference": return_reference} if return_reference else {}),
     )
-    return_lines = list(authorized)
+    return_lines = list(authorized.select_related("source_line__product"))
     if not return_lines:
         raise ValidationError("No authorized return lines are waiting for completion.")
     refund_total = sum((line.refund_amount for line in return_lines), Decimal("0")).quantize(MONEY_QUANTUM)
@@ -765,6 +813,7 @@ def process_terminal_return(*, order, action, return_type, actor, line_quantitie
                     reference=f"REFUND-{locked.number}-{return_lines[0].pk}", recorded_by=actor,
                 )
     POSReturnLine.objects.filter(pk__in=[line.pk for line in return_lines]).update(status=POSReturnLine.Status.COMPLETED, updated_at=timezone.now())
+    _post_pos_return_stock(return_lines, order=locked, actor=actor)
     locked.return_state = "partially_returned" if return_type != "exchange" else "exchanged"
     locked.save(update_fields=["return_state", "updated_at"])
     publish_pos_event(
@@ -1051,6 +1100,15 @@ def pay_terminal_order(*, order, payment_method, actor, amount=None, reference="
                     quantity=line.quantity, notes=line.notes, unit=line.product.unit, display_sequence=line.pk,
                 )
         locked.lines.update(fnb_state="queued")
+
+    if fully_paid:
+        _post_pos_order_stock(
+            locked,
+            direction=StockMove.Direction.OUT,
+            actor=actor,
+            reference_prefix=f"POS-SALE-{locked.number}",
+            note=f"POS sale: {locked.number}",
+        )
 
     accounting = None
     if fully_paid:

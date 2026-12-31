@@ -215,8 +215,16 @@ def _terminal_context(request):
     reservations = []
     if profile:
         configured = profile.payment_method_lines.filter(selected=True, payment_method__active=True).select_related("payment_method")
-        methods = configured if profile.payment_method_lines.exists() else POSPaymentMethod.objects.filter(company_id=profile.company_id, active=True)
-        payment_methods = list(methods.order_by("sequence", "name"))
+        if profile.payment_method_lines.exists():
+            payment_methods = [
+                line.payment_method
+                for line in configured.order_by("sequence", "payment_method__name")
+            ]
+        else:
+            payment_methods = list(
+                POSPaymentMethod.objects.filter(company_id=profile.company_id, active=True)
+                .order_by("sequence", "name")
+            )
     if session and profile and profile.profile_type == POSProfile.ProfileType.FNB:
         tables = list(
             RestaurantTable.objects.filter(register=session.register)

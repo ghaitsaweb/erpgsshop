@@ -1,0 +1,15 @@
+{
+  "slug": "gs-assets",
+  "name": "GS Assets",
+  "category": "Projects & Assets",
+  "summary": "Asset register, ownership, assignment, and lifecycle master data.",
+  "icon": "AST",
+  "version": "1.0.0",
+  "status": "stable",
+  "enabled": true,
+  "sequence": 20,
+  "dependencies": ["assets", "hr"],
+  "django_app": "addons.assets.gs_assets.apps.GSAssetsConfig",
+  "urlconf": "addons.assets.gs_assets.urls",
+  "route": "/apps/assets/"
+}

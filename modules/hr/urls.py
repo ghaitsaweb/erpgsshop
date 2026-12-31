@@ -13,6 +13,7 @@ from . import (
     recruitment_views,
     recruitment_documents,
     portal_views,
+    employee_finance_views,
 )
 
 
@@ -39,6 +40,16 @@ urlpatterns = [
     path("app/payroll-report/", payroll_reports.payroll_report, name="payroll_report"),
     path("app/bonus-payslips/<int:pk>/worksheet.xlsx", bonus_worksheet.bonus_worksheet_template, name="payroll_bonus_worksheet_template"),
     path("app/bonus-payslips/<int:pk>/import/", bonus_worksheet.bonus_worksheet_import, name="payroll_bonus_worksheet_import"),
+    path("app/cash-advances/<int:pk>/disburse/", employee_finance_views.cash_advance_disburse, name="cash_advance_disburse"),
+    path("app/cash-advances/<int:pk>/return/", employee_finance_views.cash_advance_return, name="cash_advance_return"),
+    path("app/cash-advances/<int:pk>/settlement/<slug:action>/", employee_finance_views.cash_advance_settle, name="cash_advance_settle"),
+    path("app/travel-requests/<int:pk>/finance/<slug:action>/", employee_finance_views.travel_request_action, name="travel_request_finance_action"),
+    path("app/employee-loan-requests/<int:pk>/finance/schedule/", employee_finance_views.employee_loan_schedule, name="employee_loan_schedule"),
+    path("app/employee-loan-requests/<int:pk>/finance/repay/", employee_finance_views.employee_loan_repay, name="employee_loan_repay"),
+    path("app/employee-loan-requests/<int:pk>/finance/<slug:action>/", employee_finance_views.employee_loan_action, name="employee_loan_finance_action"),
+    path("app/expenses/<int:pk>/attachment/", employee_finance_views.expense_claim_attachment, name="expense_claim_attachment"),
+    path("app/expenses/<int:pk>/reimburse/", employee_finance_views.expense_claim_reimburse, name="expense_claim_reimburse"),
+    path("app/expenses/<int:pk>/tax-line/", employee_finance_views.expense_claim_tax_line, name="expense_claim_tax_line"),
     path(
         "app/payslips/<int:pk>/print.pdf",
         payroll_documents.payslip_pdf,

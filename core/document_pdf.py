@@ -1076,9 +1076,9 @@ def _footer(canvas, doc):
     canvas.restoreState()
 
 
-def render_document_pdf(entity, obj, lines, document_config, *, encryption=None):
+def render_document_pdf(entity, obj, lines, document_config, *, encryption=None, report_config=None):
     """Return a complete PDF as bytes without performing database queries."""
-    config = REPORT_CONFIG[entity]
+    config = report_config or REPORT_CONFIG[entity]
     company = _path_value(obj, config["company_path"])
     company_logo = _company_logo_flowable(company)
     brand_name = (

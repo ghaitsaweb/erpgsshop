@@ -1,0 +1,51 @@
+{% extends "base.html" %}
+
+{% block title %}Intercompany Purchase · ERP GSSHOP{% endblock %}
+
+{% block content %}
+<div class="page-head">
+  <div>
+    <p class="eyebrow">Intercompany · {{ source.number }}</p>
+    <h1>Create Intercompany Purchase</h1>
+    <p>Map the confirmed Sales Order into a draft Purchase Request in another company.</p>
+  </div>
+  <a class="btn btn-secondary" href="{{ cancel_url }}">Back to Sales Order</a>
+</div>
+
+<form method="post" class="panel form-panel">
+  {% csrf_token %}
+  <div class="form-grid">
+    <div class="field">
+      <label for="target_company">Target Company<span class="required">*</span></label>
+      <select id="target_company" name="target_company" required>
+        <option value="">Select company</option>
+        {% for company in companies %}<option value="{{ company.pk }}">{{ company.code }} · {{ company.name }}</option>{% endfor %}
+      </select>
+    </div>
+    <div class="field">
+      <label for="warehouse">Destination Warehouse<span class="required">*</span></label>
+      <select id="warehouse" name="warehouse" required>
+        <option value="">Select warehouse</option>
+        {% for warehouse in warehouses %}<option value="{{ warehouse.pk }}" data-company="{{ warehouse.company_id }}">{{ warehouse.company.name }} · {{ warehouse.code }} · {{ warehouse.name }}</option>{% endfor %}
+      </select>
+    </div>
+  </div>
+  <div class="form-actions">
+    <a class="btn btn-secondary" href="{{ cancel_url }}">Cancel</a>
+    <button class="btn btn-primary" type="submit">Create Draft Purchase Request</button>
+  </div>
+</form>
+<script>
+  (() => {
+    const company = document.getElementById('target_company');
+    const warehouse = document.getElementById('warehouse');
+    if (!company || !warehouse) return;
+    const filter = () => [...warehouse.options].forEach((option, index) => {
+      option.hidden = index > 0 && !!company.value && option.dataset.company !== company.value;
+      if (option.hidden && option.selected) warehouse.value = '';
+    });
+    company.addEventListener('change', filter);
+    filter();
+  })();
+</script>
+{% endblock %}

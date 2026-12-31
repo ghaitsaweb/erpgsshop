@@ -8,7 +8,7 @@ from django.utils import timezone
 
 from core.models import Company, Contact
 from modules.education.models import School, Student
-from modules.operations.models import Asset
+from addons.assets.gs_assets.models import Asset
 
 from .models import (
     Account,

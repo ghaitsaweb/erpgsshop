@@ -1,0 +1,13 @@
+{
+  "slug": "gs-manuf-purchase",
+  "name": "GS Manufacturing Purchase",
+  "category": "Manufacturing Add-ons",
+  "summary": "MRP shortage procurement bridge mirroring HMX core_manuf_purchase ownership.",
+  "icon": "MP",
+  "version": "1.0.0",
+  "status": "beta",
+  "enabled": true,
+  "sequence": 23,
+  "dependencies": ["manufacturing", "purchase"],
+  "django_app": "addons.manufacturing.gs_manuf_purchase.apps.GSManufacturingPurchaseConfig"
+}

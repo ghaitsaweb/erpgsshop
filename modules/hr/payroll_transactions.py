@@ -14,8 +14,11 @@ from .models import (
     ApprovalStatus,
     BonusPayslipLine,
     CashAdvance,
+    CashAdvanceDisbursement,
     EmployeeLoanRequest,
     ExpenseAdvancePayrollConfiguration,
+    HRExpenseReimbursement,
+    LeaveEncashment,
     LoanInstallment,
     LoanRepayment,
     PayrollPaymentMethod,
@@ -174,15 +177,9 @@ def stage_loan_disbursement_payroll(record, actor):
 
 @transaction.atomic
 def disburse_employee_loan_bank(record, actor=None):
-    del actor
-    loan = EmployeeLoanRequest.objects.select_for_update().get(pk=record.pk)
-    if loan.status != EmployeeLoanRequest.Status.CONFIRMED:
-        raise ValidationError("Only a confirmed Employee Loan can be disbursed.")
-    if loan.disbursement_method == PayrollPaymentMethod.PAYROLL:
-        raise ValidationError("Use Schedule in Payroll for a Payroll disbursement method.")
-    loan.status = EmployeeLoanRequest.Status.DISBURSED
-    loan.save(update_fields=["status", "updated_at"])
-    return loan
+    from .employee_finance import transition_employee_loan_request
+
+    return transition_employee_loan_request(record, "disburse", actor, reference=record.number)
 
 
 def transition_employee_loan_disbursement(record, action, actor, request=None):
@@ -192,6 +189,33 @@ def transition_employee_loan_disbursement(record, action, actor, request=None):
     if action == "schedule-payroll":
         return stage_loan_disbursement_payroll(record, actor)
     raise ValidationError("Unsupported Employee Loan disbursement action.")
+
+
+def transition_employee_loan_workflow(record, action, actor, request=None):
+    """Route the legacy entity workflow through the HR loan lifecycle owner."""
+    if action in {"disburse", "schedule-payroll"}:
+        return transition_employee_loan_disbursement(record, action, actor, request)
+    from .employee_finance import transition_employee_loan_request
+
+    action_map = {
+        "submit": "submit",
+        "confirm": "approve",
+        "refuse": "reject",
+        "activate": "activate",
+        "settle": "settle",
+        "cancel": "cancel",
+    }
+    target_action = action_map.get(action)
+    if target_action is None:
+        raise ValidationError("Unsupported Employee Loan workflow action.")
+    return transition_employee_loan_request(
+        record,
+        target_action,
+        actor,
+        reason=request.POST.get("reason", "") if request is not None else "",
+        reference=request.POST.get("reference", "") if request is not None else "",
+        amount=request.POST.get("amount") if request is not None else None,
+    )
 
 
 def _append_payload(rows, errors, *, employee_id, source, component, amount, name, sequence):
@@ -536,9 +560,37 @@ def release_generated_payroll_sources(run):
 def settle_payroll_sources(run):
     """Settle linked sources once the complete Payroll Run payment is posted."""
     now = timezone.now()
-    CashAdvance.objects.select_for_update().filter(
+    cash_advances = list(CashAdvance.objects.select_for_update().filter(
         payroll_run=run, payroll_state=PayrollSourceState.GENERATED
-    ).update(payroll_state=PayrollSourceState.SETTLED, payroll_settled_at=now, updated_at=now)
+    ))
+    for advance in cash_advances:
+        reference = f"PAYROLL-{run.pk}-{advance.number}"
+        CashAdvanceDisbursement.objects.get_or_create(
+            advance=advance,
+            reference=reference,
+            defaults={
+                "amount": advance.amount,
+                "method": CashAdvanceDisbursement.Method.PAYROLL,
+                "disbursement_date": now,
+                "status": CashAdvanceDisbursement.Status.POSTED,
+                "notes": "Settled through payroll disbursement.",
+            },
+        )
+        advance.payroll_state = PayrollSourceState.SETTLED
+        advance.payroll_settled_at = now
+        advance.disbursed_amount = advance.amount
+        advance.disbursement_reference = reference
+        advance.disbursement_date = now
+        advance.workflow_state = CashAdvance.WorkflowState.DISBURSED
+        advance.save(update_fields=[
+            "payroll_state", "payroll_settled_at", "disbursed_amount",
+            "disbursement_reference", "disbursement_date", "workflow_state", "updated_at",
+        ])
+
+    LeaveEncashment.objects.select_for_update().filter(
+        payslip__payroll_run=run,
+        status=LeaveEncashment.Status.PAYROLL_GENERATED,
+    ).update(status=LeaveEncashment.Status.DISBURSED, updated_at=now)
 
     expense_queryset = ExpenseClaim.objects.select_for_update().filter(
         payroll_run=run,
@@ -564,16 +616,38 @@ def settle_payroll_sources(run):
             closed_at=now,
             updated_at=now,
         )
+        HRExpenseReimbursement.objects.select_for_update().filter(
+            expense_id__in=expense_ids,
+            method=HRExpenseReimbursement.Method.PAYROLL,
+            status=HRExpenseReimbursement.Status.RESERVED,
+        ).update(
+            status=HRExpenseReimbursement.Status.POSTED,
+            payment_date=now,
+            updated_at=now,
+        )
 
-    EmployeeLoanRequest.objects.select_for_update().filter(
+    payroll_loans = list(EmployeeLoanRequest.objects.select_for_update().filter(
         payroll_disbursement_run=run,
         payroll_disbursement_state=PayrollSourceState.GENERATED,
-    ).update(
-        payroll_disbursement_state=PayrollSourceState.SETTLED,
-        payroll_disbursement_settled_at=now,
-        status=EmployeeLoanRequest.Status.DISBURSED,
-        updated_at=now,
-    )
+    ))
+    for loan in payroll_loans:
+        previous_loan_status = loan.status
+        reference = f"PAYROLL-{run.pk}-{loan.number}"
+        loan.payroll_disbursement_state = PayrollSourceState.SETTLED
+        loan.payroll_disbursement_settled_at = now
+        loan.status = EmployeeLoanRequest.Status.DISBURSED
+        loan.disbursement_amount = loan.amount
+        loan.disbursed_amount = loan.amount
+        loan.disbursement_reference = reference
+        loan.disbursement_date = now
+        loan.save(update_fields=[
+            "payroll_disbursement_state", "payroll_disbursement_settled_at", "status",
+            "disbursement_amount", "disbursed_amount", "disbursement_reference",
+            "disbursement_date", "updated_at",
+        ])
+        from .employee_finance import _record_loan_history
+
+        _record_loan_history(loan, previous_loan_status, "payroll-disburse", None, "Settled through payroll disbursement.")
 
     installment_queryset = LoanInstallment.objects.select_for_update().filter(
         payroll_run=run,

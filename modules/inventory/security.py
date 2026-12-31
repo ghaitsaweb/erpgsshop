@@ -16,7 +16,15 @@ INVENTORY_MODELS = {
     "inventorypackagemovementhistory",
     "inventorypackagetype",
     "inventorypicking",
+    "inventorypickingbatch",
+    "inventoryscannerdevice",
+    "inventoryshipmentchain",
+    "inventoryshipmentchainline",
     "inventorypickingline",
+    "inventorypickingscanmove",
+    "inventorypickingvalidationjob",
+    "inventoryproductbarcode",
+    "inventorypickingscanevent",
     "inventoryrouterule",
     "inventoryproofofdelivery",
     "inventorystockbalance",
@@ -33,6 +41,7 @@ INVENTORY_MODELS = {
     "inventoryvaluationsnapshot",
     "inventorycostlayer",
     "inventorycostlayerconsumption",
+    "inventorystockfinanceledger",
 }
 CORE_INVENTORY_MODELS = {"product", "warehouse", "stockmove"}
 PURCHASE_INVENTORY_MODELS = {

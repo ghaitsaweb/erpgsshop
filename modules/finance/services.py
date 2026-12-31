@@ -88,6 +88,7 @@ from .models import (
     PayrollAccountingSettings,
     PayrollComponentAccountMapping,
     InventoryAccountingSettings,
+    InventoryWarehouseAccountingRule,
     InventoryAccountingDocument,
     ExpenseAdvanceAccountingSettings,
     ExpenseAdvanceSettlement,
@@ -209,7 +210,7 @@ def _resolve_product_account_ids(company_id, products, account_field):
 
 @transaction.atomic
 def post_journal_entry(entry, actor=None):
-    locked = JournalEntry.objects.select_for_update().get(pk=entry.pk)
+    locked = JournalEntry.objects.select_for_update(of=("self",)).select_related("branch").get(pk=entry.pk)
     if locked.status != JournalEntry.Status.DRAFT:
         raise ValidationError("Only draft journal entries can be posted.")
     _assert_posting_date_is_open(locked.company_id, locked.entry_date)
@@ -221,6 +222,8 @@ def post_journal_entry(entry, actor=None):
     invalid_company = locked.lines.exclude(account__company_id=locked.company_id).exists()
     if invalid_company:
         raise ValidationError("Every journal line account must belong to the journal company.")
+    if locked.branch_id and locked.branch.company_id != locked.company_id:
+        raise ValidationError("The journal branch must belong to the journal company.")
     allocation_totals = list(
         JournalLineCostCenterAllocation.objects.filter(journal_line__entry=locked)
         .values("journal_line_id")
@@ -259,6 +262,7 @@ def reverse_journal_entry(entry, actor=None, reversal_date=None):
     )
     reversal = JournalEntry.objects.create(
         company_id=locked.company_id,
+        branch_id=locked.branch_id,
         journal_id=locked.journal_id,
         number=f"REV-{locked.number}",
         entry_date=reversal_date,
@@ -2403,37 +2407,74 @@ def _post_integration_event_atomic(event, actor=None):
     locked = AccountingIntegrationEvent.objects.select_for_update().get(pk=event.pk)
     if locked.status not in {AccountingIntegrationEvent.Status.PENDING, AccountingIntegrationEvent.Status.FAILED}:
         raise ValidationError("Only pending or failed integration events can be posted.")
-    payload_lines = locked.payload.get("lines", [])
-    if not isinstance(payload_lines, list) or not payload_lines:
-        raise ValidationError("Integration payload requires accounting lines.")
+    payload = locked.payload if isinstance(locked.payload, dict) else {}
+    payload_lines = payload.get("lines", [])
+    partitions = payload.get("partitions")
+    if partitions is None:
+        partitions = [{"branch_id": payload.get("branch_id"), "lines": payload_lines}]
+    if not isinstance(partitions, list) or not partitions:
+        raise ValidationError("Integration payload requires at least one accounting partition.")
+    normalized_partitions = []
+    for partition in partitions:
+        if not isinstance(partition, dict) or not isinstance(partition.get("lines"), list) or not partition["lines"]:
+            raise ValidationError("Every integration partition requires accounting lines.")
+        branch_id = partition.get("branch_id")
+        if branch_id is not None:
+            try:
+                branch_id = int(branch_id)
+            except (TypeError, ValueError) as exc:
+                raise ValidationError("Every accounting partition branch must be valid.") from exc
+            from modules.organization.models import Branch
+
+            if not Branch.objects.filter(pk=branch_id, company_id=locked.company_id, active=True).exists():
+                raise ValidationError("Every accounting partition branch must belong to the event company.")
+        normalized_partitions.append({"branch_id": branch_id, "lines": partition["lines"]})
+    payload_lines = [line for partition in normalized_partitions for line in partition["lines"]]
     account_ids = {line.get("account_id") for line in payload_lines if line.get("account_id")}
     accounts = {record.pk: record for record in Account.objects.filter(company_id=locked.company_id, pk__in=account_ids)}
     if len(accounts) != len(account_ids):
         raise ValidationError("One or more integration accounts are invalid for this company.")
     journal_id = locked.payload.get("journal_id")
     journal = AccountJournal.objects.filter(company_id=locked.company_id, pk=journal_id).first() if journal_id else _general_journal(locked.company_id)
-    entry = JournalEntry.objects.create(
-        company_id=locked.company_id, journal=journal, number=f"INT-{locked.pk}", entry_date=locked.event_date,
-        reference=locked.reference, description=f"{locked.source_module}: {locked.event_type}",
-        source_type=locked.source_model, source_reference=str(locked.source_id),
-    )
-    JournalLine.objects.bulk_create([
-        JournalLine(
-            entry=entry, account=accounts[line["account_id"]], description=str(line.get("description", ""))[:200],
-            debit=Decimal(str(line.get("debit", 0))), credit=Decimal(str(line.get("credit", 0))),
-            partner_id=line.get("partner_id"), cost_center_id=line.get("cost_center_id"),
+    entries = []
+    multiple_partitions = len(normalized_partitions) > 1
+    for sequence, partition in enumerate(normalized_partitions, start=1):
+        entry = JournalEntry.objects.create(
+            company_id=locked.company_id,
+            branch_id=partition["branch_id"],
+            journal=journal,
+            number=f"INT-{locked.pk}-{sequence}" if multiple_partitions else f"INT-{locked.pk}",
+            entry_date=locked.event_date,
+            reference=locked.reference,
+            description=f"{locked.source_module}: {locked.event_type}",
+            source_type=locked.source_model,
+            source_reference=str(locked.source_id),
         )
-        for line in payload_lines
-    ])
-    entry = post_journal_entry(entry, actor)
+        JournalLine.objects.bulk_create([
+            JournalLine(
+                entry=entry,
+                account=accounts[line["account_id"]],
+                description=str(line.get("description", ""))[:200],
+                debit=Decimal(str(line.get("debit", 0))),
+                credit=Decimal(str(line.get("credit", 0))),
+                partner_id=line.get("partner_id"),
+                cost_center_id=line.get("cost_center_id"),
+            )
+            for line in partition["lines"]
+        ])
+        entries.append(post_journal_entry(entry, actor))
+    entry = entries[0]
     budget_impacts = _apply_integration_budget_impacts(locked)
     locked.status = AccountingIntegrationEvent.Status.POSTED
     locked.journal_entry = entry
     locked.error_message = ""
-    locked.save(update_fields=["status", "journal_entry", "error_message", "updated_at"])
+    payload = dict(payload)
+    payload["journal_entry_ids"] = [posted.pk for posted in entries]
+    locked.payload = payload
+    locked.save(update_fields=["status", "journal_entry", "error_message", "payload", "updated_at"])
     _audit(
         locked, "integration_event_posted", actor,
-        {"journal_entry_id": entry.pk, "budget_impacts": budget_impacts},
+        {"journal_entry_ids": payload["journal_entry_ids"], "budget_impacts": budget_impacts},
     )
     return locked
 
@@ -3056,7 +3097,7 @@ def process_pos_order_accounting(order_accounting, actor=None):
 
     from .models import POSOrderAccounting
 
-    locked = POSOrderAccounting.objects.select_for_update().select_related(
+    locked = POSOrderAccounting.objects.select_for_update(of=("self",)).select_related(
         "order__session__register__profile", "order__customer", "invoice", "customer_deposit"
     ).get(pk=order_accounting.pk)
     if locked.status == POSOrderAccounting.Status.POSTED:
@@ -3755,16 +3796,24 @@ def post_inventory_stock_moves(stock_moves, *, amount_overrides=None, account_ov
     from modules.inventory.models import (
         InventoryCostLayer,
         InventoryCostLayerConsumption,
+        InventoryStockFinanceLedger,
     )
+    from modules.inventory.services import ensure_inventory_cost_layers
 
     pending_moves = [
         persisted_moves[move_id]
         for move_id, event_type in sorted(event_keys)
         if (move_id, event_type) not in existing
     ]
+    valuation_moves = [persisted_moves[move_id] for move_id in sorted(persisted_moves)]
+    # Direct StockMove creates reach this adapter before Inventory's balance
+    # signal. Materialize inbound layers here as well so valuation and the
+    # stock-finance ledger never silently fall back to zero cost.
+    ensure_inventory_cost_layers(valuation_moves)
     cost_by_move = {}
+    negative_quantity_by_move = {}
     layers_to_update = {}
-    inbound_move_ids = [move.pk for move in pending_moves if move.direction == move.Direction.IN]
+    inbound_move_ids = [move.pk for move in valuation_moves if move.direction == move.Direction.IN]
     layers_by_move = {}
     if inbound_move_ids:
         for layer in (
@@ -3773,7 +3822,7 @@ def post_inventory_stock_moves(stock_moves, *, amount_overrides=None, account_ov
             .order_by("stock_move_id", "pk")[: MAX_INVENTORY_ACCOUNTING_BATCH + 1]
         ):
             layers_by_move.setdefault(layer.stock_move_id, layer)
-    for move in pending_moves:
+    for move in valuation_moves:
         if move.direction == move.Direction.IN:
             layer = layers_by_move.get(move.pk)
             cost_by_move[move.pk] = (
@@ -3782,7 +3831,7 @@ def post_inventory_stock_moves(stock_moves, *, amount_overrides=None, account_ov
                 else move.quantity * move.product.purchase_price
             )
 
-    outbound_moves = [move for move in pending_moves if move.direction == move.Direction.OUT]
+    outbound_moves = [move for move in valuation_moves if move.direction == move.Direction.OUT]
     if outbound_moves:
         outbound_ids = [move.pk for move in outbound_moves]
         existing_consumptions = list(
@@ -3852,11 +3901,10 @@ def post_inventory_stock_moves(stock_moves, *, amount_overrides=None, account_ov
                     )
                     remaining -= consumed
                 if remaining > 0:
-                    # Preserve the existing negative-stock behavior for the
-                    # uncovered quantity while keeping the covered quantity at
-                    # FIFO layer cost. HMX handles this through a later COGS
-                    # revaluation path; GS Shop records the fallback explicitly
-                    # in the movement event until that path is ported.
+                    # Preserve the provisional price for uncovered quantity;
+                    # the immutable stock-finance ledger settles this exposure
+                    # when a later receipt supplies an actual layer cost.
+                    negative_quantity_by_move[move.pk] = remaining
                     amount += remaining * move.product.purchase_price
                 cost_by_move[move.pk] = amount
 
@@ -3880,7 +3928,18 @@ def post_inventory_stock_moves(stock_moves, *, amount_overrides=None, account_ov
     expense_account_ids = _resolve_product_account_ids(
         company_id, products, "expense_account"
     )
+    warehouse_rules = {
+        rule.warehouse_id: rule
+        for rule in InventoryWarehouseAccountingRule.objects.select_related(
+            "inventory_account", "cogs_account", "variance_account"
+        ).filter(
+            company_id=company_id,
+            warehouse_id__in=sorted({move.warehouse_id for move in persisted_moves.values()}),
+            active=True,
+        )
+    }
     event_specs = []
+    posting_accounts_by_move = {}
     # scale-guard: allow SG001 — callers pass bounded receipt/replay batches.
     for move in moves:
         persisted = persisted_moves.get(move.pk)
@@ -3892,14 +3951,17 @@ def post_inventory_stock_moves(stock_moves, *, amount_overrides=None, account_ov
                 persisted.quantity * persisted.product.purchase_price,
             ),
         )
-        if amount <= 0:
-            continue
         incoming = persisted.direction == persisted.Direction.IN
-        inventory_account_id = inventory_account_ids.get(
-            persisted.product_id, config.inventory_account_id
+        warehouse_rule = warehouse_rules.get(persisted.warehouse_id)
+        inventory_account_id = (
+            warehouse_rule.inventory_account_id
+            if warehouse_rule
+            else inventory_account_ids.get(persisted.product_id, config.inventory_account_id)
         )
-        expense_account_id = expense_account_ids.get(
-            persisted.product_id, config.cogs_account_id
+        expense_account_id = (
+            warehouse_rule.cogs_account_id
+            if warehouse_rule and warehouse_rule.cogs_account_id
+            else expense_account_ids.get(persisted.product_id, config.cogs_account_id)
         )
         override = account_overrides.get(persisted.pk, {})
         debit_account_id = override.get(
@@ -3908,8 +3970,17 @@ def post_inventory_stock_moves(stock_moves, *, amount_overrides=None, account_ov
         )
         credit_account_id = override.get(
             "credit_account_id",
-            config.variance_account_id if incoming else inventory_account_id,
+            (
+                warehouse_rule.variance_account_id
+                if incoming and warehouse_rule and warehouse_rule.variance_account_id
+                else config.variance_account_id
+                if incoming
+                else inventory_account_id
+            ),
         )
+        posting_accounts_by_move[persisted.pk] = debit_account_id
+        if amount <= 0:
+            continue
         event_specs.append((
             persisted,
             event_type,
@@ -3932,9 +4003,6 @@ def post_inventory_stock_moves(stock_moves, *, amount_overrides=None, account_ov
                 ],
             },
         ))
-    if not event_specs:
-        return [None for _move in moves]
-
     missing = []
     # scale-guard: allow SG001 — the event list is bounded by the batch limit.
     for persisted, event_type, amount, payload in event_specs:
@@ -3970,16 +4038,333 @@ def post_inventory_stock_moves(stock_moves, *, amount_overrides=None, account_ov
                 event_type__in=["stock_in", "stock_out"],
             )
         })
+    revaluation_events = _append_inventory_stock_finance_ledger(
+        company_id=company_id,
+        config=config,
+        persisted_moves=persisted_moves,
+        cost_by_move=cost_by_move,
+        negative_quantity_by_move=negative_quantity_by_move,
+        posting_accounts_by_move=posting_accounts_by_move,
+        existing_events=existing,
+        ledger_model=InventoryStockFinanceLedger,
+    )
     if config.auto_post:
         # scale-guard: allow SG001 — each bounded event has its own audited journal lifecycle.
         for persisted, event_type, _amount, _payload in event_specs:
             bridge = existing[(persisted.pk, event_type)]
             if bridge.status != AccountingIntegrationEvent.Status.POSTED:
                 post_integration_event(bridge, persisted.created_by)
+        for bridge in revaluation_events:
+            if bridge.status != AccountingIntegrationEvent.Status.POSTED:
+                post_integration_event(bridge, persisted_moves[bridge.source_id].created_by)
     return [
         existing.get((move.pk, "stock_in" if move.direction == move.Direction.IN else "stock_out"))
         for move in moves
     ]
+
+
+def _append_inventory_stock_finance_ledger(
+    *,
+    company_id,
+    config,
+    persisted_moves,
+    cost_by_move,
+    negative_quantity_by_move,
+    posting_accounts_by_move,
+    existing_events,
+    ledger_model,
+):
+    """Append stock-finance rows and settle open negative-stock exposure.
+
+    The operation is deliberately batch-oriented: source rows, open shortage
+    rows, and settlement totals are loaded in bounded queries, while every
+    correction gets a deterministic source key for safe replay.
+    """
+    if not persisted_moves:
+        return []
+
+    move_rows = list(persisted_moves.values())
+    source_keys = [
+        f"stock_move:{move.pk}:{'in' if move.direction == move.Direction.IN else 'out'}"
+        for move in move_rows
+    ]
+    source_keys.extend(
+        f"stock_move:{move_id}:negative-exposure"
+        for move_id in negative_quantity_by_move
+    )
+    existing_rows = {
+        row.source_key: row
+        for row in ledger_model.objects.filter(source_key__in=source_keys)
+    }
+    base_rows = []
+    for move in move_rows:
+        amount = cost_by_move.get(
+            move.pk,
+            move.quantity * move.product.purchase_price,
+        )
+        source_key = f"stock_move:{move.pk}:{'in' if move.direction == move.Direction.IN else 'out'}"
+        if source_key in existing_rows:
+            continue
+        quantity = move.quantity
+        base_rows.append(
+            ledger_model(
+                company_id=company_id,
+                warehouse_id=move.warehouse_id,
+                product_id=move.product_id,
+                stock_move_id=move.pk,
+                accounting_event=existing_events.get(
+                    (move.pk, "stock_in" if move.direction == move.Direction.IN else "stock_out")
+                ),
+                account_id=posting_accounts_by_move.get(move.pk),
+                source_key=source_key,
+                kind=(
+                    ledger_model.Kind.IN
+                    if move.direction == move.Direction.IN
+                    else ledger_model.Kind.OUT
+                ),
+                reference=move.reference or f"MOVE-{move.pk}",
+                entry_date=move.movement_date,
+                quantity=quantity,
+                unit_cost=(amount / quantity if quantity else Decimal("0")),
+                value=amount,
+                payload={"direction": move.direction},
+            )
+        )
+    negative_rows = []
+    for move_id, quantity in negative_quantity_by_move.items():
+        move = persisted_moves[move_id]
+        source_key = f"stock_move:{move_id}:negative-exposure"
+        if source_key in existing_rows:
+            continue
+        unit_cost = Decimal(str(move.product.purchase_price or 0))
+        negative_rows.append(
+            ledger_model(
+                company_id=company_id,
+                warehouse_id=move.warehouse_id,
+                product_id=move.product_id,
+                stock_move_id=move.pk,
+                account_id=posting_accounts_by_move.get(move.pk),
+                source_key=source_key,
+                kind=ledger_model.Kind.NEG_OUT,
+                reference=move.reference or f"MOVE-{move.pk}",
+                entry_date=move.movement_date,
+                quantity=quantity,
+                unit_cost=unit_cost,
+                value=quantity * unit_cost,
+                provisional_value=quantity * unit_cost,
+                payload={"provisional": True},
+            )
+        )
+    if base_rows or negative_rows:
+        ledger_model.objects.bulk_create(
+            [*base_rows, *negative_rows],
+            batch_size=500,
+            ignore_conflicts=True,
+        )
+    rows_by_key = {
+        row.source_key: row
+        for row in ledger_model.objects.filter(source_key__in=source_keys)
+    }
+
+    inbound_moves = [
+        move for move in move_rows if move.direction == move.Direction.IN
+    ]
+    if not inbound_moves:
+        return []
+    product_ids = sorted({move.product_id for move in inbound_moves})
+    warehouse_ids = sorted({move.warehouse_id for move in inbound_moves})
+    negative_candidates = list(
+        ledger_model.objects.select_for_update(of=("self",))
+        .filter(
+            company_id=company_id,
+            product_id__in=product_ids,
+            warehouse_id__in=warehouse_ids,
+            kind=ledger_model.Kind.NEG_OUT,
+        )
+        .order_by("entry_date", "pk")
+    )
+    if not negative_candidates:
+        return []
+    settled_totals = {
+        row["cause_id"]: row["total"] or Decimal("0")
+        for row in ledger_model.objects.filter(
+            cause_id__in=[row.pk for row in negative_candidates],
+            kind=ledger_model.Kind.NEG_SETTLE,
+        ).values("cause_id").annotate(total=Sum("quantity"))
+    }
+    open_by_key = {}
+    available_by_negative_id = {}
+    for row in negative_candidates:
+        remaining = row.quantity - settled_totals.get(row.pk, Decimal("0"))
+        if remaining > 0:
+            available_by_negative_id[row.pk] = remaining
+            open_by_key.setdefault((row.product_id, row.warehouse_id), []).append((row, remaining))
+    if not open_by_key:
+        return []
+
+    cogs_accounts = _resolve_product_account_ids(
+        company_id,
+        [move.product for move in inbound_moves],
+        "expense_account",
+    )
+    warehouse_rules = {
+        rule.warehouse_id: rule
+        for rule in InventoryWarehouseAccountingRule.objects.filter(
+            company_id=company_id,
+            warehouse_id__in=warehouse_ids,
+            active=True,
+        ).only("warehouse_id", "cogs_account_id")
+    }
+    revaluation_specs = {}
+    settlement_specs = []
+    for move in sorted(inbound_moves, key=lambda row: (row.movement_date, row.pk)):
+        remaining = move.quantity
+        actual_unit_cost = cost_by_move.get(move.pk, Decimal("0")) / move.quantity
+        for negative, _available in open_by_key.get((move.product_id, move.warehouse_id), []):
+            if remaining <= 0:
+                break
+            available = available_by_negative_id.get(negative.pk, Decimal("0"))
+            if available <= 0:
+                continue
+            settled = min(remaining, available)
+            delta = (actual_unit_cost - negative.unit_cost) * settled
+            settlement_specs.append((move, negative, settled, actual_unit_cost, delta))
+            current = revaluation_specs.setdefault(move.pk, {"quantity": Decimal("0"), "delta": Decimal("0")})
+            current["quantity"] += settled
+            current["delta"] += delta
+            remaining -= settled
+            available_by_negative_id[negative.pk] = available - settled
+
+    if not settlement_specs:
+        return []
+    source_model = StockMove._meta.label_lower
+    reval_source_ids = [move_id for move_id, spec in revaluation_specs.items() if spec["delta"] != 0]
+    reval_events = {
+        event.source_id: event
+        for event in AccountingIntegrationEvent.objects.filter(
+            company_id=company_id,
+            source_model=source_model,
+            source_id__in=reval_source_ids,
+            event_type="inventory_negative_cogs_revaluation",
+        )
+    }
+    new_events = []
+    for move_id in reval_source_ids:
+        if move_id in reval_events:
+            continue
+        move = persisted_moves[move_id]
+        delta = revaluation_specs[move_id]["delta"]
+        warehouse_rule = warehouse_rules.get(move.warehouse_id)
+        inventory_account_id = posting_accounts_by_move.get(move.pk, config.inventory_account_id)
+        cogs_account_id = (
+            warehouse_rule.cogs_account_id
+            if warehouse_rule and warehouse_rule.cogs_account_id
+            else cogs_accounts.get(move.product_id, config.cogs_account_id)
+        )
+        debit_account_id, credit_account_id = (
+            (cogs_account_id, inventory_account_id)
+            if delta > 0
+            else (inventory_account_id, cogs_account_id)
+        )
+        amount = abs(delta).quantize(Decimal("0.01"))
+        new_events.append(
+            AccountingIntegrationEvent(
+                company_id=company_id,
+                source_module="inventory",
+                source_model=source_model,
+                source_id=move.pk,
+                event_type="inventory_negative_cogs_revaluation",
+                reference=f"{move.reference or move.pk}/NEG-REVAL",
+                event_date=move.movement_date,
+                amount=amount,
+                payload={
+                    "journal_id": config.journal_id,
+                    "lines": [
+                        {"account_id": debit_account_id, "debit": str(amount), "credit": "0", "description": f"Negative stock COGS revaluation · {move.product}"},
+                        {"account_id": credit_account_id, "debit": "0", "credit": str(amount), "description": f"Negative stock COGS revaluation · {move.product}"},
+                    ],
+                },
+            )
+        )
+    if new_events:
+        AccountingIntegrationEvent.objects.bulk_create(new_events, batch_size=500, ignore_conflicts=True)
+    reval_events = {
+        event.source_id: event
+        for event in AccountingIntegrationEvent.objects.filter(
+            company_id=company_id,
+            source_model=source_model,
+            source_id__in=reval_source_ids,
+            event_type="inventory_negative_cogs_revaluation",
+        )
+    }
+
+    settlement_rows = []
+    correction_rows = []
+    pending_correction_keys = set()
+    for move, negative, quantity, actual_unit_cost, delta in settlement_specs:
+        event = reval_events.get(move.pk)
+        warehouse_rule = warehouse_rules.get(move.warehouse_id)
+        inventory_account_id = posting_accounts_by_move.get(move.pk, config.inventory_account_id)
+        cogs_account_id = (
+            warehouse_rule.cogs_account_id
+            if warehouse_rule and warehouse_rule.cogs_account_id
+            else cogs_accounts.get(move.product_id, config.cogs_account_id)
+        )
+        account_id = cogs_account_id if delta > 0 else inventory_account_id
+        source_key = f"stock_move:{move.pk}:negative-settlement:{negative.pk}"
+        if source_key not in rows_by_key:
+            settlement_rows.append(
+                ledger_model(
+                    company_id=company_id,
+                    warehouse_id=move.warehouse_id,
+                    product_id=move.product_id,
+                    stock_move_id=move.pk,
+                    accounting_event=event,
+                    cause=negative,
+                    account_id=account_id,
+                    source_key=source_key,
+                    kind=ledger_model.Kind.NEG_SETTLE,
+                    reference=move.reference or f"MOVE-{move.pk}",
+                    entry_date=move.movement_date,
+                    quantity=quantity,
+                    unit_cost=actual_unit_cost,
+                    value=delta,
+                    provisional_value=quantity * negative.unit_cost,
+                    payload={"provisional_unit_cost": str(negative.unit_cost)},
+                )
+            )
+        reval_key = f"stock_move:{move.pk}:negative-cogs-revaluation"
+        if (
+            delta != 0
+            and reval_key not in rows_by_key
+            and reval_key not in pending_correction_keys
+        ):
+            correction_rows.append(
+                ledger_model(
+                    company_id=company_id,
+                    warehouse_id=move.warehouse_id,
+                    product_id=move.product_id,
+                    stock_move_id=move.pk,
+                    accounting_event=event,
+                    account_id=account_id,
+                    source_key=reval_key,
+                    kind=ledger_model.Kind.COGS_REVAL,
+                    reference=move.reference or f"MOVE-{move.pk}",
+                    entry_date=move.movement_date,
+                    quantity=revaluation_specs[move.pk]["quantity"],
+                    unit_cost=actual_unit_cost,
+                    value=revaluation_specs[move.pk]["delta"],
+                    payload={"negative_settlement": True},
+                )
+            )
+            pending_correction_keys.add(reval_key)
+    if settlement_rows or correction_rows:
+        ledger_model.objects.bulk_create(
+            [*settlement_rows, *correction_rows],
+            batch_size=500,
+            ignore_conflicts=True,
+        )
+    return list(reval_events.values())
 
 
 def post_inventory_stock_move(stock_move):
@@ -4003,6 +4388,8 @@ def post_inventory_stock_count_revaluations(stock_count, lines, actor=None):
         )
     if not lines:
         return []
+    from modules.inventory.models import InventoryStockFinanceLedger
+
     company_id = stock_count.company_id
     config = InventoryAccountingSettings.objects.select_related(
         "journal",
@@ -4011,7 +4398,25 @@ def post_inventory_stock_count_revaluations(stock_count, lines, actor=None):
         "stock_count_revaluation_loss_account",
     ).filter(company_id=company_id).first()
     if config is None:
+        if any(
+            line.final_unit_cost is not None and line.final_unit_cost != line.unit_cost
+            for line in lines
+        ):
+            raise ValidationError(
+                "Configure Inventory Accounting Settings before posting Stock Count cost revaluation."
+            )
         return []
+
+    warehouse_rule = InventoryWarehouseAccountingRule.objects.filter(
+        company_id=company_id,
+        warehouse_id=stock_count.warehouse_id,
+        active=True,
+    ).only("inventory_account_id").first()
+    inventory_account_id = (
+        warehouse_rule.inventory_account_id
+        if warehouse_rule
+        else config.inventory_account_id
+    )
 
     event_specs = []
     account_ids = set()
@@ -4039,11 +4444,11 @@ def post_inventory_stock_count_revaluations(stock_count, lines, actor=None):
                 "Configure Stock Count revaluation gain and loss accounts before changing final unit cost."
             )
         if signed_amount > 0:
-            debit_account_id = config.inventory_account_id
+            debit_account_id = inventory_account_id
             credit_account_id = gain_account_id
         else:
             debit_account_id = loss_account_id
-            credit_account_id = config.inventory_account_id
+            credit_account_id = inventory_account_id
         account_ids.update((debit_account_id, credit_account_id))
         event_specs.append(
             (
@@ -4123,12 +4528,40 @@ def post_inventory_stock_count_revaluations(stock_count, lines, actor=None):
             event_type="stock_count_revaluation",
         ).order_by("pk")[: MAX_INVENTORY_STOCK_COUNT_LINES + 1]
     }
+    ledger_keys = {f"stock_count_line:{line.pk}:count-reval" for line, _amount, _payload in event_specs}
+    existing_ledger_keys = set(
+        InventoryStockFinanceLedger.objects.filter(source_key__in=ledger_keys).values_list("source_key", flat=True)
+    )
+    ledger_rows = []
     events = []
     for line, amount, payload in event_specs:
         event = events_by_source_id[line.pk]
+        ledger_key = f"stock_count_line:{line.pk}:count-reval"
+        if ledger_key not in existing_ledger_keys:
+            signed_amount = (line.final_unit_cost - line.unit_cost) * line.counted_qty
+            ledger_rows.append(
+                InventoryStockFinanceLedger(
+                    company_id=company_id,
+                    warehouse_id=stock_count.warehouse_id,
+                    product_id=line.product_id,
+                    stock_move_id=line.adjustment_stock_move_id,
+                    accounting_event=event,
+                    account_id=payload["lines"][0]["account_id"],
+                    source_key=ledger_key,
+                    kind=InventoryStockFinanceLedger.Kind.COUNT_REVAL,
+                    reference=f"{stock_count.name}/REVAL-{line.pk}",
+                    entry_date=timezone.localdate(),
+                    quantity=line.counted_qty,
+                    unit_cost=line.final_unit_cost,
+                    value=signed_amount,
+                    payload={"stock_count_id": stock_count.pk},
+                )
+            )
         if config.auto_post and event.status != AccountingIntegrationEvent.Status.POSTED:
             event = post_integration_event(event, actor)
         events.append(event)
+    if ledger_rows:
+        InventoryStockFinanceLedger.objects.bulk_create(ledger_rows, batch_size=500, ignore_conflicts=True)
     return events
 
 

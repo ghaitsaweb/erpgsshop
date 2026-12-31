@@ -2,9 +2,10 @@
 
 from functools import lru_cache
 
+from addons.assets.gs_assets.models import Asset
 from core.models import Company, Contact, Employee, Product, PurchaseOrder, PurchaseOrderLine, Warehouse
 from modules.finance.models import Account
-from modules.operations.models import Asset, ConstructionProject, WorkPackage
+from modules.operations.models import ConstructionProject, WorkPackage
 from modules.purchase.models import PurchaseRequest, PurchaseRequestLine
 
 from .entity_config import ENTITY_MODELS
@@ -33,6 +34,7 @@ MODEL_COMPANY_LOOKUPS = {
     "constructionboqitem": "boq__project__company_id",
     "constructioncostsheet": "project__company_id",
     "constructioncostsheetitem": "cost_sheet__project__company_id",
+    "constructioncostsheetattachment": "cost_sheet__project__company_id",
     "constructionbudgetchangerequest": "project__company_id",
     "constructionbudgetchangeline": "request__project__company_id",
     "constructionjoborder": "project__company_id",
@@ -76,6 +78,12 @@ MODEL_COMPANY_LOOKUPS = {
     "constructionsubcontractprogressline": "subcontract__project__company_id",
     "constructionsubcontractmilestone": "subcontract__project__company_id",
     "constructionaccountingposting": "project__company_id",
+    "constructionlabourcostrate": "project__company_id",
+    "constructionlabourcostratehistory": "labour_cost_rate__project__company_id",
+    "constructionupa": "company_id",
+    "constructionupaline": "upa__company_id",
+    "constructionquantitysurveyjosourcereview": "source__survey_line__survey__project__company_id",
+    "constructionquantitysurveyjosourceevidence": "source__survey_line__survey__project__company_id",
 }
 
 
@@ -116,9 +124,10 @@ def can_construction_workflow_action(user, entity, action):
     if entity not in CONSTRUCTION_ENTITIES or user.is_superuser:
         return True
     if action not in {
-        "approve", "reject", "certify", "invoice", "pay", "complete", "terminate", "close",
+        "approve", "reject", "certify", "invoice", "pay", "complete", "force-complete", "terminate", "close",
         "create-dp-invoices", "release-retention-1", "release-retention-2",
         "create-purchase-request", "import", "execute", "post",
+        "create-transfer", "create-backorder",
     }:
         return True
     return bool(_group_names(user) & {CONSTRUCTION_SUPER_USER, CONSTRUCTION_MANAGER})

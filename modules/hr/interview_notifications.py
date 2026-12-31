@@ -95,17 +95,23 @@ def enqueue_interview_event(interview, event_type, *, scheduled_for=None, reason
         return 0
     subject = notification_subject(interview, event_type)
     body = notification_body(interview, event_type, reason=reason)
-    existing = set(
-        RecruitmentInterviewNotification.objects.filter(
-            interview_id=interview.pk,
-            event_type=event_type,
-            schedule_version=interview.schedule_version,
-            recipient_type__in=[recipient_type for recipient_type, _email in recipients],
-        ).values_list("recipient_type", "recipient_email")
+    existing_queryset = RecruitmentInterviewNotification.objects.filter(
+        interview_id=interview.pk,
+        event_type=event_type,
+        schedule_version=interview.schedule_version,
+        recipient_type__in=[recipient_type for recipient_type, _email in recipients],
     )
+    if event_type == RecruitmentInterviewNotification.EventType.REMINDER:
+        existing = set(existing_queryset.values_list("recipient_type", "recipient_email", "scheduled_for"))
+    else:
+        existing = set(existing_queryset.values_list("recipient_type", "recipient_email"))
     rows = []
     for recipient_type, email in recipients:
-        key = (recipient_type, email)
+        key = (
+            (recipient_type, email, scheduled_for)
+            if event_type == RecruitmentInterviewNotification.EventType.REMINDER
+            else (recipient_type, email)
+        )
         if key in existing:
             continue
         has_email = bool(email)

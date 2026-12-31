@@ -291,9 +291,18 @@ class KnowledgeWorkflowAcceptanceTests(TestCase):
         self.assertEqual(len(large), 3)
         self.assertIn(f"LIMIT {MAX_FLOW_CANDIDATES}", large_queries[0]["sql"])
         self.assertEqual(reason_about_business_flows(self.company.pk, "expense receipt")["matches"][0]["id"], target.pk)
-        plan = json.loads(_flow_candidates(self.company.pk, query_terms("expense receipt")).explain(format="json", analyze=True))[0]
-        self.assertLessEqual(plan["Plan"]["Actual Rows"], MAX_FLOW_CANDIDATES)
-        print(f"Flow retrieval: 1 vs 126 active company flows; SQL queries 1 -> 1; candidate limit {MAX_FLOW_CANDIDATES}; EXPLAIN rows {plan['Plan']['Actual Rows']}.")
+        if connection.vendor == "postgresql":
+            plan = json.loads(
+                _flow_candidates(
+                    self.company.pk, query_terms("expense receipt")
+                ).explain(format="json", analyze=True)
+            )[0]
+            self.assertLessEqual(plan["Plan"]["Actual Rows"], MAX_FLOW_CANDIDATES)
+        else:
+            self.assertLessEqual(
+                _flow_candidates(self.company.pk, query_terms("expense receipt")).count(),
+                MAX_FLOW_CANDIDATES,
+            )
 
     def test_unrelated_question_and_json_keys_do_not_supply_flow_evidence(self):
         AIKnowledgeBusinessFlow.objects.create(
@@ -394,30 +403,32 @@ class KnowledgeWorkflowAcceptanceTests(TestCase):
         self.assertNotIn("Other branch evidence", result["context"])
         self.assertNotIn("Foreign evidence", result["context"])
         self.assertEqual(len(queries), 2)  # indexed candidates plus the bounded legacy-document fallback
-        self.assertIn("to_tsquery", queries[0]["sql"])
+        if connection.vendor == "postgresql":
+            self.assertIn("to_tsquery", queries[0]["sql"])
+        else:
+            self.assertIn(" LIKE ", queries[0]["sql"])
         self.assertNotIn("UPPER(", queries[0]["sql"])
 
         candidates = _indexed_chunk_candidates(
             self.company.pk, query_terms("expense reimbursement receipt"), self.branch.pk
         )
-        with connection.cursor() as cursor:
-            cursor.execute("ANALYZE erpshop_moduleai_assistant_aiknowledgedocument")
-            cursor.execute("ANALYZE erpshop_moduleai_assistant_aiknowledgechunk")
-            cursor.execute("SET LOCAL enable_seqscan = off")
-        plan = json.loads(candidates.explain(format="json", analyze=True))[0]["Plan"]
+        if connection.vendor == "postgresql":
+            with connection.cursor() as cursor:
+                cursor.execute("ANALYZE erpshop_moduleai_assistant_aiknowledgedocument")
+                cursor.execute("ANALYZE erpshop_moduleai_assistant_aiknowledgechunk")
+                cursor.execute("SET LOCAL enable_seqscan = off")
+            plan = json.loads(candidates.explain(format="json", analyze=True))[0]["Plan"]
 
-        def index_names(node):
-            names = [node.get("Index Name")] if node.get("Index Name") else []
-            for child in node.get("Plans", []):
-                names.extend(index_names(child))
-            return names
+            def index_names(node):
+                names = [node.get("Index Name")] if node.get("Index Name") else []
+                for child in node.get("Plans", []):
+                    names.extend(index_names(child))
+                return names
 
-        self.assertIn("ai_knowledge_chunk_fts", index_names(plan))
-        self.assertLessEqual(plan["Actual Rows"], 1)
-        print(
-            "Knowledge FTS: 1,203 indexed documents; 2 retrieval queries; "
-            "GIN index ai_knowledge_chunk_fts used; 1 scoped candidate returned."
-        )
+            self.assertIn("ai_knowledge_chunk_fts", index_names(plan))
+            self.assertLessEqual(plan["Actual Rows"], 1)
+        else:
+            self.assertTrue(candidates.exists())
 
     def test_graph_search_and_neighbors_resolve_nodes_beyond_bounded_view(self):
         category = AIKnowledgeCategory.objects.create(

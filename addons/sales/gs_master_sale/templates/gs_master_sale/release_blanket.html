@@ -1,0 +1,30 @@
+{% extends "base.html" %}
+{% block title %}Release Blanket Order · ERP GSSHOP{% endblock %}
+{% block page_title %}Release Blanket Order {{ blanket.code }}{% endblock %}
+{% block content %}
+<section class="panel form-panel">
+  <header class="form-commandbar"><span>Release remaining quantities</span><a class="btn btn-secondary" href="{{ back_url }}">Cancel</a></header>
+  {% if form_errors %}<div class="message error">{% for error in form_errors %}<p>{{ error }}</p>{% endfor %}</div>{% endif %}
+  <form method="post">
+    {% csrf_token %}
+    <p>Select the quantity to release into one new Sales Order. Set a line to zero to keep it on the Blanket Order.</p>
+    <div class="line-table-wrap">
+      <table class="line-table">
+        <thead><tr><th>Product</th><th>Ordered</th><th>Released</th><th>Remaining</th><th>Release Now</th></tr></thead>
+        <tbody>
+        {% for line in lines %}
+          <tr>
+            <td>{{ line.product }}</td>
+            <td>{{ line.quantity }}</td>
+            <td>{{ line.released_quantity }}</td>
+            <td>{{ line.remaining_quantity }}</td>
+            <td><input class="form-control" type="number" step="0.001" min="0" max="{{ line.quantity }}" name="quantity_{{ line.pk }}" value="0"></td>
+          </tr>
+        {% empty %}<tr><td colspan="5">No blanket lines recorded.</td></tr>{% endfor %}
+        </tbody>
+      </table>
+    </div>
+    <button class="btn btn-primary" type="submit">Create Sales Order Release</button>
+  </form>
+</section>
+{% endblock %}

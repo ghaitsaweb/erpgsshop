@@ -1,0 +1,29 @@
+{% extends "base.html" %}
+{% load static %}
+{% block title %}Manufacturing Kiosk · ERP GSSHOP{% endblock %}
+{% block page_title %}Manufacturing Operator Kiosk{% endblock %}
+{% block extra_css %}<link rel="stylesheet" href="{% static 'gs_manuf/manufacturing-kiosk.css' %}">{% endblock %}
+{% block content %}
+<section class="gs-manuf-kiosk">
+  <header class="gs-manuf-kiosk__header">
+    <div><span class="gs-manuf-kiosk__eyebrow">GS Manufacturing · Operator mode</span><h1>Production floor</h1><p>Start, pause, record output, and complete Job Orders with live progress.</p></div>
+    <form method="get"><label>Work Center<select name="work_center" onchange="this.form.submit()"><option value="">All Work Centers</option>{% for work_center in work_centers %}<option value="{{ work_center.pk }}"{% if selected_work_center == work_center.pk|stringformat:'s' %} selected{% endif %}>{{ work_center.code }} · {{ work_center.name }}</option>{% endfor %}</select></label></form>
+  </header>
+  <div class="gs-manuf-kiosk__grid">
+    {% for job in jobs %}
+    <article class="gs-manuf-card status-{{ job.status }}">
+      <div class="gs-manuf-card__top"><span>{{ job.get_status_display }}</span><span>Op {{ job.sequence }}</span></div>
+      <h2>{{ job.name }}</h2><p>{{ job.manufacturing_order.number }} · {{ job.manufacturing_order.bom.product.name }}</p>
+      <dl><div><dt>Operation</dt><dd>{{ job.operation.name }}</dd></div><div><dt>Work Center</dt><dd>{{ job.work_center|default:'Unassigned' }}</dd></div><div><dt>Progress</dt><dd>{{ job.produced_quantity }} / {{ job.planned_quantity }}</dd></div></dl>
+      <div class="gs-manuf-card__actions">
+        {% if job.status == 'planned' or job.status == 'ready' or job.status == 'paused' %}<form method="post" action="{% url 'gs_manuf_kiosk_action' %}">{% csrf_token %}<input type="hidden" name="job_id" value="{{ job.pk }}"><input type="hidden" name="action" value="start"><button class="gs-manuf-button primary">Start</button></form>{% endif %}
+        {% if job.status == 'in_progress' or job.status == 'partial' %}
+        <form method="post" action="{% url 'gs_manuf_kiosk_action' %}" class="gs-manuf-record-form">{% csrf_token %}<input type="hidden" name="job_id" value="{{ job.pk }}"><input type="hidden" name="action" value="record"><input name="quantity" type="number" min="0.001" step="0.001" placeholder="Qty" required><button class="gs-manuf-button success">Record output</button></form>
+        <form method="post" action="{% url 'gs_manuf_kiosk_action' %}">{% csrf_token %}<input type="hidden" name="job_id" value="{{ job.pk }}"><input type="hidden" name="action" value="pause"><button class="gs-manuf-button secondary">Pause</button></form><form method="post" action="{% url 'gs_manuf_kiosk_action' %}">{% csrf_token %}<input type="hidden" name="job_id" value="{{ job.pk }}"><input type="hidden" name="action" value="complete"><button class="gs-manuf-button success">Complete</button></form>{% endif %}
+        <a class="gs-manuf-button link" href="{% url 'entity_edit' 'manufacturing-job-orders' job.pk %}">Details</a>
+      </div>
+    </article>
+    {% empty %}<div class="gs-manuf-empty"><h2>No active Job Orders</h2><p>Confirm and start a Manufacturing Order to make work visible here.</p></div>{% endfor %}
+  </div>
+</section>
+{% endblock %}

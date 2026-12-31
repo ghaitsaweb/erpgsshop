@@ -1,0 +1,133 @@
+{% extends "base.html" %}
+{% block title %}Picking Scanner · ERP GSSHOP{% endblock %}
+{% block page_title %}Picking Scanner{% endblock %}
+{% block content %}
+<section class="panel inventory-mobile-workflow" style="max-width:900px;margin:auto">
+  <div class="panel-head">
+    <div><p class="eyebrow">Warehouse execution · GS Shop mobile flow</p><h2>Scan Picking · {{ picking.reference }}</h2></div>
+    <span class="status-pill">{{ picking.get_status_display }}</span>
+  </div>
+
+  <div class="document-statusbar" aria-label="Picking scan flow" style="margin:1rem 0">
+    {% for label, active in scan_steps %}
+      <span class="document-statusbar__step{% if active %} current{% endif %}"><span class="document-statusbar__marker">{{ forloop.counter }}</span><span class="document-statusbar__step-copy">{{ label }}</span></span>
+    {% endfor %}
+  </div>
+
+  <p>Scan the product or lot barcode to increment Done quantity. Review the lines, then use the standard <strong>Validate</strong> action on the Picking document to consume reservations and post stock/accounting.</p>
+  {% if scanner_profile %}<p class="notice" data-scanner-profile="{{ scanner_profile.code }}">Scanner profile: <strong>{{ scanner_profile.name }}</strong> · {{ scanner_profile.get_input_mode_display }} · default {{ scanner_profile.default_quantity }}</p>{% else %}<p class="notice">Scanner profile: system default. Configure one per warehouse from <strong>Picking Scanner Profiles</strong> for a fixed device workflow.</p>{% endif %}
+  {% if error %}<p class="form-error" role="alert">{{ error }}</p>{% endif %}
+
+  {% if picking.status == "partially_available" or picking.status == "ready" %}
+  <form method="post" class="stacked-form" data-picking-scanner-form data-auto-submit="{% if scanner_profile and scanner_profile.auto_submit %}1{% else %}0{% endif %}">
+    {% csrf_token %}
+    <label for="picking-barcode">Product or lot barcode</label>
+    <input type="hidden" name="client_request_id" value="" data-picking-request-id>
+    <div style="display:grid;grid-template-columns:minmax(0,1fr) 110px auto auto;gap:.5rem;align-items:end">
+      <input id="picking-barcode" class="form-control" name="barcode" autofocus autocomplete="off" inputmode="numeric" required data-picking-barcode>
+      <input class="form-control" name="qty" value="{% if scanner_profile %}{{ scanner_profile.default_quantity }}{% else %}1{% endif %}" type="number" min="0.001" step="0.001" aria-label="Quantity">
+      {% if not scanner_profile or scanner_profile.input_mode != "hardware" %}<button class="btn btn-secondary" type="button" data-picking-camera>Camera</button>{% endif %}
+      <button class="btn btn-primary" type="submit">Add scan</button>
+    </div>
+    <small class="form-help">If one product has multiple lots on this Picking, scan the lot barcode to resolve the exact line.</small>
+  </form>
+  {% else %}
+  <p class="notice">Scanning is available after Check Availability and before Validate.</p>
+  {% endif %}
+
+  {% if result %}<p class="notice notice-success">Applied {{ result|length }} scan(s) to Picking quantities.</p>{% endif %}
+  <div class="table-wrap" style="margin-top:1rem">
+    <table>
+      <thead><tr><th>Product</th><th>Source</th><th>Demand</th><th>Reserved</th><th>Accepted scans</th><th>Done</th><th>Review</th></tr></thead>
+      <tbody>
+      {% for line in lines %}
+        <tr><td><strong>{{ line.product.sku }}</strong><br><small>{{ line.product.name }}</small></td><td>{{ line.location|default:"Auto allocation" }}{% if line.lot %}<br><small>Lot: {{ line.lot.name }}</small>{% endif %}</td><td>{{ line.requested_quantity }}</td><td>{{ line.reserved_quantity }}</td><td>{{ line.scan_accepted_quantity }}</td><td>{{ line.done_quantity }}</td><td>{% if line.scan_has_mismatch %}<span class="form-error">Review mismatch</span>{% else %}OK{% endif %}</td></tr>
+      {% empty %}
+        <tr><td colspan="7">No Picking lines yet.</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% if scan_events %}
+  <div class="table-wrap" style="margin-top:1rem">
+    <h3>Accepted Scan Log</h3>
+    <table>
+      <thead><tr><th>Scanned</th><th>Product</th><th>Qty</th><th>Operator</th><th>Status</th><th>Action</th></tr></thead>
+      <tbody>
+      {% for event in scan_events %}
+        <tr>
+          <td>{{ event.scanned_at|date:"Y-m-d H:i:s" }}</td>
+          <td>{{ event.product.sku }}</td>
+          <td>{{ event.quantity }}</td>
+          <td>{{ event.operator|default:"System" }}</td>
+          <td>{% if event.is_undone %}Undone{% else %}Accepted{% endif %}</td>
+          <td>
+            {% if event.can_undo %}
+            <form method="post" action="{% url 'inventory_picking_scanner_undo' picking.pk event.pk %}">
+              {% csrf_token %}<input type="hidden" name="undo_request_id" value="undo-{{ event.pk }}"><input name="reason" maxlength="255" placeholder="Reason (optional)" aria-label="Undo reason">
+              <button class="btn btn-secondary" type="submit">Undo</button>
+            </form>
+            {% else %}—{% endif %}
+          </td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+  <div style="display:flex;gap:.5rem;flex-wrap:wrap;margin-top:1rem">
+    <a class="btn btn-secondary" href="{% url 'entity_edit' 'inventory-pickings' picking.pk %}">Open Picking</a>
+    {% if picking.status == "partially_available" or picking.status == "ready" %}<span class="notice" style="margin:0">Scan first, Validate from the Picking command bar.</span>{% endif %}
+  </div>
+</section>
+{% endblock %}
+{% block extra_js %}
+<script>
+(() => {
+  const button = document.querySelector('[data-picking-camera]');
+  const input = document.querySelector('[data-picking-barcode]');
+  const form = document.querySelector('[data-picking-scanner-form]');
+  const requestId = document.querySelector('[data-picking-request-id]');
+  if (!input || !form) return;
+  const newRequestId = () => {
+    if (window.crypto?.randomUUID) return window.crypto.randomUUID();
+    return `scan-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  };
+  form.addEventListener('submit', () => {
+    if (requestId && !requestId.value) requestId.value = newRequestId();
+  });
+  if (form.dataset.autoSubmit === '1') {
+    input.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        form.requestSubmit();
+      }
+    });
+  }
+  if (!button) return;
+  button.addEventListener('click', async () => {
+    if (!('BarcodeDetector' in window) || !navigator.mediaDevices?.getUserMedia) {
+      input.focus();
+      return;
+    }
+    const stream = await navigator.mediaDevices.getUserMedia({video: {facingMode: 'environment'}}).catch(() => null);
+    if (!stream) return;
+    const video = document.createElement('video');
+    video.srcObject = stream; video.setAttribute('playsinline', ''); await video.play();
+    const detector = new BarcodeDetector();
+    const scan = async () => {
+      const codes = await detector.detect(video).catch(() => []);
+      if (codes[0]?.rawValue) {
+        input.value = codes[0].rawValue;
+        if (requestId && !requestId.value) requestId.value = newRequestId();
+        stream.getTracks().forEach(track => track.stop());
+        input.form.submit();
+        return;
+      }
+      requestAnimationFrame(scan);
+    };
+    scan();
+  });
+})();
+</script>
+{% endblock %}

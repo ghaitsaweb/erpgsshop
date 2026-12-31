@@ -24,6 +24,7 @@ from .models import (
     InventoryPackageMovementHistory,
     InventoryPicking,
     InventoryPickingLine,
+    InventoryPickingScanMove,
     InventoryReorderRule,
     InventoryReservation,
     InventoryReservationAllocation,
@@ -458,6 +459,21 @@ def _dispatch_inventory_packages(picking, actor):
             )
         )
     _apply_package_updates(packages, history_rows)
+
+
+def _assert_inventory_picking_packed(picking):
+    """Require every validated done quantity to have a package allocation."""
+    packed_by_line = {
+        row["picking_line_id"]: row["quantity"]
+        for row in InventoryPackageAllocation.objects.filter(picking_id=picking.pk)
+        .values("picking_line_id")
+        .annotate(quantity=Sum("quantity"))
+    }
+    for line in picking.lines.all():
+        if line.done_quantity > ZERO and packed_by_line.get(line.pk, ZERO) < line.done_quantity:
+            raise ValidationError(
+                f"Picking line {line.pk} must be packed before Validate when package policy is require_packed."
+            )
 
 
 def _assert_warehouses_not_frozen(warehouse_ids):
@@ -928,11 +944,26 @@ def post_inventory_landed_cost(landed_cost, actor):
         InventoryStockBalance.objects.bulk_update(balances, ["unit_cost", "updated_at"], batch_size=250)
     accounting_event = None
     try:
-        from modules.finance.models import AccountingIntegrationEvent, InventoryAccountingSettings
+        from modules.finance.models import (
+            AccountingIntegrationEvent,
+            InventoryAccountingSettings,
+            InventoryWarehouseAccountingRule,
+        )
         from modules.finance.services import post_integration_event
+        from .models import InventoryStockFinanceLedger
 
         settings_row = InventoryAccountingSettings.objects.filter(company_id=locked.company_id).first()
         if settings_row:
+            warehouse_rule = InventoryWarehouseAccountingRule.objects.filter(
+                company_id=locked.company_id,
+                warehouse_id=locked.warehouse_id,
+                active=True,
+            ).first()
+            inventory_account_id = (
+                warehouse_rule.inventory_account_id
+                if warehouse_rule
+                else settings_row.inventory_account_id
+            )
             clearing = settings_row.landed_cost_clearing_account_id or settings_row.variance_account_id
             accounting_event, _created = AccountingIntegrationEvent.objects.get_or_create(
                 company_id=locked.company_id,
@@ -947,7 +978,7 @@ def post_inventory_landed_cost(landed_cost, actor):
                     "payload": {
                         "journal_id": settings_row.journal_id,
                         "lines": [
-                            {"account_id": settings_row.inventory_account_id, "debit": str(total), "credit": "0", "description": locked.reference},
+                            {"account_id": inventory_account_id, "debit": str(total), "credit": "0", "description": locked.reference},
                             {"account_id": clearing, "debit": "0", "credit": str(total), "description": locked.reference},
                         ],
                     },
@@ -955,6 +986,49 @@ def post_inventory_landed_cost(landed_cost, actor):
             )
             if settings_row.auto_post and accounting_event.status != AccountingIntegrationEvent.Status.POSTED:
                 accounting_event = post_integration_event(accounting_event, actor)
+            ledger_keys = {
+                f"landed_cost:{locked.pk}:allocation:{allocation.pk}"
+                for allocation in allocations
+            }
+            existing_ledger_keys = set(
+                InventoryStockFinanceLedger.objects.filter(
+                    source_key__in=ledger_keys
+                ).values_list("source_key", flat=True)
+            )
+            ledger_rows = []
+            for allocation in allocations:
+                source_key = f"landed_cost:{locked.pk}:allocation:{allocation.pk}"
+                if source_key in existing_ledger_keys:
+                    continue
+                quantity = allocation.quantity
+                value = allocation.allocated_amount
+                ledger_rows.append(
+                    InventoryStockFinanceLedger(
+                        company_id=locked.company_id,
+                        warehouse_id=locked.warehouse_id,
+                        product_id=allocation.stock_move.product_id,
+                        stock_move=allocation.stock_move,
+                        accounting_event=accounting_event,
+                        account_id=inventory_account_id,
+                        source_key=source_key,
+                        kind=InventoryStockFinanceLedger.Kind.LANDED_COST,
+                        reference=locked.reference,
+                        entry_date=locked.cost_date,
+                        quantity=quantity,
+                        unit_cost=(value / quantity if quantity else ZERO),
+                        value=value,
+                        payload={
+                            "landed_cost_id": locked.pk,
+                            "allocation_id": allocation.pk,
+                        },
+                    )
+                )
+            if ledger_rows:
+                InventoryStockFinanceLedger.objects.bulk_create(
+                    ledger_rows,
+                    batch_size=250,
+                    ignore_conflicts=True,
+                )
     except ImportError:
         accounting_event = None
     locked.status = InventoryLandedCost.Status.POSTED
@@ -1070,7 +1144,7 @@ def reverse_inventory_landed_cost(landed_cost, actor):
 
 @transaction.atomic
 def reconcile_inventory_valuation(company_id, *, as_of=None, warehouse_ids=None):
-    """Compare materialized Inventory value with posted Inventory accounting events."""
+    """Compare warehouse valuation with posted, warehouse-dimensioned accounting."""
     reconciliation_date = as_of or timezone.localdate()
     materialize_inventory_valuation(company_id, warehouse_ids=warehouse_ids, as_of=reconciliation_date)
     snapshots = list(
@@ -1083,24 +1157,70 @@ def reconcile_inventory_valuation(company_id, *, as_of=None, warehouse_ids=None)
         raise ValidationError(
             f"Inventory reconciliation exceeds the limit of {MAX_RECONCILIATION_ROWS} warehouses."
         )
+    warehouse_scope = sorted({row["warehouse_id"] for row in snapshots})
+    max_ledger_groups = MAX_RECONCILIATION_ROWS * 8
     try:
         from modules.finance.models import AccountingIntegrationEvent
-        event_totals = AccountingIntegrationEvent.objects.filter(
-            company_id=company_id,
-            status=AccountingIntegrationEvent.Status.POSTED,
-            event_type__in=["stock_in", "stock_out", "inventory_landed_cost"],
-        ).values("event_type").annotate(total=Sum("amount"))
-        event_by_type = {row["event_type"]: row["total"] or ZERO for row in event_totals}
-        accounting_value = (
-            event_by_type.get("stock_in", ZERO)
-            - event_by_type.get("stock_out", ZERO)
-            + event_by_type.get("inventory_landed_cost", ZERO)
+        from .models import InventoryStockFinanceLedger
+
+        ledger_totals = list(
+            InventoryStockFinanceLedger.objects.filter(
+                company_id=company_id,
+                warehouse_id__in=warehouse_scope or [-1],
+                entry_date__lte=reconciliation_date,
+                accounting_event__status=AccountingIntegrationEvent.Status.POSTED,
+            )
+            .values("warehouse_id", "kind")
+            .annotate(total=Sum("value"))
+            [: max_ledger_groups + 1]
         )
+        if len(ledger_totals) > max_ledger_groups:
+            raise ValidationError("Inventory ledger reconciliation exceeds the supported grouped-row limit.")
+        accounting_by_warehouse = defaultdict(Decimal)
+        for row in ledger_totals:
+            total = row["total"] or ZERO
+            if row["kind"] in {
+                InventoryStockFinanceLedger.Kind.IN,
+                InventoryStockFinanceLedger.Kind.COUNT_REVAL,
+            }:
+                accounting_by_warehouse[row["warehouse_id"]] += total
+            elif row["kind"] in {
+                InventoryStockFinanceLedger.Kind.OUT,
+                InventoryStockFinanceLedger.Kind.COGS_REVAL,
+            }:
+                accounting_by_warehouse[row["warehouse_id"]] -= total
+            elif row["kind"] == InventoryStockFinanceLedger.Kind.LANDED_COST:
+                accounting_by_warehouse[row["warehouse_id"]] += total
+
+        landed_cost_ids_with_ledger_rows = list(
+            InventoryStockFinanceLedger.objects.filter(
+                company_id=company_id,
+                warehouse_id__in=warehouse_scope or [-1],
+                kind=InventoryStockFinanceLedger.Kind.LANDED_COST,
+            ).values_list("payload__landed_cost_id", flat=True)[: MAX_RECONCILIATION_ROWS + 1]
+        )
+        if len(landed_cost_ids_with_ledger_rows) > MAX_RECONCILIATION_ROWS:
+            raise ValidationError("Inventory landed-cost ledger reconciliation exceeds the supported row limit.")
+        landed_cost_ids_with_ledger = set(landed_cost_ids_with_ledger_rows)
+        landed_costs = list(InventoryLandedCost.objects.filter(
+            company_id=company_id,
+            warehouse_id__in=warehouse_scope or [-1],
+            status=InventoryLandedCost.Status.POSTED,
+            cost_date__lte=reconciliation_date,
+            accounting_event__status=AccountingIntegrationEvent.Status.POSTED,
+        ).exclude(pk__in=landed_cost_ids_with_ledger or [-1]).values("warehouse_id").annotate(total=Sum("total_amount"))[
+            : MAX_RECONCILIATION_ROWS + 1
+        ])
+        if len(landed_costs) > MAX_RECONCILIATION_ROWS:
+            raise ValidationError("Inventory landed-cost reconciliation exceeds the supported row limit.")
+        for row in landed_costs:
+            accounting_by_warehouse[row["warehouse_id"]] += row["total"] or ZERO
     except ImportError:
-        accounting_value = ZERO
+        accounting_by_warehouse = defaultdict(Decimal)
     rows = []
     for row in snapshots:
         inventory_value = row["inventory_value"] or ZERO
+        accounting_value = accounting_by_warehouse.get(row["warehouse_id"], ZERO)
         variance = inventory_value - accounting_value
         rows.append(
             InventoryValuationReconciliation(
@@ -1111,7 +1231,7 @@ def reconcile_inventory_valuation(company_id, *, as_of=None, warehouse_ids=None)
                 accounting_value=accounting_value,
                 variance=variance,
                 status=(InventoryValuationReconciliation.Status.MATCHED if variance == ZERO else InventoryValuationReconciliation.Status.VARIANCE),
-                notes="Accounting event comparison is company-scoped; warehouse allocation requires a Finance dimension.",
+                notes="Warehouse accounting is derived from the immutable stock-finance ledger and posted landed-cost events.",
             )
         )
     if rows:
@@ -1478,6 +1598,20 @@ def _zero_stock_anchor(stock_count, locations):
     ]
 
 
+def _can_approve_inventory_valuation(actor):
+    if actor is None:
+        return False
+    if actor.is_superuser:
+        return True
+    allowed_groups = {
+        "Inventory Administrator",
+        "Inventory Manager",
+        "Accounting Super User",
+        "Accounting Manager",
+    }
+    return actor.groups.filter(name__in=allowed_groups).exists()
+
+
 @transaction.atomic
 def confirm_stock_count(stock_count, actor):
     """Freeze one warehouse and create a bounded physical-count snapshot."""
@@ -1645,11 +1779,48 @@ def complete_stock_count(stock_count, actor):
         ):
             raise ValidationError("A serial-number count cannot exceed one unit.")
     now = timezone.now()
+    requires_accounting_approval = any(
+        line.final_unit_cost is not None and line.final_unit_cost != line.unit_cost
+        for line in lines
+    )
     locked.status = InventoryStockCount.Status.COMPLETED
+    locked.accounting_status = (
+        InventoryStockCount.AccountingStatus.PENDING_APPROVAL
+        if requires_accounting_approval
+        else InventoryStockCount.AccountingStatus.NOT_REQUIRED
+    )
     locked.completed_by = actor
     locked.completed_at = now
     locked.save(
-        update_fields=["status", "completed_by", "completed_at", "updated_at"]
+        update_fields=[
+            "status", "accounting_status", "completed_by", "completed_at", "updated_at"
+        ]
+    )
+    return locked
+
+
+@transaction.atomic
+def approve_stock_count_accounting(stock_count, actor):
+    """Approve a Stock Count's final-cost revaluation block."""
+    if not _can_approve_inventory_valuation(actor):
+        raise ValidationError(
+            "Only an Inventory or Accounting Manager can approve Stock Count cost revaluation."
+        )
+    locked = InventoryStockCount.objects.select_for_update(of=("self",)).get(
+        pk=getattr(stock_count, "pk", stock_count)
+    )
+    if locked.status != InventoryStockCount.Status.COMPLETED:
+        raise ValidationError("Only Completed Stock Counts can receive accounting approval.")
+    if locked.accounting_status != InventoryStockCount.AccountingStatus.PENDING_APPROVAL:
+        raise ValidationError("This Stock Count has no pending cost revaluation approval.")
+    now = timezone.now()
+    locked.accounting_status = InventoryStockCount.AccountingStatus.APPROVED
+    locked.accounting_approved_by = actor
+    locked.accounting_approved_at = now
+    locked.save(
+        update_fields=[
+            "accounting_status", "accounting_approved_by", "accounting_approved_at", "updated_at"
+        ]
     )
     return locked
 
@@ -1678,6 +1849,8 @@ def validate_stock_count(stock_count, actor):
     )
     if locked.status != InventoryStockCount.Status.COMPLETED:
         raise ValidationError("Only Completed Stock Counts can be validated.")
+    if locked.accounting_status == InventoryStockCount.AccountingStatus.PENDING_APPROVAL:
+        raise ValidationError("Stock Count cost revaluation requires accounting approval before validation.")
     Warehouse.objects.select_for_update(of=("self",)).get(pk=locked.warehouse_id)
     freeze = InventoryStockFreeze.objects.select_for_update(of=("self",)).filter(
         stock_count=locked,
@@ -1825,12 +1998,25 @@ def validate_stock_count(stock_count, actor):
                 if move.direction == StockMove.Direction.IN
             },
         )
-        from modules.finance.models import InventoryAccountingSettings
+        from modules.finance.models import (
+            InventoryAccountingSettings,
+            InventoryWarehouseAccountingRule,
+        )
 
         accounting_config = InventoryAccountingSettings.objects.filter(
             company_id=locked.company_id
         ).first()
         if accounting_config:
+            warehouse_rule = InventoryWarehouseAccountingRule.objects.filter(
+                company_id=locked.company_id,
+                warehouse_id=locked.warehouse_id,
+                active=True,
+            ).first()
+            inventory_account_id = (
+                warehouse_rule.inventory_account_id
+                if warehouse_rule
+                else accounting_config.inventory_account_id
+            )
             gain_account_id = (
                 locked.inv_gain_account_id
                 or accounting_config.stock_count_gain_account_id
@@ -1844,13 +2030,13 @@ def validate_stock_count(stock_count, actor):
             for line, move in zip(adjustment_lines, stock_moves):
                 if line.difference_qty > ZERO:
                     stock_count_account_overrides[move.pk] = {
-                        "debit_account_id": accounting_config.inventory_account_id,
+                        "debit_account_id": inventory_account_id,
                         "credit_account_id": gain_account_id,
                     }
                 elif line.difference_qty < ZERO:
                     stock_count_account_overrides[move.pk] = {
                         "debit_account_id": loss_account_id,
-                        "credit_account_id": accounting_config.inventory_account_id,
+                        "credit_account_id": inventory_account_id,
                     }
 
     now = timezone.now()
@@ -1906,7 +2092,7 @@ def validate_stock_count(stock_count, actor):
 
     from modules.finance.services import post_inventory_stock_count_revaluations
 
-    post_inventory_stock_count_revaluations(locked, lines, actor)
+    revaluation_events = post_inventory_stock_count_revaluations(locked, lines, actor)
 
     affected_lot_ids = sorted({line.lot_id for line in adjustment_lines if line.lot_id})
     if affected_lot_ids:
@@ -1933,10 +2119,83 @@ def validate_stock_count(stock_count, actor):
 
     freeze.delete()
     locked.status = InventoryStockCount.Status.VALIDATED
+    locked.accounting_status = (
+        InventoryStockCount.AccountingStatus.POSTED
+        if revaluation_events
+        else InventoryStockCount.AccountingStatus.NOT_REQUIRED
+    )
     locked.validated_by = actor
     locked.validated_at = now
     locked.save(
-        update_fields=["status", "validated_by", "validated_at", "updated_at"]
+        update_fields=[
+            "status", "accounting_status", "validated_by", "validated_at", "updated_at"
+        ]
+    )
+    return locked
+
+
+@transaction.atomic
+def reverse_stock_count_accounting(stock_count, actor):
+    """Reverse only the Stock Count cost-revaluation journal block.
+
+    The physical count adjustment remains an immutable warehouse movement. The
+    accounting action reverses its separate final-cost journal entries and
+    leaves a traceable Stock Count history instead of deleting or rewriting it.
+    """
+    if not _can_approve_inventory_valuation(actor):
+        raise ValidationError(
+            "Only an Inventory or Accounting Manager can reverse Stock Count cost revaluation."
+        )
+    locked = InventoryStockCount.objects.select_for_update(of=("self",)).get(
+        pk=getattr(stock_count, "pk", stock_count)
+    )
+    if locked.status != InventoryStockCount.Status.VALIDATED:
+        raise ValidationError("Only Validated Stock Counts can reverse cost revaluation.")
+    if locked.accounting_status == InventoryStockCount.AccountingStatus.REVERSED:
+        return locked
+    if locked.accounting_status != InventoryStockCount.AccountingStatus.POSTED:
+        raise ValidationError("This Stock Count has no posted cost revaluation to reverse.")
+
+    from modules.finance.models import AccountingIntegrationEvent
+    from modules.finance.services import reverse_integration_event
+
+    line_ids = list(
+        locked.lines.filter(final_unit_cost__isnull=False)
+        .exclude(final_unit_cost=F("unit_cost"))
+        .values_list("pk", flat=True)
+    )
+    events = list(
+        AccountingIntegrationEvent.objects.select_for_update(of=("self",))
+        .filter(
+            company_id=locked.company_id,
+            source_model=InventoryStockCountLine._meta.label_lower,
+            source_id__in=line_ids,
+            event_type="stock_count_revaluation",
+        )
+        .order_by("pk")
+    )
+    if not events:
+        raise ValidationError("The Stock Count cost-revaluation events are missing.")
+    for event in events:
+        if event.status == AccountingIntegrationEvent.Status.POSTED:
+            reverse_integration_event(event, actor)
+        elif event.status in {
+            AccountingIntegrationEvent.Status.PENDING,
+            AccountingIntegrationEvent.Status.FAILED,
+        }:
+            event.status = AccountingIntegrationEvent.Status.REVERSED
+            event.error_message = "Reversed before journal posting."
+            event.save(update_fields=["status", "error_message", "updated_at"])
+        elif event.status != AccountingIntegrationEvent.Status.REVERSED:
+            raise ValidationError("A Stock Count revaluation event is in an unsupported state.")
+    now = timezone.now()
+    locked.accounting_status = InventoryStockCount.AccountingStatus.REVERSED
+    locked.accounting_reversed_by = actor
+    locked.accounting_reversed_at = now
+    locked.save(
+        update_fields=[
+            "accounting_status", "accounting_reversed_by", "accounting_reversed_at", "updated_at"
+        ]
     )
     return locked
 
@@ -1975,6 +2234,14 @@ def complete_stock_count_action(instance, actor):
 
 def validate_stock_count_action(instance, actor):
     return validate_stock_count(instance.pk, actor)
+
+
+def approve_stock_count_accounting_action(instance, actor):
+    return approve_stock_count_accounting(instance.pk, actor)
+
+
+def reverse_stock_count_accounting_action(instance, actor):
+    return reverse_stock_count_accounting(instance.pk, actor)
 
 
 def cancel_stock_count_action(instance, actor):
@@ -3042,9 +3309,20 @@ def set_inventory_picking_done_quantities(picking, actor):
 
 
 @transaction.atomic
-def validate_inventory_picking(picking, actor):
+def validate_inventory_picking(
+    picking,
+    actor,
+    *,
+    create_backorder=True,
+    package_policy="preserve",
+    route_policy="native",
+):
     if actor is None:
         raise ValidationError("A user is required to validate a Picking.")
+    if package_policy not in {"preserve", "require_packed", "skip"}:
+        raise ValidationError("Unsupported package policy.")
+    if route_policy not in {"native", "defer"}:
+        raise ValidationError("Unsupported route policy.")
     picking_id = getattr(picking, "pk", picking)
     locked = InventoryPicking.objects.select_for_update(of=("self",)).get(pk=picking_id)
     if locked.status not in {
@@ -3069,13 +3347,23 @@ def validate_inventory_picking(picking, actor):
     if not reservation_ids:
         raise ValidationError("The Picking has no active reservations to consume.")
     consume_inventory_reservations_batch(reservation_ids, actor)
+    InventoryPickingScanMove.objects.filter(
+        picking=locked,
+        status=InventoryPickingScanMove.Status.OPEN,
+    ).update(
+        status=InventoryPickingScanMove.Status.POSTED,
+        updated_at=timezone.now(),
+    )
     _cancel_draft_picking_reservations(lines, actor)
-    _dispatch_inventory_packages(locked, actor)
+    if package_policy == "require_packed":
+        _assert_inventory_picking_packed(locked)
+    if package_policy != "skip":
+        _dispatch_inventory_packages(locked, actor)
 
     backorder_lines = [
         line for line in lines if line.requested_quantity > line.done_quantity
     ]
-    if backorder_lines:
+    if backorder_lines and create_backorder:
         backorder = InventoryPicking.objects.create(
             company_id=locked.company_id,
             branch_id=locked.branch_id,
@@ -3147,6 +3435,13 @@ def cancel_inventory_picking(picking, actor):
         batch_size=MAX_PICKING_LINES,
     )
     locked.status = InventoryPicking.Status.CANCELLED
+    InventoryPickingScanMove.objects.filter(
+        picking=locked,
+        status=InventoryPickingScanMove.Status.OPEN,
+    ).update(
+        status=InventoryPickingScanMove.Status.CANCELLED,
+        updated_at=now,
+    )
     locked.cancelled_by = actor
     locked.cancelled_at = now
     locked.save(

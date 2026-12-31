@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% block title %}New Direct Sale · ERP GSSHOP{% endblock %}
+{% block page_title %}New Direct Sale{% endblock %}
+{% block content %}
+  <form method="post" class="document-form">
+    {% csrf_token %}
+    {% if sale_form.non_field_errors %}<div class="message error">{{ sale_form.non_field_errors }}</div>{% endif %}
+    {% if setup_form.non_field_errors %}<div class="message error">{{ setup_form.non_field_errors }}</div>{% endif %}
+    <section class="document-paper">
+      <p class="eyebrow">Direct fulfillment</p>
+      <h2>Commercial document</h2>
+      <div class="document-header-grid">{{ sale_form.as_p }}</div>
+      <div class="document-header-grid">{{ setup_form.as_p }}</div>
+      <h3>Order Lines</h3>
+      {{ line_formset.management_form }}
+      {% for line in line_formset %}<div class="form-row">{{ line.as_p }}{% if line.DELETE %}{{ line.DELETE }}{% endif %}</div>{% endfor %}
+      <div class="document-commandbar"><a class="btn btn-secondary" href="{% url 'entity_list' 'direct-sales' %}">Cancel</a><button class="btn btn-primary" type="submit">Save Direct Sale</button></div>
+    </section>
+  </form>
+{% endblock %}

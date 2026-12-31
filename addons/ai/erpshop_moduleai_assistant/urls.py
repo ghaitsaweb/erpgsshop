@@ -1,11 +1,15 @@
 from django.urls import path
 
-from . import compat_api, views
+from . import baileys_views, compat_api, views
+from . import ai_api
 
 
 app_name = "erpshop_moduleai_assistant"
 
 urlpatterns = [
+    path("hmx_api/ai/contextual-action", ai_api.contextual_action, name="compat_contextual_action"),
+    path("hmx_api/ai/hashy-interaction-signal", ai_api.hashy_interaction_signal, name="compat_hashy_interaction_signal"),
+    path("api/integrations/whatsapp/events", baileys_views.baileys_whatsapp_events, name="ai-baileys-whatsapp-events"),
     # HMX-compatible Base Knowledge contract. Keep static action routes before
     # identifier routes so words such as ``generate`` cannot be parsed as IDs.
     path("hmx_api/ai/knowledge/base/company-profile", compat_api.company_profile, name="compat_company_profile"),
@@ -142,6 +146,13 @@ urlpatterns = [
     path("hmx_api/ai/knowledge/base/graph/path", compat_api.graph_path_api, name="compat_graph_path"),
     path("hmx_api/ai/knowledge/base/graph/trace", compat_api.graph_trace_api, name="compat_graph_trace"),
     path("ai/assistant/", views.assistant_home, name="home"),
+    path("ai/assistant/baileys/", baileys_views.baileys_home, name="baileys_home"),
+    path("ai/assistant/baileys/sales-person/save/", baileys_views.create_baileys_sales_person, name="baileys_sales_person_save"),
+    path("ai/assistant/baileys/sales-person/<int:sales_person_id>/pair/", baileys_views.baileys_pair, name="baileys_pair"),
+    path("ai/assistant/baileys/sales-person/<int:sales_person_id>/status/", baileys_views.baileys_status, name="baileys_status"),
+    path("ai/assistant/baileys/conversations/<int:conversation_id>/", baileys_views.baileys_conversation_detail, name="baileys_conversation"),
+    path("ai/assistant/baileys/conversations/<int:conversation_id>/validate/", baileys_views.baileys_validate_customer, name="baileys_validate_customer"),
+    path("ai/assistant/baileys/conversations/<int:conversation_id>/digest/", baileys_views.baileys_generate_digest, name="baileys_generate_digest"),
     path("ai/assistant/launcher/state/", views.launcher_state, name="launcher_state"),
     path("ai/assistant/new/", views.new_session, name="new_session"),
     path("ai/assistant/<int:session_id>/send/", views.send_message, name="send_message"),

@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>{{ order.number }} · Receipt</title>
+  <style>
+    body { font-family: Arial, sans-serif; width: 320px; margin: 18px auto; color: #111827; }
+    h1 { font-size: 18px; margin: 0 0 4px; }
+    .muted { color: #64748b; font-size: 12px; }
+    .line { display: flex; justify-content: space-between; gap: 12px; padding: 5px 0; border-bottom: 1px dotted #cbd5e1; }
+    .total { display: flex; justify-content: space-between; font-weight: 700; padding-top: 10px; }
+    @media print { body { margin: 0; width: auto; } }
+  </style>
+</head>
+<body onload="window.print()">
+  <h1>{{ order.profile.name|default:'POS' }}</h1>
+  <div class="muted">{{ order.number }} · {{ order.created_at|date:"d M Y H:i" }}</div>
+  {% if order.queue_number %}<div class="muted">Queue: {{ order.queue_number }}</div>{% endif %}
+  {% if order.customer %}<div class="muted">Customer: {{ order.customer.name }}</div>{% endif %}
+  {% for line in lines %}<div class="line"><span>{{ line.product.name }} × {{ line.quantity }}</span><span>{{ line.subtotal|floatformat:2 }}</span></div>{% endfor %}
+  <div class="total"><span>Subtotal</span><span>{{ order.subtotal_amount|floatformat:2 }}</span></div>
+  {% if order.service_charge_amount %}<div class="line"><span>Service charge</span><span>{{ order.service_charge_amount|floatformat:2 }}</span></div>{% endif %}
+  {% if order.takeaway_fee_amount %}<div class="line"><span>Fee</span><span>{{ order.takeaway_fee_amount|floatformat:2 }}</span></div>{% endif %}
+  <div class="total"><span>Total</span><span>{{ order.total|floatformat:2 }}</span></div>
+  <div class="muted" style="margin-top:16px;text-align:center">Thank you</div>
+</body>
+</html>

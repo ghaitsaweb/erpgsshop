@@ -13,7 +13,7 @@ from uuid import uuid4
 from django.db import transaction
 from django.utils import timezone
 
-from .models import AIDigestRecord, AIDigestRule, AIWorkSignalOutbox
+from .models import AIDigestRecord, AIDigestRule, AIDigestRun, AIWorkSignalOutbox
 
 
 MAX_DIGEST_EVENTS = 100
@@ -73,6 +73,16 @@ def run_digest_rule(*, rule_id, now=None):
     now = now or timezone.now()
     with transaction.atomic():
         rule = AIDigestRule.objects.select_for_update().get(pk=rule_id, active=True)
+        run = AIDigestRun.objects.create(
+            rule=rule,
+            rule_key=str(rule.pk),
+            detector_key=f"ai.digest.rule.{rule.pk}",
+            owner_module="erpshop_moduleai_assistant",
+            trigger_type=rule.trigger_type,
+            idempotency_key=f"digest:{rule.pk}:{uuid4()}",
+            status=AIDigestRun.Status.RUNNING,
+            scheduled_for=now,
+        )
         since = rule.last_run_at or now - timedelta(days=1)
         events = list(
             AIWorkSignalOutbox.objects.filter(company_id=rule.company_id, occurred_at__gt=since, occurred_at__lte=now)
@@ -115,6 +125,11 @@ def run_digest_rule(*, rule_id, now=None):
         )
         rule.last_run_at = now
         rule.save(update_fields=["last_run_at", "updated_at"])
+        run.status = AIDigestRun.Status.COMPLETED
+        run.result_count = 1
+        run.result_state = "completed"
+        run.finished_at = now
+        run.save(update_fields=["status", "result_count", "result_state", "finished_at", "updated_at"])
     return record
 
 

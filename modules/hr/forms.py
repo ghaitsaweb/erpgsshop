@@ -380,7 +380,7 @@ class CashAdvanceForm(StyledModelForm):
         model = CashAdvance
         fields = [
             "employee", "number", "request_date", "purpose", "settlement_due_date",
-            "disbursement_method", "payroll_period", "payroll_period_line",
+            "expected_use_date", "disbursement_method", "payroll_period", "payroll_period_line",
         ]
 
 

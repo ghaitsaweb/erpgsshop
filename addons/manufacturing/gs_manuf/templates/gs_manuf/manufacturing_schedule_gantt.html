@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+{% load static %}
+{% block title %}Work Center Gantt · GS Manufacturing{% endblock %}
+{% block page_title %}Work Center Gantt{% endblock %}
+{% block extra_css %}<link rel="stylesheet" href="{% static 'gs_manuf/manufacturing-kiosk.css' %}">{% endblock %}
+{% block content %}
+<section class="gs-manuf-report"><p class="gs-manuf-kiosk__eyebrow">GS Manufacturing · Capacity planning</p><h1>Work Center Gantt</h1><p>Upcoming active schedules from {{ start_date }}. Conflicts are blocked at schedule start using Work Center capacity.</p>
+<div class="gs-manuf-gantt">{% for schedule in schedules %}<div class="gs-manuf-gantt__row"><strong>{{ schedule.work_center.code }}</strong><span>{{ schedule.job_order|default:'Unassigned' }}</span><time>{{ schedule.planned_start|date:'d M H:i' }} – {{ schedule.planned_end|date:'d M H:i' }}</time><em class="status-{{ schedule.status }}">{{ schedule.get_status_display }}</em></div>{% empty %}<p>No active schedule in the horizon.</p>{% endfor %}</div></section>
+{% endblock %}

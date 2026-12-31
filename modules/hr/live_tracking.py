@@ -287,7 +287,7 @@ def start_live_tracking_session(employee, payload):
     except IntegrityError:
         raise ValidationError("A Live Duty session is already running for this employee.")
     if latitude is not None:
-        add_live_tracking_location(session, employee, payload)
+        add_live_tracking_location(session.pk, employee, payload)
         session.refresh_from_db()
     return session
 
@@ -401,7 +401,7 @@ def add_live_tracking_location(session_id, employee, payload):
 @transaction.atomic
 def auto_stop_live_tracking_on_checkout(employee, *, attendance=None, attendance_raw=None):
     sessions = list(
-        LiveTrackingSession.objects.select_for_update()
+        LiveTrackingSession.objects.select_for_update(of=("self",))
         .select_related("policy")
         .filter(employee=employee, status=LiveTrackingSession.Status.RUNNING)
         .order_by("-started_at", "-pk")[:1]

@@ -591,6 +591,102 @@ class PerformanceCycle(TimeStampedModel):
         return f"{self.code} - {self.name}"
 
 
+class PerformanceCyclePhase(TimeStampedModel):
+    """Ordered phase contract for a performance cycle."""
+
+    class PhaseType(models.TextChoices):
+        PLANNING = "planning", "Planning"
+        SELF_REVIEW = "self_review", "Self Review"
+        MANAGER_REVIEW = "manager_review", "Manager Review"
+        CALIBRATION = "calibration", "Calibration"
+        PUBLICATION = "publication", "Publication"
+
+    class ReviewerGroup(models.TextChoices):
+        EMPLOYEE = "employee", "Employee"
+        MANAGER = "manager", "Manager"
+        PEER = "peer", "Peer"
+        HR = "hr", "HR"
+        MIXED = "mixed", "Mixed"
+
+    cycle = models.ForeignKey(PerformanceCycle, on_delete=models.CASCADE, related_name="phases")
+    code = models.CharField(max_length=64)
+    name = models.CharField(max_length=255)
+    sequence = models.PositiveIntegerField(default=10)
+    phase_type = models.CharField(max_length=20, choices=PhaseType.choices, default=PhaseType.MANAGER_REVIEW)
+    reviewer_group = models.CharField(max_length=16, choices=ReviewerGroup.choices, default=ReviewerGroup.MANAGER)
+    planned_start_date = models.DateField(blank=True, null=True)
+    planned_end_date = models.DateField(blank=True, null=True)
+    minimum_reviewers = models.PositiveIntegerField(default=1)
+    maximum_reviewers = models.PositiveIntegerField(default=1)
+    required = models.BooleanField(default=True)
+    active = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ["cycle_id", "sequence", "pk"]
+        constraints = [
+            models.UniqueConstraint(fields=["cycle", "code"], name="unique_performance_cycle_phase_code"),
+            models.UniqueConstraint(fields=["cycle", "sequence"], name="unique_performance_cycle_phase_sequence"),
+        ]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.planned_start_date and self.planned_end_date and self.planned_end_date < self.planned_start_date:
+            errors["planned_end_date"] = "Phase end date must not precede its start date."
+        if self.cycle_id:
+            if self.planned_start_date and self.planned_start_date < self.cycle.planned_start_date:
+                errors["planned_start_date"] = "Phase start must fall inside the performance cycle."
+            if self.planned_end_date and self.planned_end_date > self.cycle.planned_end_date:
+                errors["planned_end_date"] = "Phase end must fall inside the performance cycle."
+        if self.minimum_reviewers > self.maximum_reviewers:
+            errors["maximum_reviewers"] = "Maximum reviewers must be at least the minimum reviewers."
+        if self.phase_type in {self.PhaseType.PLANNING, self.PhaseType.CALIBRATION, self.PhaseType.PUBLICATION}:
+            if self.reviewer_group not in {self.ReviewerGroup.HR, self.ReviewerGroup.MIXED}:
+                errors["reviewer_group"] = "This phase type must be owned by HR or a mixed reviewer group."
+        if errors:
+            raise ValidationError(errors)
+
+    def __str__(self):
+        return f"{self.cycle.code} · {self.name}"
+
+
+class PerformanceCyclePhaseReviewer(TimeStampedModel):
+    """Explicit reviewer rule or reviewer snapshot attached to one phase."""
+
+    phase = models.ForeignKey(PerformanceCyclePhase, on_delete=models.CASCADE, related_name="reviewer_rules")
+    sequence = models.PositiveIntegerField(default=10)
+    reviewer_group = models.CharField(
+        max_length=16,
+        choices=PerformanceCyclePhase.ReviewerGroup.choices,
+        default=PerformanceCyclePhase.ReviewerGroup.MANAGER,
+    )
+    reviewer = models.ForeignKey(
+        Employee,
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="performance_cycle_phase_reviews",
+    )
+    required = models.BooleanField(default=True)
+    active = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ["phase_id", "sequence", "pk"]
+        constraints = [
+            models.UniqueConstraint(fields=["phase", "sequence"], name="unique_performance_cycle_phase_reviewer_sequence"),
+        ]
+
+    def clean(self):
+        super().clean()
+        if self.reviewer_id and self.phase_id and self.reviewer.company_id != self.phase.cycle.company_id:
+            raise ValidationError({"reviewer": "The phase reviewer must belong to the cycle company."})
+        if self.reviewer_group == PerformanceCyclePhase.ReviewerGroup.PEER and not self.reviewer_id:
+            raise ValidationError({"reviewer": "A peer reviewer rule requires an explicit employee reviewer."})
+
+    def __str__(self):
+        return f"{self.phase} · {self.get_reviewer_group_display()}"
+
+
 class PerformanceCycleParticipant(TimeStampedModel):
     """Frozen employee scope for one performance planning cycle."""
 
@@ -1117,6 +1213,53 @@ class PerformanceReview(TimeStampedModel):
 
     def __str__(self):
         return f"{self.cycle.code} · {self.employee.name} · {self.reviewer}"
+
+
+class PerformanceReviewPhase(TimeStampedModel):
+    """Immutable-in-context phase progress for one employee review."""
+
+    class Status(models.TextChoices):
+        PENDING = "pending", "Pending"
+        IN_PROGRESS = "in_progress", "In Progress"
+        SUBMITTED = "submitted", "Submitted"
+        APPROVED = "approved", "Approved"
+        SKIPPED = "skipped", "Skipped"
+
+    review = models.ForeignKey(PerformanceReview, on_delete=models.CASCADE, related_name="phases")
+    phase = models.ForeignKey(PerformanceCyclePhase, on_delete=models.PROTECT, related_name="review_phases")
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.PENDING)
+    reviewer = models.ForeignKey(
+        Employee,
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="performance_review_phases",
+    )
+    started_at = models.DateTimeField(blank=True, null=True)
+    completed_at = models.DateTimeField(blank=True, null=True)
+    response = models.JSONField(default=dict, blank=True)
+    note = models.TextField(blank=True)
+
+    class Meta:
+        ordering = ["review_id", "phase__sequence", "pk"]
+        constraints = [
+            models.UniqueConstraint(fields=["review", "phase"], name="unique_performance_review_phase"),
+        ]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.review_id and self.phase_id and self.review.cycle_id != self.phase.cycle_id:
+            errors["phase"] = "The phase must belong to the review cycle."
+        if self.reviewer_id and self.review_id and self.reviewer.company_id != self.review.company_id:
+            errors["reviewer"] = "The phase reviewer must belong to the review company."
+        if self.status in {self.Status.SUBMITTED, self.Status.APPROVED} and not self.completed_at:
+            errors["completed_at"] = "Completed review phases require a completion timestamp."
+        if errors:
+            raise ValidationError(errors)
+
+    def __str__(self):
+        return f"{self.review} · {self.phase.name}"
 
 
 class PerformanceReviewCompetency(TimeStampedModel):

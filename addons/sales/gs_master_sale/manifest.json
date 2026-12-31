@@ -1,0 +1,15 @@
+{
+  "slug": "gs-master-sale",
+  "name": "GS Master Sale",
+  "category": "Sales Add-ons",
+  "summary": "Sales pricing, promotion, loyalty, team, target, credit, commission, blanket, and service workflows.",
+  "icon": "MS",
+  "version": "1.0.0",
+  "status": "beta",
+  "enabled": true,
+  "sequence": 23,
+  "dependencies": ["sales", "inventory", "gs-core-sale"],
+  "route": "/app/sales/",
+  "django_app": "addons.sales.gs_master_sale.apps.GSMasterSaleConfig",
+  "urlconf": "addons.sales.gs_master_sale.urls"
+}

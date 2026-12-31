@@ -468,10 +468,15 @@ def _formula_context(
         for row in components
         if row["line_group"] == PayslipLine.LineGroup.EARNING
     }
-    gross = sum((
+    earnings = sum((
         row["amount"] for row in components
         if row["line_group"] == PayslipLine.LineGroup.EARNING
     ), ZERO)
+    contributions = sum((
+        row["amount"] for row in components
+        if row["line_group"] == PayslipLine.LineGroup.CONTRIBUTION or row["is_employer_borne"]
+    ), ZERO)
+    gross = earnings + contributions
     deductions = sum((
         row["amount"] for row in components
         if row["line_group"] in {PayslipLine.LineGroup.DEDUCTION, PayslipLine.LineGroup.TAX}
@@ -507,7 +512,7 @@ def _formula_context(
         "BASIC": component_amounts.get("BASIC", snapshot.basic_salary if snapshot else ZERO),
         "GROSS": gross,
         "DEDUCTION": deductions,
-        "NET": gross - deductions,
+        "NET": earnings - deductions,
         "ALLOWANCE_TOTAL": snapshot.allowance_amount if snapshot else ZERO,
         "OVERTIME_FEE": overtime_fee,
         "OVERTIME_MEAL": facts["overtime_meal"].get(employee.pk, ZERO),
@@ -1326,7 +1331,7 @@ def build_payroll_batch(run, employee_ids, snapshots, encashments, overtime_amou
                 },
             )
             components.append(payload)
-        gross = sum((row["amount"] for row in components if row["line_group"] == "earning"), ZERO)
+        earnings = sum((row["amount"] for row in components if row["line_group"] == "earning"), ZERO)
         deductions = sum((
             row["amount"] for row in components
             if row["line_group"] in {"deduction", "tax"} and not row["is_employer_borne"]
@@ -1335,7 +1340,8 @@ def build_payroll_batch(run, employee_ids, snapshots, encashments, overtime_amou
             row["amount"] for row in components
             if row["line_group"] == "contribution" or row["is_employer_borne"]
         ), ZERO)
-        net = gross - deductions
+        gross = earnings + contributions
+        net = earnings - deductions
         for row in components:
             if row["line_group"] == PayslipLine.LineGroup.TAKE_HOME_PAY:
                 row["amount"] = money(net)
@@ -1355,7 +1361,7 @@ def build_payroll_batch(run, employee_ids, snapshots, encashments, overtime_amou
         ), ZERO)
         results[employee_id] = {
             "components": sorted(components, key=lambda row: (row["sequence"], row["component_code"])),
-            "variables": variables.get(employee_id, []), "gross": money(gross),
+            "variables": variables.get(employee_id, []), "earnings": money(earnings), "gross": money(gross),
             "basic": money(basic),
             "deductions": money(deductions), "contributions": money(contributions),
             "net": money(net), "issues": issues,

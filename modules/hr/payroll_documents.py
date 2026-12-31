@@ -15,7 +15,7 @@ from django.shortcuts import get_object_or_404, redirect
 from django.utils import timezone
 from reportlab.lib.pdfencrypt import StandardEncryption
 
-from core.document_pdf import register_report_config, render_document_pdf
+from core.document_pdf import render_document_pdf
 from modules.organization.context import access_scope
 
 from .access import FULL_HR_GROUPS, PAYROLL_ADMIN
@@ -82,8 +82,9 @@ BONUS_REPORT_CONFIG = {
 
 
 def register_hr_payroll_reports():
-    register_report_config("employee-payslips", PAYSLIP_REPORT_CONFIG)
-    register_report_config("bonus-payslip-lines", BONUS_REPORT_CONFIG)
+    # Payroll uses dedicated print routes, so its layouts remain module-owned
+    # instead of being added to the generic document-menu PDF registry.
+    return None
 
 
 def _is_payroll_operator(user):
@@ -147,12 +148,23 @@ def _render_payslip(payslip, *, password=""):
             strength=128,
         )
     return render_document_pdf(
-        "employee-payslips", payslip, lines, PAYSLIP_DOCUMENT_CONFIG, encryption=encryption
+        "employee-payslips",
+        payslip,
+        lines,
+        PAYSLIP_DOCUMENT_CONFIG,
+        encryption=encryption,
+        report_config=PAYSLIP_REPORT_CONFIG,
     )
 
 
 def _render_bonus_line(line):
-    return render_document_pdf("bonus-payslip-lines", line, [line], BONUS_DOCUMENT_CONFIG)
+    return render_document_pdf(
+        "bonus-payslip-lines",
+        line,
+        [line],
+        BONUS_DOCUMENT_CONFIG,
+        report_config=BONUS_REPORT_CONFIG,
+    )
 
 
 @login_required

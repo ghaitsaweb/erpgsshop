@@ -1,6 +1,7 @@
 from decimal import Decimal
 
 from django.contrib.auth import get_user_model
+from django.contrib.auth.models import Group
 from django.core.exceptions import ValidationError
 from django.db import connection
 from django.test import TestCase
@@ -22,6 +23,8 @@ from .services import (
     cancel_stock_count,
     complete_stock_count,
     confirm_stock_count,
+    approve_stock_count_accounting,
+    reverse_stock_count_accounting,
     validate_stock_count,
 )
 
@@ -40,6 +43,8 @@ class InventoryStockCountWorkflowTests(TestCase):
             username="stock-counter",
             password="test-only-password",
         )
+        manager_group, _created = Group.objects.get_or_create(name="Inventory Manager")
+        self.user.groups.add(manager_group)
 
     def _product(self, sequence):
         return Product.objects.create(
@@ -253,6 +258,7 @@ class InventoryStockCountWorkflowTests(TestCase):
         line.final_unit_cost = Decimal("12")
         line.save()
         complete_stock_count(stock_count, self.user)
+        approve_stock_count_accounting(stock_count, self.user)
         validate_stock_count(stock_count, self.user)
 
         event = AccountingIntegrationEvent.objects.get(
@@ -275,6 +281,78 @@ class InventoryStockCountWorkflowTests(TestCase):
             ).count(),
             1,
         )
+
+    def test_count_cost_revaluation_can_be_reversed_without_rewriting_history(self):
+        inventory_account = Account.objects.create(
+            company=self.company,
+            code="1130",
+            name="Inventory Reverse",
+            account_type=Account.AccountType.ASSET,
+        )
+        cogs_account = Account.objects.create(
+            company=self.company,
+            code="5130",
+            name="COGS Reverse",
+            account_type=Account.AccountType.EXPENSE,
+        )
+        variance_account = Account.objects.create(
+            company=self.company,
+            code="5191",
+            name="Inventory Variance Reverse",
+            account_type=Account.AccountType.EXPENSE,
+        )
+        revaluation_gain = Account.objects.create(
+            company=self.company,
+            code="4230",
+            name="Stock Count Revaluation Gain Reverse",
+            account_type=Account.AccountType.INCOME,
+        )
+        revaluation_loss = Account.objects.create(
+            company=self.company,
+            code="5230",
+            name="Stock Count Revaluation Loss Reverse",
+            account_type=Account.AccountType.EXPENSE,
+        )
+        journal = AccountJournal.objects.create(
+            company=self.company,
+            code="INV-REV",
+            name="Inventory Reversal Journal",
+        )
+        InventoryAccountingSettings.objects.create(
+            company=self.company,
+            journal=journal,
+            inventory_account=inventory_account,
+            cogs_account=cogs_account,
+            variance_account=variance_account,
+            stock_count_revaluation_gain_account=revaluation_gain,
+            stock_count_revaluation_loss_account=revaluation_loss,
+            auto_post=False,
+        )
+        product = self._product(7)
+        product.purchase_price = Decimal("10")
+        product.save(update_fields=["purchase_price", "updated_at"])
+        self._opening_stock(product, Decimal("5"))
+        stock_count = self._count()
+        confirm_stock_count(stock_count, self.user)
+        line = stock_count.lines.get(product=product)
+        line.final_unit_cost = Decimal("12")
+        line.save()
+        complete_stock_count(stock_count, self.user)
+        with self.assertRaisesMessage(ValidationError, "requires accounting approval"):
+            validate_stock_count(stock_count, self.user)
+        approve_stock_count_accounting(stock_count, self.user)
+        validate_stock_count(stock_count, self.user)
+        event = AccountingIntegrationEvent.objects.get(
+            source_id=line.pk,
+            event_type="stock_count_revaluation",
+        )
+        stock_count.refresh_from_db()
+        self.assertEqual(stock_count.accounting_status, InventoryStockCount.AccountingStatus.POSTED)
+        reverse_stock_count_accounting(stock_count, self.user)
+        stock_count.refresh_from_db()
+        event.refresh_from_db()
+        self.assertEqual(stock_count.accounting_status, InventoryStockCount.AccountingStatus.REVERSED)
+        self.assertEqual(event.status, AccountingIntegrationEvent.Status.REVERSED)
 
     def test_freeze_blocks_other_stock_moves_until_count_is_cancelled(self):
         product = self._product(2)

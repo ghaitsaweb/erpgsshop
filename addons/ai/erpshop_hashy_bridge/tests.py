@@ -9,7 +9,7 @@ from django.test import TestCase
 from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 
-from core.models import Attendance, Company, Contact, Employee, Product, SaleOrder, SaleOrderLine
+from core.models import Attendance, Company, Contact, Employee, Product, SaleOrder, SaleOrderLine, SaleOrderType
 from modules.organization.models import UserOrganizationAccess
 
 from .auth import ISSUER, encode_token
@@ -28,6 +28,7 @@ class HashyBridgeTests(TestCase):
     def setUp(self):
         self.company = Company.objects.create(code="BRIDGE", name="Bridge Company")
         self.branch = self.company.branches.get(is_main=True)
+        self.order_type = SaleOrderType.objects.create(name="Bridge Sales")
         self.user = get_user_model().objects.create_superuser(
             username="bridge-admin",
             email="bridge-admin@example.test",
@@ -235,7 +236,12 @@ class HashyBridgeTests(TestCase):
             name="Bridge Customer",
             contact_type=Contact.ContactType.CUSTOMER,
         )
-        order = SaleOrder.objects.create(company=self.company, number="BR-SO-1", customer=customer)
+        order = SaleOrder.objects.create(
+            company=self.company,
+            number="BR-SO-1",
+            customer=customer,
+            order_type=self.order_type,
+        )
         SaleOrderLine.objects.create(order=order, description="Bridge report line", quantity=1, unit_price=125000)
         other_company = Company.objects.create(code="BR-REPORT-OTHER", name="Bridge Report Other")
         other_customer = Contact.objects.create(
@@ -244,7 +250,12 @@ class HashyBridgeTests(TestCase):
             name="Other Customer",
             contact_type=Contact.ContactType.CUSTOMER,
         )
-        foreign_order = SaleOrder.objects.create(company=other_company, number="OTHER-SO-1", customer=other_customer)
+        foreign_order = SaleOrder.objects.create(
+            company=other_company,
+            number="OTHER-SO-1",
+            customer=other_customer,
+            order_type=self.order_type,
+        )
 
         with patch.dict(os.environ, BRIDGE_ENV):
             rendered = self._post("report", {"report": "sales", "res_ids": [order.pk]})

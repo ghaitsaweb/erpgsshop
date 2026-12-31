@@ -24,4 +24,9 @@ urlpatterns = [
         views.retry_payment_posting,
         name="gs_payroll_disbursement_retry",
     ),
+    path(
+        "app/payroll-disbursements/<int:pk>/accounting/retry-settlement/",
+        views.retry_settlement_sync_view,
+        name="gs_payroll_disbursement_settlement_retry",
+    ),
 ]

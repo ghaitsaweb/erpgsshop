@@ -12,10 +12,10 @@
         {% for action in available_actions %}
           {% if action.href %}
             <a class="btn {% if action.primary %}btn-primary{% else %}btn-secondary{% endif %}" href="{{ action.href }}">{{ action.label }}</a>
-          {% elif action.reason_label or action.close_reason_choices or action.validity_date_label or action.email_dialog or action.acknowledgement_label %}
+          {% elif action.reason_label or action.close_reason_choices or action.validity_date_label or action.email_dialog or action.acknowledgement_label or action.progress_dialog or action.start_date_dialog or action.completion_dialog or action.generate_job_order_dialog or action.source_warehouse_dialog %}
             <button class="btn {% if action.primary %}btn-primary{% else %}btn-secondary{% endif %}" type="button" data-open-workflow-dialog="workflow-dialog-{{ action.key }}">{{ action.label }}</button>
             <dialog class="workflow-dialog" id="workflow-dialog-{{ action.key }}">
-              <form method="post" action="{% url 'document_action' entity object.pk action.key %}">
+              <form method="post" enctype="multipart/form-data" action="{% url 'document_action' entity object.pk action.key %}" data-construction-action-form data-construction-entity="{{ entity }}" data-construction-action="{{ action.key }}">
                 {% csrf_token %}
                 <h3>{{ action.label }} {{ config.singular }}</h3>
                 {% if action.reason_label %}
@@ -35,6 +35,28 @@
                   <label for="workflow-validity-date">{{ action.validity_date_label }}</label>
                   <input id="workflow-validity-date" type="date" name="validity_date" required>
                 {% endif %}
+                {% if action.source_warehouse_dialog %}
+                  <label for="workflow-source-warehouse-{{ action.key }}">Source warehouse *</label>
+                  <select id="workflow-source-warehouse-{{ action.key }}" name="source_warehouse_id" required>
+                    <option value="">Choose a source warehouse</option>
+                    {% for warehouse in construction_transfer_warehouses %}
+                      <option value="{{ warehouse.pk }}">{{ warehouse.name }}</option>
+                    {% empty %}
+                      <option value="" disabled>No other warehouse is available for this company.</option>
+                    {% endfor %}
+                  </select>
+                  <p class="form-help">Only the currently available quantity is prepared. Run Prepare Backorder after the source is replenished.</p>
+                {% endif %}
+                {% if action.start_date_dialog %}
+                  <label for="workflow-start-date-{{ action.key }}">Actual Start Date</label>
+                  <input id="workflow-start-date-{{ action.key }}" type="date" name="actual_start_date" required>
+                {% endif %}
+                {% if action.completion_dialog %}
+                  <label for="workflow-end-date-{{ action.key }}">Actual End Date</label>
+                  <input id="workflow-end-date-{{ action.key }}" type="date" name="actual_end_date">
+                  <label for="workflow-completion-note-{{ action.key }}">Completion Note</label>
+                  <textarea id="workflow-completion-note-{{ action.key }}" name="completion_note" rows="4" {% if action.key == 'force-complete' %}required{% endif %}></textarea>
+                {% endif %}
                 {% if action.email_dialog %}
                   <label for="workflow-email-to">To</label>
                   <input id="workflow-email-to" type="text" name="email_to" value="{{ object.customer.email }}" placeholder="customer@example.com" required>
@@ -50,11 +72,52 @@ Please find quotation {{ object.number }} attached.
 Regards,
 {{ object.company.name }}</textarea>
                 {% endif %}
+                {% if action.progress_dialog %}
+                  <label for="workflow-entry-mode">Entry Mode</label>
+                  <select id="workflow-entry-mode" name="entry_mode" required>
+                    <option value="quantity" {% if object.progress_entry_mode == 'quantity' %}selected{% endif %}>Quantity</option>
+                    <option value="percentage" {% if object.progress_entry_mode == 'percentage' %}selected{% endif %}>Percentage</option>
+                  </select>
+                  <label for="workflow-progress-value">Quantity / Percentage</label>
+                  <input id="workflow-progress-value" type="number" name="value" min="0" step="0.01" required>
+                  <label for="workflow-log-date">Log Date</label>
+                  <input id="workflow-log-date" type="date" name="log_date" required>
+                  <label for="workflow-weather">Weather</label>
+                  <input id="workflow-weather" type="text" name="weather" maxlength="80">
+                  <label for="workflow-progress-notes">Notes</label>
+                  <textarea id="workflow-progress-notes" name="progress_notes" rows="3"></textarea>
+                  <label for="workflow-progress-evidence">Evidence</label>
+                  <input id="workflow-progress-evidence" type="file" name="evidence">
+                {% endif %}
+                {% if action.generate_job_order_dialog %}
+                  <p>Select eligible leaf WBS rows and confirm the Job Order quantity. The server rechecks remaining quantities and subcontract resource eligibility.</p>
+                  <div class="table-wrap">
+                    <table>
+                      <thead><tr><th>Select</th><th>WBS</th><th>Execution</th><th>Remaining</th><th>Job Order Qty</th><th>Eligibility</th></tr></thead>
+                      <tbody>
+                        {% for row in job_order_generation_preview %}
+                          <tr>
+                            <td><input type="checkbox" name="selected_item_ids" value="{{ row.item_id }}" {% if not row.eligible %}disabled{% endif %}></td>
+                            <td>{{ row.wbs_code }} · {{ row.description }}</td>
+                            <td>{{ row.execution_type|title }}</td>
+                            <td>{{ row.remaining_quantity }}</td>
+                            <td><input type="number" name="job_order_row" value="{{ row.item_id }}:{{ row.remaining_quantity }}" min="0.01" step="0.001" {% if not row.eligible %}disabled{% endif %}></td>
+                            <td>{% if row.eligible %}Eligible{% else %}{{ row.reason }}{% endif %}</td>
+                          </tr>
+                        {% empty %}
+                          <tr><td colspan="6" class="empty">No eligible Cost Sheet WBS rows are available.</td></tr>
+                        {% endfor %}
+                      </tbody>
+                    </table>
+                  </div>
+                {% endif %}
                 {% if action.acknowledgement_label %}
                   <label class="workflow-dialog__acknowledgement">
                     <input type="checkbox" name="acknowledge_incomplete" required>
                     <span>{{ action.acknowledgement_label }}</span>
                   </label>
+                  <label for="workflow-warning-comments-{{ action.key }}">Approval Comments</label>
+                  <textarea id="workflow-warning-comments-{{ action.key }}" name="warning_comments" rows="3"></textarea>
                 {% endif %}
                 <div class="workflow-dialog__actions">
                   <button class="btn btn-secondary" type="button" data-close-workflow-dialog>Back</button>
@@ -63,7 +126,7 @@ Regards,
               </form>
             </dialog>
           {% else %}
-            <form method="post" action="{% url 'document_action' entity object.pk action.key %}">
+            <form method="post" action="{% url 'document_action' entity object.pk action.key %}" data-construction-action-form data-construction-entity="{{ entity }}" data-construction-action="{{ action.key }}">
               {% csrf_token %}
               <button class="btn {% if action.primary %}btn-primary{% else %}btn-secondary{% endif %}" type="submit">{{ action.label }}</button>
             </form>
@@ -132,6 +195,35 @@ Regards,
           <div class="document-totals">
             {% for total in totals %}<div><span>{{ total.label }}</span><strong>{{ total.value }}</strong></div>{% endfor %}
           </div>
+        {% endif %}
+
+        {% if cost_sheet_attachment_index %}
+          <section class="sales-accounting-card" aria-labelledby="construction-attachment-index-title">
+            <div>
+              <p class="eyebrow">Cost Sheet Attachments</p>
+              <h3 id="construction-attachment-index-title">Attachment Index</h3>
+              <p>{{ cost_sheet_attachment_index.kpis.total_attachments }} files · {{ cost_sheet_attachment_index.kpis.cost_sheet }} Cost Sheet · {{ cost_sheet_attachment_index.kpis.wbs_items }} WBS · {{ cost_sheet_attachment_index.kpis.resource_lines }} resources</p>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>File</th><th>Source</th><th>WBS Path</th><th>Type</th><th>Size</th><th>Uploaded</th></tr></thead>
+                <tbody>
+                  {% for attachment in cost_sheet_attachment_index.records %}
+                    <tr>
+                      <td><a href="{% url 'construction_cost_sheet_attachment_download' attachment.id %}">{{ attachment.name }}</a></td>
+                      <td>{{ attachment.source_name }}</td>
+                      <td>{{ attachment.wbs_path|default:'—' }}</td>
+                      <td>{{ attachment.extension_label }}</td>
+                      <td>{{ attachment.file_size }} bytes</td>
+                      <td>{{ attachment.created_at|date:'d M Y H:i' }}{% if attachment.created_by_name %} · {{ attachment.created_by_name }}{% endif %}</td>
+                    </tr>
+                  {% empty %}
+                    <tr><td colspan="6" class="empty">No Cost Sheet attachments have been uploaded.</td></tr>
+                  {% endfor %}
+                </tbody>
+              </table>
+            </div>
+          </section>
         {% endif %}
 
         {% if record_approval_enabled and object and "approval" not in document_tab_captures %}
@@ -578,4 +670,5 @@ Regards,
     })();
   </script>
   {% for asset in document.extra_js_assets %}<script defer src="{% static asset %}"></script>{% endfor %}
+  <script defer src="{% static 'js/construction-workflow.js' %}"></script>
 {% endblock %}

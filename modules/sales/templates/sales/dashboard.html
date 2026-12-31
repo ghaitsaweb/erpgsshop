@@ -103,6 +103,38 @@
     {% endfor %}
   </section>
 
+  <section class="sales-detail-grid" aria-label="HMX sales operational tiles">
+    <article class="sales-insight-card">
+      <p class="sales-section-kicker">Billing coverage</p>
+      <h2>Pending Invoice Value</h2>
+      <strong class="sales-kpi-value">{{ analytics.pending_invoice_label }}</strong>
+      <p>Confirmed sales not fully paid.</p>
+    </article>
+    <article class="sales-insight-card">
+      <p class="sales-section-kicker">Quote pipeline</p>
+      <h2>Open Quotation Value</h2>
+      <strong class="sales-kpi-value">{{ analytics.open_quotation_label }}</strong>
+      <p>Draft, sent, and approval-pending quotations.</p>
+    </article>
+    <article class="sales-insight-card">
+      <p class="sales-section-kicker">Top customers</p>
+      <h2>Top 5 Customers by Sales</h2>
+      {% for row in analytics.top_customers %}<p><strong>{{ row.name }}</strong> · {{ row.value_label }} <small>({{ row.order_count }} orders)</small></p>{% empty %}<p>No confirmed customer sales yet.</p>{% endfor %}
+    </article>
+    <article class="sales-insight-card">
+      <p class="sales-section-kicker">Top products</p>
+      <h2>Top Products by Sales</h2>
+      {% for row in analytics.top_products %}<p><strong>{{ row.name }}</strong> · {{ row.value_label }}</p>{% empty %}<p>No confirmed product sales yet.</p>{% endfor %}
+    </article>
+  </section>
+
+  <section class="sales-insight-card" aria-label="Confirmed Sales Orders">
+    <header><div><p class="sales-section-kicker">Order execution</p><h2>Confirmed Sales Orders</h2></div></header>
+    <div class="table-card"><table class="data-table"><thead><tr><th>Number</th><th>Customer</th><th>Date</th><th>Total</th><th>Status</th></tr></thead><tbody>
+      {% for order in analytics.confirmed_orders %}<tr><td><a href="{% url 'entity_edit' 'sales' order.pk %}">{{ order.number }}</a></td><td>{{ order.customer }}</td><td>{{ order.order_date }}</td><td>{{ order.total }}</td><td>{{ order.get_status_display }}</td></tr>{% empty %}<tr><td colspan="5">No confirmed Sales Orders yet.</td></tr>{% endfor %}
+    </tbody></table></div>
+  </section>
+
   <div class="sales-detail-grid">
     <section class="sales-insight-card sales-trend-card" data-sales-tour-target="trend">
       <header>

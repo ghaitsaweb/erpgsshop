@@ -1,6 +1,6 @@
 from django.urls import reverse
 
-from modules.finance.models import AccountingIntegrationEvent
+from modules.finance.models import AccountJournal, AccountingIntegrationEvent
 from modules.hr.models import PayrollAccountingEvent, PayrollDisbursement
 
 from .models import PayrollDisbursementDetail, PayrollLiability
@@ -97,6 +97,11 @@ def payroll_disbursement_accounting_detail_context(_request, disbursement, _base
         return {}
     context = {
         "detail": detail,
+        "payment_journals": AccountJournal.objects.filter(
+            company_id=disbursement.payroll_run.company_id,
+            active=True,
+            journal_type__in=[AccountJournal.JournalType.BANK, AccountJournal.JournalType.CASH],
+        ).select_related("default_credit_account").order_by("journal_type", "code", "pk"),
         "detail_sections": [
             {
                 "title": "Payment Posting",
@@ -104,6 +109,7 @@ def payroll_disbursement_accounting_detail_context(_request, disbursement, _base
                     ("Status", disbursement.get_status_display()),
                     ("Payment reference", disbursement.payment_reference or "—"),
                     ("Posting error", disbursement.response_message or "—"),
+                    ("Settlement sync error", disbursement.settlement_sync_error or "—"),
                 ],
             }
         ],
@@ -131,4 +137,27 @@ def payroll_disbursement_accounting_detail_context(_request, disbursement, _base
                 ],
             }
         ]
+    elif disbursement.settlement_sync_error:
+        context.setdefault("detail_tables", []).append(
+            {
+                "title": "Settlement Recovery",
+                "headers": ["Disbursement", "Action"],
+                "rows": [
+                    [
+                        disbursement.reference,
+                        {
+                            "actions": [
+                                {
+                                    "label": "Retry Source Reconciliation",
+                                    "url": reverse(
+                                        "gs_payroll_disbursement_settlement_retry", args=[disbursement.pk]
+                                    ),
+                                    "primary": True,
+                                }
+                            ]
+                        },
+                    ]
+                ],
+            }
+        )
     return context

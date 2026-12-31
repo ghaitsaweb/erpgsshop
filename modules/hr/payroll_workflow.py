@@ -8,6 +8,7 @@ from .models import CompensationBenefit, PayrollDisbursement, PayrollRun, Paysli
 from .payroll_hooks import run_payroll_hook
 from .payroll_payments import prepare_payroll_disbursement, post_payroll_disbursement
 from .payroll_runs import (
+    _authorized_payroll_payment,
     _authorized_run,
     bypass_pending_transactions,
     check_payroll_run,
@@ -211,7 +212,7 @@ def transition_payroll_disbursement(record, action, actor, request=None):
     if action != "confirm-payment":
         raise ValidationError("Unsupported payroll disbursement action.")
     disbursement = PayrollDisbursement.objects.select_for_update().select_related("payroll_run").get(pk=record.pk)
-    _authorized_run(disbursement.payroll_run, actor)
+    _authorized_payroll_payment(disbursement.payroll_run, actor)
     if disbursement.payroll_run.status == PayrollRun.Status.POSTED:
         return post_payroll_disbursement(
             disbursement,

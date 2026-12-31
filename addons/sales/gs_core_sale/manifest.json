@@ -1,0 +1,15 @@
+{
+  "slug": "gs-core-sale",
+  "name": "GS Core Sale",
+  "category": "Sales Add-ons",
+  "summary": "Direct Sale flow with stock reservation, delivery validation, and invoice posting.",
+  "icon": "DS",
+  "version": "1.0.0",
+  "status": "beta",
+  "enabled": true,
+  "sequence": 22,
+  "dependencies": ["sales", "inventory"],
+  "route": "/app/direct-sales/",
+  "django_app": "addons.sales.gs_core_sale.apps.GSCoreSaleConfig",
+  "urlconf": "addons.sales.gs_core_sale.urls"
+}

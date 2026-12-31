@@ -13,7 +13,7 @@ from .models import (
     PayrollRun,
     Payslip,
 )
-from .payroll_runs import _authorized_run
+from .payroll_runs import _authorized_payroll_payment, _authorized_run
 
 
 def _require_posted_accrual_payable(run):
@@ -165,14 +165,14 @@ def post_payroll_disbursement(record, actor, *, payment_reference):
         .get(pk=record.pk)
     )
     run = PayrollRun.objects.select_for_update().get(pk=disbursement.payroll_run_id)
-    _authorized_run(run, actor)
+    _authorized_payroll_payment(run, actor)
     if disbursement.status == PayrollDisbursement.Status.COMPLETED:
         return disbursement
     if disbursement.status != PayrollDisbursement.Status.GENERATED or run.status != PayrollRun.Status.POSTED:
         raise ValidationError("Prepare a posted payroll run before confirming payment.")
     payment_reference = (payment_reference or "").strip()
-    if not payment_reference or len(payment_reference) > 160:
-        raise ValidationError("Enter a payment reference of at most 160 characters.")
+    if not payment_reference or len(payment_reference) > 255:
+        raise ValidationError("Enter a payment reference of at most 255 characters.")
     if disbursement.payment_reference and disbursement.payment_reference != payment_reference:
         raise ValidationError("The payment reference cannot change after a posting attempt.")
     if disbursement.prepared_count != run.generated_count or run.generated_count == 0:
@@ -225,9 +225,24 @@ def post_payroll_disbursement(record, actor, *, payment_reference):
         run.save(update_fields=["status", "updated_at"])
         from .payroll_transactions import settle_payroll_sources
 
-        settle_payroll_sources(run)
+        settlement_sync_error = ""
+        try:
+            with transaction.atomic():
+                settle_payroll_sources(run)
+        except Exception as error:
+            settlement_sync_error = str(error)[:2000]
         disbursement.status = PayrollDisbursement.Status.COMPLETED
-        update_fields.append("status")
+        disbursement.confirmed_by = actor
+        disbursement.posted_at = now
+        disbursement.settlement_sync_error = settlement_sync_error
+        disbursement.account_snapshot = {
+            "payment_event_id": event.pk,
+            "payment_reference": payment_reference,
+            "total_amount": str(disbursement.amount),
+        }
+        update_fields.extend([
+            "status", "confirmed_by", "posted_at", "settlement_sync_error", "account_snapshot",
+        ])
     disbursement.save(update_fields=update_fields)
     disbursement._workflow_audit_details = {
         "payment_event_id": event.pk,

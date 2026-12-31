@@ -114,6 +114,13 @@ class JournalEntry(TimeStampedModel):
         CANCELLED = "cancelled", "Cancelled"
 
     company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="journal_entries")
+    branch = models.ForeignKey(
+        "organization.Branch",
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="journal_entries",
+    )
     journal = models.ForeignKey(
         AccountJournal, on_delete=models.PROTECT, blank=True, null=True, related_name="entries"
     )
@@ -4132,6 +4139,52 @@ class InventoryAccountingSettings(TimeStampedModel):
 
     def __str__(self):
         return f"Inventory Accounting · {self.company}"
+
+
+class InventoryWarehouseAccountingRule(TimeStampedModel):
+    """Warehouse-dimension account override used by stock valuation posting."""
+
+    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="inventory_warehouse_accounting_rules")
+    warehouse = models.OneToOneField(
+        "core.Warehouse",
+        on_delete=models.PROTECT,
+        related_name="inventory_accounting_rule",
+    )
+    inventory_account = models.ForeignKey(
+        Account,
+        on_delete=models.PROTECT,
+        related_name="inventory_warehouse_inventory_rules",
+    )
+    cogs_account = models.ForeignKey(
+        Account,
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="inventory_warehouse_cogs_rules",
+    )
+    variance_account = models.ForeignKey(
+        Account,
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="inventory_warehouse_variance_rules",
+    )
+    active = models.BooleanField(default=True)
+
+    class Meta:
+        verbose_name = "Inventory Warehouse Accounting Rule"
+        verbose_name_plural = "Inventory Warehouse Accounting Rules"
+
+    def clean(self):
+        super().clean()
+        if self.warehouse_id and self.warehouse.company_id != self.company_id:
+            raise ValidationError("Warehouse accounting rule must use a warehouse in the same company.")
+        accounts = (self.inventory_account, self.cogs_account, self.variance_account)
+        if any(account and account.company_id != self.company_id for account in accounts):
+            raise ValidationError("Warehouse accounting rule accounts must belong to the same company.")
+
+    def __str__(self):
+        return f"{self.warehouse} · inventory accounting"
 
 
 class InventoryUsageType(TimeStampedModel):

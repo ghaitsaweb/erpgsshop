@@ -27,6 +27,7 @@ from .models import (
     FeedbackTemplateSection,
     PerformanceCycle,
     PerformanceCycleParticipant,
+    PerformanceGoal,
     PerformanceReview,
     PerformanceReviewCompetency,
     PerformanceReviewKPI,
@@ -1558,6 +1559,8 @@ def validate_kpi_library_import(company, content):
         if numeric and lower_bound >= upper_bound:
             raise ValidationError(f"Upper Bound must be greater than Lower Bound on row {row_number}.")
         unit = _questionnaire_text(row["Unit"], "Unit", row_number, required=numeric, maximum=50)
+        if not unit:
+            unit = "score"
         data_source = _questionnaire_text(row["Data Source (technical model)"], "Data Source (technical model)", row_number, maximum=255)
         sum_field = _questionnaire_text(row["Field to Sum (technical field)"], "Field to Sum (technical field)", row_number, maximum=255)
         date_field = _questionnaire_text(row["Date Reference (technical field)"], "Date Reference (technical field)", row_number, maximum=255)
@@ -1967,10 +1970,13 @@ def apply_performance_cycle_import(company, payload):
         if target is None:
             target = PerformanceCycleParticipant(cycle=cycle, employee=employee)
             participant_creates.append(target)
-        target.manager = employee.supervisor
-        target.sequence = row["sequence"]
+        manager = employee.supervisor
+        sequence = row["sequence"]
+        changed = target.manager_id != (manager.pk if manager else None) or target.sequence != sequence
+        target.manager = manager
+        target.sequence = sequence
         target.updated_at = now
-        if target.pk:
+        if target.pk and changed:
             participant_updates.append(target)
     for participant in participant_creates + participant_updates:
         participant.full_clean()
@@ -2168,8 +2174,8 @@ def validate_performance_goal_import(company, content):
     cycle_codes_by_id = {cycle.pk: cycle.code for cycle in cycles.values()}
     employee_codes_by_id = {employee.pk: employee.employee_id for employee in employees.values()}
     existing_keys = {
-        (cycle_codes_by_id[cycle_id], employee_codes_by_id[employee_id], goal.objective)
-        for cycle_id, employee_id, _objective in existing
+        (cycle_codes_by_id[cycle_id], employee_codes_by_id[employee_id], objective)
+        for cycle_id, employee_id, objective in existing
     }
     missing_parents = sorted(parent_keys - row_keys - existing_keys)
     if missing_parents:

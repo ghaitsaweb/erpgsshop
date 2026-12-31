@@ -50,6 +50,7 @@ class LeaveAllocationApprovalWorkflowTests(TestCase):
     def _request(self, suffix):
         today = timezone.localdate()
         return LeaveAllocationRequest.objects.create(
+            company=self.company,
             employee=self.employee,
             requested_by=self.requester,
             leave_type=self.leave_type,

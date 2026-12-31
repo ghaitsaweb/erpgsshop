@@ -25,6 +25,16 @@ urlpatterns = [
         name="purchase_document_onchange",
     ),
     path(
+        "api/purchase/vendor-pricelist-onchange/",
+        views.purchase_vendor_pricelist_onchange,
+        name="purchase_vendor_pricelist_onchange",
+    ),
+    path(
+        "app/goods-receipts/<int:pk>/prepare-transfer/",
+        views.purchase_receipt_prepare_inventory_transfer,
+        name="purchase_receipt_prepare_inventory_transfer",
+    ),
+    path(
         "app/purchase-reports/order-analysis/",
         views.purchase_order_analysis,
         name="purchase_order_analysis",

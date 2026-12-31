@@ -1,8 +1,12 @@
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import timedelta
+import secrets
 from decimal import Decimal
 from uuid import uuid4
 
 from django.conf import settings
+from django.contrib.auth.hashers import check_password, make_password
 from django.core.exceptions import ValidationError
 from django.core.validators import FileExtensionValidator
 from django.db import models
@@ -17,11 +21,178 @@ MAX_LOCATION_DEPTH = 32
 MAX_POD_FILE_SIZE = 10 * 1024 * 1024
 POD_DOCUMENT_EXTENSIONS = ["pdf", "doc", "docx", "xls", "xlsx", "csv", "png", "jpg", "jpeg"]
 POD_IMAGE_EXTENSIONS = ["png", "jpg", "jpeg"]
+_PICKING_SCAN_UNDO_WRITE = ContextVar("picking_scan_undo_write", default=False)
+
+
+@contextmanager
+def picking_scan_undo_write_grant():
+    token = _PICKING_SCAN_UNDO_WRITE.set(True)
+    try:
+        yield
+    finally:
+        _PICKING_SCAN_UNDO_WRITE.reset(token)
 
 
 def validate_pod_file_size(value):
     if value and value.size > MAX_POD_FILE_SIZE:
         raise ValidationError("POD evidence files cannot exceed 10 MB.")
+
+
+class InventoryScannerProfile(TimeStampedModel):
+    """Per-warehouse barcode execution policy for mobile Picking scans."""
+
+    class InputMode(models.TextChoices):
+        HARDWARE = "hardware", "Hardware Scanner"
+        CAMERA = "camera", "Camera Scanner"
+        BOTH = "both", "Hardware + Camera"
+
+    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="inventory_scanner_profiles")
+    warehouse = models.ForeignKey(
+        Warehouse,
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="inventory_scanner_profiles",
+    )
+    code = models.CharField(max_length=40)
+    name = models.CharField(max_length=120)
+    input_mode = models.CharField(max_length=12, choices=InputMode.choices, default=InputMode.BOTH)
+    default_quantity = models.DecimalField(max_digits=18, decimal_places=3, default=1)
+    auto_submit = models.BooleanField(default=False)
+    allow_lot_scan = models.BooleanField(default=True)
+    allow_manual_product = models.BooleanField(default=True)
+    active = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ["warehouse_id", "name"]
+        constraints = [
+            models.UniqueConstraint(fields=["company", "code"], name="unique_inventory_scanner_profile_code"),
+        ]
+
+    def clean(self):
+        super().clean()
+        if self.warehouse_id and self.warehouse.company_id != self.company_id:
+            raise ValidationError({"warehouse": "Scanner warehouse must belong to the selected company."})
+        if self.default_quantity <= 0:
+            raise ValidationError({"default_quantity": "Default scan quantity must be greater than zero."})
+
+    def __str__(self):
+        scope = self.warehouse.code if self.warehouse_id else "All Warehouses"
+        return f"{self.code} - {self.name} ({scope})"
+
+
+class InventoryScannerDevice(TimeStampedModel):
+    """Bearer-authenticated mobile scanner identity.
+
+    HMX mobile clients authenticate the operator/device boundary separately from
+    the browser session.  The raw token is returned only by ``issue_token`` and
+    is never persisted; Inventory APIs can therefore accept a device token
+    without weakening the normal session/CSRF web boundary.
+    """
+
+    company = models.ForeignKey(
+        Company,
+        on_delete=models.PROTECT,
+        related_name="inventory_scanner_devices",
+    )
+    branch = models.ForeignKey(
+        Branch,
+        on_delete=models.PROTECT,
+        related_name="inventory_scanner_devices",
+        blank=True,
+        null=True,
+    )
+    warehouse = models.ForeignKey(
+        Warehouse,
+        on_delete=models.PROTECT,
+        related_name="inventory_scanner_devices",
+        blank=True,
+        null=True,
+    )
+    operator = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="inventory_scanner_devices",
+    )
+    code = models.CharField(max_length=64)
+    name = models.CharField(max_length=120)
+    device_uuid = models.CharField(max_length=64, unique=True, editable=False)
+    token_prefix = models.CharField(max_length=16, editable=False, db_index=True)
+    token_digest = models.CharField(max_length=256, editable=False)
+    active = models.BooleanField(default=True, db_index=True)
+    last_seen_at = models.DateTimeField(blank=True, null=True, editable=False)
+
+    organization_branch_lookup = "branch"
+
+    class Meta:
+        ordering = ["company_id", "code", "pk"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["company", "code"],
+                name="unique_inventory_scanner_device_code",
+            ),
+        ]
+        indexes = [
+            models.Index(
+                fields=["company", "warehouse", "active"],
+                name="inv_scanner_device_scope_idx",
+            ),
+        ]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.warehouse_id:
+            if self.warehouse.company_id != self.company_id:
+                errors["warehouse"] = "Scanner warehouse must belong to the selected company."
+            if self.warehouse.branch_id != self.branch_id:
+                errors["branch"] = "Scanner branch must match its warehouse branch."
+        if not (self.code or "").strip():
+            errors["code"] = "Scanner device code is required."
+        if not (self.name or "").strip():
+            errors["name"] = "Scanner device name is required."
+        if errors:
+            raise ValidationError(errors)
+
+    def save(self, *args, **kwargs):
+        if not self.device_uuid:
+            self.device_uuid = uuid4().hex
+        self.code = (self.code or "").strip()
+        self.name = (self.name or "").strip()
+        self.full_clean()
+        return super().save(*args, **kwargs)
+
+    def issue_token(self):
+        """Rotate the device credential and return the raw token once."""
+        raw_token = f"gsshop_{secrets.token_urlsafe(36)}"
+        self.token_prefix = raw_token[:12]
+        self.token_digest = make_password(raw_token)
+        self.save(update_fields=["token_prefix", "token_digest", "updated_at"])
+        return raw_token
+
+    @classmethod
+    def authenticate_token(cls, raw_token):
+        raw_token = (raw_token or "").strip()
+        if not raw_token:
+            return None
+        candidates = cls.objects.select_related("company", "branch", "warehouse", "operator").filter(
+            active=True,
+            token_prefix=raw_token[:12],
+        )
+        for device in candidates:
+            if not device.operator.is_active:
+                continue
+            if check_password(raw_token, device.token_digest):
+                device.last_seen_at = timezone.now()
+                type(device).objects.filter(pk=device.pk).update(
+                    last_seen_at=device.last_seen_at,
+                    updated_at=device.updated_at,
+                )
+                return device
+        return None
+
+    def __str__(self):
+        return f"{self.code} - {self.name}"
 
 
 class InventoryLocation(TimeStampedModel):
@@ -1332,6 +1503,133 @@ class InventoryCostLayerConsumption(TimeStampedModel):
             raise ValidationError(errors)
 
 
+class InventoryStockFinanceLedger(TimeStampedModel):
+    """Append-only stock/GL provenance adapted from HMX ``stock_fin_ledger``.
+
+    A row is written by the Inventory → Finance adapter for every valuation
+    effect. Corrections (including negative-stock COGS settlement) are new
+    rows linked to their cause; an existing row is never edited in place.
+    """
+
+    class Kind(models.TextChoices):
+        IN = "in", "Receipt"
+        OUT = "out", "Issue"
+        NEG_OUT = "neg_out", "Negative Stock Issue"
+        NEG_SETTLE = "neg_settle", "Negative Stock Settlement"
+        COGS_REVAL = "cogs_reval", "COGS Revaluation"
+        COUNT_REVAL = "count_reval", "Stock Count Revaluation"
+        LANDED_COST = "landed_cost", "Landed Cost"
+
+    company = models.ForeignKey(
+        Company,
+        on_delete=models.PROTECT,
+        related_name="inventory_stock_finance_ledger",
+    )
+    warehouse = models.ForeignKey(
+        Warehouse,
+        on_delete=models.PROTECT,
+        related_name="inventory_stock_finance_ledger",
+    )
+    product = models.ForeignKey(
+        Product,
+        on_delete=models.PROTECT,
+        related_name="inventory_stock_finance_ledger",
+    )
+    stock_move = models.ForeignKey(
+        StockMove,
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="inventory_stock_finance_ledger",
+    )
+    accounting_event = models.ForeignKey(
+        "gsshop_finance.AccountingIntegrationEvent",
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="inventory_stock_finance_ledger_rows",
+    )
+    cause = models.ForeignKey(
+        "self",
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="settlement_rows",
+    )
+    account = models.ForeignKey(
+        "gsshop_finance.Account",
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="inventory_stock_finance_ledger_rows",
+    )
+    source_key = models.CharField(max_length=180, unique=True)
+    kind = models.CharField(max_length=20, choices=Kind.choices)
+    reference = models.CharField(max_length=120, blank=True)
+    entry_date = models.DateField(default=timezone.localdate, db_index=True)
+    quantity = models.DecimalField(max_digits=18, decimal_places=3, default=0)
+    unit_cost = models.DecimalField(max_digits=18, decimal_places=8, default=0)
+    value = models.DecimalField(max_digits=24, decimal_places=6, default=0)
+    provisional_value = models.DecimalField(max_digits=24, decimal_places=6, default=0)
+    payload = models.JSONField(default=dict, blank=True)
+
+    class Meta:
+        ordering = ["entry_date", "pk"]
+        indexes = [
+            models.Index(
+                fields=["company", "product", "warehouse", "entry_date", "id"],
+                name="inv_sfl_scope_date_idx",
+            ),
+            models.Index(
+                fields=["company", "kind", "product", "warehouse"],
+                name="inv_sfl_kind_scope_idx",
+            ),
+        ]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        for field_name in ("warehouse", "product"):
+            record = getattr(self, field_name, None)
+            if record and record.company_id != self.company_id:
+                errors[field_name] = "Stock-finance ledger dimensions must belong to the same company."
+        if self.accounting_event_id and self.accounting_event.company_id != self.company_id:
+            errors["accounting_event"] = "Stock-finance ledger event must belong to the same company."
+        if self.account_id and self.account.company_id != self.company_id:
+            errors["account"] = "Stock-finance ledger account must belong to the same company."
+        if self.stock_move_id and (
+            self.stock_move.company_id != self.company_id
+            or self.stock_move.product_id != self.product_id
+            or self.stock_move.warehouse_id != self.warehouse_id
+        ):
+            errors["stock_move"] = "Stock-finance ledger Stock Move dimensions do not reconcile."
+        if self.cause_id and (
+            self.cause.company_id != self.company_id
+            or self.cause.product_id != self.product_id
+            or self.cause.warehouse_id != self.warehouse_id
+        ):
+            errors["cause"] = "Stock-finance ledger correction cause dimensions do not reconcile."
+        if self.kind == self.Kind.NEG_SETTLE and (
+            not self.cause_id or self.cause.kind != self.Kind.NEG_OUT
+        ):
+            errors["cause"] = "Negative-stock settlement rows require a Negative Stock Issue cause."
+        if self.kind in {self.Kind.IN, self.Kind.NEG_OUT} and self.quantity <= ZERO:
+            errors["quantity"] = "Stock-finance movement rows require a positive quantity."
+        if self.quantity < ZERO:
+            errors["quantity"] = "Stock-finance ledger quantity cannot be negative."
+        if errors:
+            raise ValidationError(errors)
+
+    def save(self, *args, **kwargs):
+        if self.pk:
+            raise ValidationError("Stock-finance ledger rows are immutable; append a correction row instead.")
+        self.full_clean()
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise ValidationError("Stock-finance ledger rows are immutable and cannot be deleted.")
+
+
 class InventoryLandedCost(TimeStampedModel):
     """Landed-cost document that allocates additional value to receipt layers."""
 
@@ -1615,6 +1913,13 @@ class InventoryStockCount(TimeStampedModel):
         ZERO = "zero", "Default To Zero"
         SYSTEM = "system_qty", "Based on System Quantity"
 
+    class AccountingStatus(models.TextChoices):
+        NOT_REQUIRED = "not_required", "No Cost Revaluation"
+        PENDING_APPROVAL = "pending_approval", "Cost Revaluation Pending Approval"
+        APPROVED = "approved", "Cost Revaluation Approved"
+        POSTED = "posted", "Cost Revaluation Posted"
+        REVERSED = "reversed", "Cost Revaluation Reversed"
+
     company = models.ForeignKey(
         Company,
         on_delete=models.PROTECT,
@@ -1725,6 +2030,30 @@ class InventoryStockCount(TimeStampedModel):
         editable=False,
     )
     cancelled_at = models.DateTimeField(blank=True, null=True, editable=False)
+    accounting_status = models.CharField(
+        max_length=20,
+        choices=AccountingStatus.choices,
+        default=AccountingStatus.NOT_REQUIRED,
+        db_index=True,
+    )
+    accounting_approved_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="approved_inventory_stock_count_accounting",
+        blank=True,
+        null=True,
+        editable=False,
+    )
+    accounting_approved_at = models.DateTimeField(blank=True, null=True, editable=False)
+    accounting_reversed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="reversed_inventory_stock_count_accounting",
+        blank=True,
+        null=True,
+        editable=False,
+    )
+    accounting_reversed_at = models.DateTimeField(blank=True, null=True, editable=False)
 
     organization_branch_lookup = "branch"
 
@@ -1740,6 +2069,10 @@ class InventoryStockCount(TimeStampedModel):
             models.Index(
                 fields=["company", "branch", "warehouse", "status"],
                 name="inventory_count_scope_idx",
+            ),
+            models.Index(
+                fields=["company", "warehouse", "accounting_status"],
+                name="inventory_count_acct_idx",
             ),
         ]
 
@@ -2608,6 +2941,807 @@ class InventoryPickingLine(TimeStampedModel):
         return f"{self.picking} · {self.product} · {self.requested_quantity}"
 
 
+class InventoryPickingBatch(TimeStampedModel):
+    """HMX-style multi-document Picking/Packing work queue owner."""
+
+    class ApprovalStatus(models.TextChoices):
+        APPROVED = "approved", "Approved"
+        PENDING = "pending", "Pending Approval"
+        REJECTED = "rejected", "Rejected"
+
+    class BatchType(models.TextChoices):
+        PICKING = "picking", "Batch Picking"
+        PACKING = "packing", "Batch Packing"
+        DELIVERY = "delivery", "Batch Delivery"
+
+    class Status(models.TextChoices):
+        DRAFT = "draft", "Draft"
+        CONFIRMED = "confirmed", "Confirmed"
+        READY = "ready", "Ready"
+        VALIDATING = "validating", "Validating"
+        DONE = "done", "Done"
+        FAILED = "failed", "Failed"
+        CANCELLED = "cancelled", "Cancelled"
+
+    company = models.ForeignKey(
+        Company,
+        on_delete=models.PROTECT,
+        related_name="inventory_picking_batches",
+    )
+    branch = models.ForeignKey(
+        Branch,
+        on_delete=models.PROTECT,
+        related_name="inventory_picking_batches",
+        blank=True,
+        null=True,
+    )
+    warehouse = models.ForeignKey(
+        Warehouse,
+        on_delete=models.PROTECT,
+        related_name="inventory_picking_batches",
+    )
+    reference = models.CharField(max_length=80)
+    batch_type = models.CharField(
+        max_length=12,
+        choices=BatchType.choices,
+        default=BatchType.PICKING,
+        db_index=True,
+    )
+    status = models.CharField(
+        max_length=16,
+        choices=Status.choices,
+        default=Status.DRAFT,
+        db_index=True,
+    )
+    approval_status = models.CharField(
+        max_length=16,
+        choices=ApprovalStatus.choices,
+        default=ApprovalStatus.APPROVED,
+        db_index=True,
+    )
+    responsible = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="responsible_inventory_picking_batches",
+        blank=True,
+        null=True,
+    )
+    pickings = models.ManyToManyField(
+        InventoryPicking,
+        related_name="inventory_picking_batches",
+        blank=True,
+    )
+    confirmed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="confirmed_inventory_picking_batches",
+        blank=True,
+        null=True,
+        editable=False,
+    )
+    confirmed_at = models.DateTimeField(blank=True, null=True, editable=False)
+    completed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="completed_inventory_picking_batches",
+        blank=True,
+        null=True,
+        editable=False,
+    )
+    completed_at = models.DateTimeField(blank=True, null=True, editable=False)
+    cancelled_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="cancelled_inventory_picking_batches",
+        blank=True,
+        null=True,
+        editable=False,
+    )
+    cancelled_at = models.DateTimeField(blank=True, null=True, editable=False)
+
+    organization_branch_lookup = "branch"
+
+    class Meta:
+        ordering = ["-created_at", "reference", "pk"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["company", "reference"],
+                name="unique_inventory_picking_batch_reference",
+            ),
+        ]
+        indexes = [
+            models.Index(
+                fields=["company", "branch", "warehouse", "status"],
+                name="inv_pick_batch_scope_idx",
+            ),
+        ]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.warehouse_id:
+            if self.warehouse.company_id != self.company_id:
+                errors["warehouse"] = "Picking Batch warehouse must belong to the selected company."
+            if self.warehouse.branch_id != self.branch_id:
+                errors["branch"] = "Picking Batch branch must match its warehouse branch."
+        if self.batch_type not in self.BatchType.values:
+            errors["batch_type"] = "Invalid Picking Batch type."
+        if errors:
+            raise ValidationError(errors)
+
+    def save(self, *args, **kwargs):
+        creating = self._state.adding
+        if self.warehouse_id:
+            self.company_id = self.warehouse.company_id
+            self.branch_id = self.warehouse.branch_id
+        if not self.reference:
+            self.reference = f"BATCH-{timezone.localdate():%Y%m%d}-{uuid4().hex[:8].upper()}"
+        if self.pk:
+            persisted = type(self).objects.filter(pk=self.pk).values(
+                "company_id", "branch_id", "warehouse_id", "reference", "batch_type", "status",
+            ).first()
+            immutable_fields = ("company_id", "branch_id", "warehouse_id", "reference", "batch_type")
+            if persisted and persisted["status"] != self.Status.DRAFT and any(
+                persisted[field_name] != getattr(self, field_name) for field_name in immutable_fields
+            ):
+                raise ValidationError("Confirmed Picking Batch scope is immutable.")
+        self.full_clean()
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        if self.status != self.Status.DRAFT:
+            raise ValidationError("Only Draft Picking Batches can be deleted.")
+        return super().delete(*args, **kwargs)
+
+    def __str__(self):
+        return self.reference
+
+
+class InventoryPickingValidationJob(TimeStampedModel):
+    """Idempotent Celery job and audit state for Batch Operation Validate."""
+
+    class Status(models.TextChoices):
+        QUEUED = "queued", "Queued"
+        RUNNING = "running", "Running"
+        DONE = "done", "Done"
+        FAILED = "failed", "Failed"
+        CANCELLED = "cancelled", "Cancelled"
+
+    batch = models.ForeignKey(
+        InventoryPickingBatch,
+        on_delete=models.PROTECT,
+        related_name="validation_jobs",
+    )
+    requested_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="inventory_picking_validation_jobs",
+    )
+    status = models.CharField(
+        max_length=16,
+        choices=Status.choices,
+        default=Status.QUEUED,
+        db_index=True,
+    )
+    client_request_id = models.CharField(max_length=128, blank=True, db_index=True)
+    celery_task_id = models.CharField(max_length=64, blank=True, unique=True)
+    wizard_options = models.JSONField(default=dict, blank=True)
+    result = models.JSONField(default=dict, blank=True)
+    error_message = models.TextField(blank=True)
+    attempt_count = models.PositiveIntegerField(default=0)
+    requested_at = models.DateTimeField(default=timezone.now, editable=False)
+    started_at = models.DateTimeField(blank=True, null=True, editable=False)
+    finished_at = models.DateTimeField(blank=True, null=True, editable=False)
+
+    organization_branch_lookup = "batch__branch"
+
+    class Meta:
+        ordering = ["-created_at", "-pk"]
+        indexes = [
+            models.Index(fields=["batch", "status", "created_at"], name="inv_pick_validation_job_idx"),
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["batch", "client_request_id"],
+                condition=~models.Q(client_request_id=""),
+                name="unique_inventory_pick_validation_request",
+            ),
+        ]
+
+    def clean(self):
+        super().clean()
+
+    def save(self, *args, **kwargs):
+        if self.pk:
+            previous = type(self).objects.filter(pk=self.pk).values(
+                "batch_id", "requested_by_id", "client_request_id", "wizard_options",
+            ).first()
+            if previous and any(
+                previous[field] != getattr(self, field)
+                for field in ("batch_id", "requested_by_id", "client_request_id", "wizard_options")
+            ):
+                raise ValidationError("Validation job identity and wizard options are immutable.")
+        self.full_clean()
+        return super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.batch.reference} · {self.get_status_display()}"
+
+
+class InventoryProductBarcode(TimeStampedModel):
+    """Additional product barcode/UoM contract used by mobile Picking scans."""
+
+    company = models.ForeignKey(
+        Company,
+        on_delete=models.PROTECT,
+        related_name="inventory_product_barcodes",
+    )
+    product = models.ForeignKey(
+        Product,
+        on_delete=models.PROTECT,
+        related_name="inventory_product_barcodes",
+    )
+    barcode = models.CharField(max_length=255, db_index=True)
+    unit = models.CharField(max_length=24, blank=True)
+    quantity_factor = models.DecimalField(max_digits=18, decimal_places=6, default=1)
+    active = models.BooleanField(default=True, db_index=True)
+
+    class Meta:
+        ordering = ["company_id", "barcode", "pk"]
+        indexes = [
+            models.Index(fields=["company", "barcode", "active"], name="inv_product_barcode_idx"),
+        ]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        self.barcode = (self.barcode or "").strip()
+        self.unit = (self.unit or "").strip() or (self.product.unit if self.product_id else "Unit")
+        if not self.barcode:
+            errors["barcode"] = "Product barcode is required."
+        if self.product_id and self.product.company_id != self.company_id:
+            errors["product"] = "Product barcode must belong to the selected company."
+        if self.quantity_factor <= ZERO:
+            errors["quantity_factor"] = "Product barcode quantity factor must be greater than zero."
+        if errors:
+            raise ValidationError(errors)
+
+    def save(self, *args, **kwargs):
+        self.full_clean()
+        return super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.barcode} · {self.product} · {self.quantity_factor} {self.unit}"
+
+
+class InventoryPickingScanMove(TimeStampedModel):
+    """Unposted move staged by a mobile Picking scan.
+
+    HMX creates an unposted Stock Move at scan time and lets Done Qty follow
+    those moves. GS Shop's core StockMove is an immutable posted ledger row, so
+    this model is the equivalent staging layer; Validate later posts the
+    reservation ledger and closes the staged move.
+    """
+
+    class Status(models.TextChoices):
+        OPEN = "open", "Open"
+        POSTED = "posted", "Posted"
+        CANCELLED = "cancelled", "Cancelled"
+
+    picking = models.ForeignKey(
+        InventoryPicking,
+        on_delete=models.PROTECT,
+        related_name="scan_moves",
+    )
+    batch = models.ForeignKey(
+        InventoryPickingBatch,
+        on_delete=models.PROTECT,
+        related_name="scan_moves",
+        blank=True,
+        null=True,
+    )
+    picking_line = models.ForeignKey(
+        InventoryPickingLine,
+        on_delete=models.PROTECT,
+        related_name="scan_moves",
+    )
+    product = models.ForeignKey(
+        Product,
+        on_delete=models.PROTECT,
+        related_name="inventory_picking_scan_moves",
+    )
+    lot = models.ForeignKey(
+        InventoryLotSerial,
+        on_delete=models.PROTECT,
+        related_name="inventory_picking_scan_moves",
+        blank=True,
+        null=True,
+    )
+    quantity = models.DecimalField(max_digits=18, decimal_places=3)
+    uom = models.CharField(max_length=24)
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.OPEN, db_index=True)
+    stock_move = models.ForeignKey(
+        StockMove,
+        on_delete=models.SET_NULL,
+        related_name="inventory_picking_scan_moves",
+        blank=True,
+        null=True,
+    )
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="inventory_picking_scan_moves",
+    )
+
+    organization_branch_lookup = "picking__branch"
+
+    class Meta:
+        ordering = ["-created_at", "-pk"]
+        indexes = [
+            models.Index(fields=["picking_line", "status", "lot"], name="inv_pick_scan_move_line_idx"),
+            models.Index(fields=["batch", "status", "created_at"], name="inv_pick_scan_move_batch_idx"),
+        ]
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(quantity__gt=ZERO),
+                name="inventory_picking_scan_move_positive",
+            ),
+        ]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.picking_line_id and self.picking_id and self.picking_line.picking_id != self.picking_id:
+            errors["picking_line"] = "Scan move line must belong to the selected Picking."
+        if self.product_id and self.picking_line_id and self.picking_line.product_id != self.product_id:
+            errors["product"] = "Scan move product must match the selected Picking line."
+        if self.lot_id and self.lot.product_id != self.product_id:
+            errors["lot"] = "Scan move lot must match the scanned product."
+        if self.batch_id and self.picking_id and (
+            self.batch.company_id != self.picking.company_id
+            or self.batch.warehouse_id != self.picking.warehouse_id
+        ):
+            errors["batch"] = "Scan move Batch must use the same company and warehouse as the Picking."
+        if not (self.uom or "").strip():
+            errors["uom"] = "Scan move unit snapshot is required."
+        if self.quantity is not None and self.quantity <= ZERO:
+            errors["quantity"] = "Scan move quantity must be greater than zero."
+        if errors:
+            raise ValidationError(errors)
+
+    def save(self, *args, **kwargs):
+        if self.pk:
+            previous = type(self).objects.filter(pk=self.pk).values(
+                "picking_id", "batch_id", "picking_line_id", "product_id", "lot_id", "uom", "created_by_id",
+                "status", "quantity",
+            ).first()
+            if previous:
+                immutable_fields = (
+                    "picking_id", "batch_id", "picking_line_id", "product_id", "lot_id", "uom", "created_by_id",
+                )
+                if any(previous[field] != getattr(self, field) for field in immutable_fields):
+                    raise ValidationError("Picking scan move identity is immutable.")
+                if previous["status"] != self.Status.OPEN and (
+                    previous["status"] != self.status or previous["quantity"] != self.quantity
+                ):
+                    raise ValidationError("Posted or cancelled scan moves are immutable.")
+        self.full_clean()
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        if self.status != self.Status.OPEN:
+            raise ValidationError("Posted or cancelled scan moves cannot be deleted.")
+        return super().delete(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.picking} · {self.product} · {self.quantity}"
+
+
+class InventoryPickingScanEvent(TimeStampedModel):
+    """Immutable accepted Picking scan with HMX-style idempotency and Undo audit."""
+
+    picking = models.ForeignKey(
+        InventoryPicking,
+        on_delete=models.PROTECT,
+        related_name="scan_events",
+    )
+    batch = models.ForeignKey(
+        InventoryPickingBatch,
+        on_delete=models.PROTECT,
+        related_name="scan_events",
+        blank=True,
+        null=True,
+    )
+    picking_line = models.ForeignKey(
+        InventoryPickingLine,
+        on_delete=models.PROTECT,
+        related_name="scan_events",
+    )
+    product = models.ForeignKey(
+        Product,
+        on_delete=models.PROTECT,
+        related_name="inventory_picking_scan_events",
+    )
+    lot = models.ForeignKey(
+        InventoryLotSerial,
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="inventory_picking_scan_events",
+    )
+    scan_move = models.ForeignKey(
+        InventoryPickingScanMove,
+        on_delete=models.SET_NULL,
+        related_name="scan_events",
+        blank=True,
+        null=True,
+    )
+    operator = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="inventory_picking_scan_events",
+    )
+    quantity = models.DecimalField(max_digits=18, decimal_places=3)
+    uom = models.CharField(max_length=24)
+    client_request_id = models.CharField(max_length=128, db_index=True)
+    scanned_at = models.DateTimeField(default=timezone.now, editable=False)
+    is_undone = models.BooleanField(default=False, db_index=True)
+    undone_at = models.DateTimeField(blank=True, null=True, editable=False)
+    undone_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        editable=False,
+        related_name="undone_inventory_picking_scan_events",
+    )
+    undo_reason = models.CharField(max_length=255, blank=True, editable=False)
+    undo_request_id = models.CharField(max_length=128, blank=True, editable=False, db_index=True)
+
+    class Meta:
+        ordering = ["-scanned_at", "-pk"]
+        indexes = [
+            models.Index(fields=["picking", "is_undone", "scanned_at"], name="inv_pick_scan_event_idx"),
+            models.Index(fields=["operator", "client_request_id"], name="inv_pick_scan_request_idx"),
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["operator", "client_request_id"],
+                condition=models.Q(is_undone=False),
+                name="unique_inventory_pick_scan_request",
+            ),
+        ]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.picking_line_id and self.picking_id and self.picking_line.picking_id != self.picking_id:
+            errors["picking_line"] = "Scan line must belong to the selected Picking."
+        if self.product_id and self.picking_line_id and self.picking_line.product_id != self.product_id:
+            errors["product"] = "Scan product must match the selected Picking line."
+        if (
+            self.lot_id
+            and self.picking_line_id
+            and self.picking_line.lot_id
+            and self.picking_line.lot_id != self.lot_id
+        ):
+            errors["lot"] = "Scan lot must match the selected Picking line."
+        if self.batch_id and self.picking_id:
+            if (
+                self.batch.company_id != self.picking.company_id
+                or self.batch.warehouse_id != self.picking.warehouse_id
+            ):
+                errors["batch"] = "Scan Batch must use the same company and warehouse as the Picking."
+        if self.scan_move_id:
+            if (
+                self.scan_move.picking_id != self.picking_id
+                or self.scan_move.picking_line_id != self.picking_line_id
+                or self.scan_move.product_id != self.product_id
+                or self.scan_move.lot_id != self.lot_id
+                or self.scan_move.batch_id != self.batch_id
+            ):
+                errors["scan_move"] = "Scan move must belong to the same Picking scan scope."
+        if not (self.uom or "").strip():
+            errors["uom"] = "Scan unit snapshot is required."
+        if not (self.client_request_id or "").strip():
+            errors["client_request_id"] = "Client scan request ID is required."
+        if errors:
+            raise ValidationError(errors)
+
+    def save(self, *args, **kwargs):
+        if self.pk:
+            previous = type(self).objects.filter(pk=self.pk).values(
+                "picking_id", "batch_id", "picking_line_id", "product_id", "lot_id", "scan_move_id", "operator_id",
+                "quantity", "uom", "client_request_id", "scanned_at",
+                "is_undone", "undone_at", "undone_by_id", "undo_reason", "undo_request_id",
+            ).first()
+            if previous:
+                immutable_fields = (
+                    "picking_id", "batch_id", "picking_line_id", "product_id", "lot_id", "scan_move_id", "operator_id",
+                    "quantity", "uom", "client_request_id", "scanned_at",
+                )
+                if any(previous[field] != getattr(self, field) for field in immutable_fields):
+                    raise ValidationError("Picking scan history is immutable; use Undo for corrections.")
+                reversal_fields = (
+                    "is_undone", "undone_at", "undone_by_id", "undo_reason", "undo_request_id",
+                )
+                if (
+                    any(previous[field] != getattr(self, field) for field in reversal_fields)
+                    and not _PICKING_SCAN_UNDO_WRITE.get()
+                ):
+                    raise ValidationError("Picking scan history can only be changed through Undo.")
+        if self.quantity <= ZERO:
+            raise ValidationError("Scanned quantity must be greater than zero.")
+        self.full_clean()
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise ValidationError("Picking scan history cannot be deleted.")
+
+    def __str__(self):
+        return f"{self.picking} · {self.product} · {self.quantity}"
+
+
+class InventoryShipmentChain(TimeStampedModel):
+    """Explicit Pick → Pack → Delivery demand chain.
+
+    HMX keeps shipment-chain links between the demand on each transfer.  The
+    local Picking model is the equivalent demand owner, so this header keeps
+    the three terminal documents together and the line model below persists
+    each source-demand → target-demand allocation.
+    """
+
+    class ChainVersion(models.TextChoices):
+        V1 = "v1", "Two-step chain"
+        V2 = "v2", "Three-step chain"
+
+    class Status(models.TextChoices):
+        DRAFT = "draft", "Draft"
+        READY = "ready", "Ready"
+        IN_PROGRESS = "in_progress", "In Progress"
+        DONE = "done", "Done"
+        CANCELLED = "cancelled", "Cancelled"
+
+    company = models.ForeignKey(
+        Company,
+        on_delete=models.PROTECT,
+        related_name="inventory_shipment_chains",
+    )
+    branch = models.ForeignKey(
+        Branch,
+        on_delete=models.PROTECT,
+        related_name="inventory_shipment_chains",
+        blank=True,
+        null=True,
+    )
+    warehouse = models.ForeignKey(
+        Warehouse,
+        on_delete=models.PROTECT,
+        related_name="inventory_shipment_chains",
+    )
+    reference = models.CharField(max_length=80)
+    chain_version = models.CharField(
+        max_length=4,
+        choices=ChainVersion.choices,
+        default=ChainVersion.V2,
+    )
+    status = models.CharField(
+        max_length=16,
+        choices=Status.choices,
+        default=Status.DRAFT,
+        db_index=True,
+    )
+    source_picking = models.ForeignKey(
+        InventoryPicking,
+        on_delete=models.PROTECT,
+        related_name="source_inventory_shipment_chains",
+    )
+    packing_picking = models.ForeignKey(
+        InventoryPicking,
+        on_delete=models.PROTECT,
+        related_name="packing_inventory_shipment_chains",
+    )
+    delivery_picking = models.ForeignKey(
+        InventoryPicking,
+        on_delete=models.PROTECT,
+        related_name="delivery_inventory_shipment_chains",
+        blank=True,
+        null=True,
+    )
+    responsible = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="responsible_inventory_shipment_chains",
+        blank=True,
+        null=True,
+    )
+    started_at = models.DateTimeField(blank=True, null=True, editable=False)
+    completed_at = models.DateTimeField(blank=True, null=True, editable=False)
+    cancelled_at = models.DateTimeField(blank=True, null=True, editable=False)
+
+    organization_branch_lookup = "branch"
+
+    class Meta:
+        ordering = ["-created_at", "reference", "pk"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["company", "reference"],
+                name="unique_inventory_shipment_chain_reference",
+            ),
+        ]
+        indexes = [
+            models.Index(
+                fields=["company", "warehouse", "status"],
+                name="inv_ship_chain_scope_idx",
+            ),
+        ]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        stages = [self.source_picking, self.packing_picking]
+        if self.delivery_picking_id:
+            stages.append(self.delivery_picking)
+        if len({stage.pk for stage in stages if stage and stage.pk}) != len(stages):
+            errors["source_picking"] = "Shipment chain stages must use distinct Pickings."
+        for field_name, picking in (
+            ("source_picking", self.source_picking),
+            ("packing_picking", self.packing_picking),
+            ("delivery_picking", self.delivery_picking),
+        ):
+            if picking and (
+                picking.company_id != self.company_id
+                or picking.warehouse_id != self.warehouse_id
+            ):
+                errors[field_name] = "Shipment chain Pickings must share company and warehouse."
+        if self.chain_version == self.ChainVersion.V2 and not self.delivery_picking_id:
+            errors["delivery_picking"] = "A three-step chain requires a Delivery Picking."
+        if errors:
+            raise ValidationError(errors)
+
+    def save(self, *args, **kwargs):
+        if self.warehouse_id:
+            self.company_id = self.warehouse.company_id
+            self.branch_id = self.warehouse.branch_id
+        if not self.reference:
+            self.reference = f"SHIP-{timezone.localdate():%Y%m%d}-{uuid4().hex[:8].upper()}"
+        if self.pk:
+            previous = type(self).objects.filter(pk=self.pk).values(
+                "company_id", "branch_id", "warehouse_id", "reference",
+                "chain_version", "source_picking_id", "packing_picking_id", "delivery_picking_id",
+                "status",
+            ).first()
+            if previous and previous["status"] != self.Status.DRAFT:
+                immutable = (
+                    "company_id", "branch_id", "warehouse_id", "reference", "chain_version",
+                    "source_picking_id", "packing_picking_id", "delivery_picking_id",
+                )
+                if any(previous[field] != getattr(self, field) for field in immutable):
+                    raise ValidationError("A non-Draft shipment chain is immutable.")
+        self.full_clean()
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        if self.status != self.Status.DRAFT:
+            raise ValidationError("Only Draft shipment chains can be deleted.")
+        return super().delete(*args, **kwargs)
+
+    def __str__(self):
+        return self.reference
+
+
+class InventoryShipmentChainLine(TimeStampedModel):
+    """Immutable-after-release source/target demand allocation."""
+
+    chain = models.ForeignKey(
+        InventoryShipmentChain,
+        on_delete=models.CASCADE,
+        related_name="lines",
+    )
+    sequence = models.PositiveSmallIntegerField(default=1)
+    source_picking = models.ForeignKey(
+        InventoryPicking,
+        on_delete=models.PROTECT,
+        related_name="source_inventory_shipment_chain_lines",
+    )
+    source_line = models.ForeignKey(
+        InventoryPickingLine,
+        on_delete=models.PROTECT,
+        related_name="source_inventory_shipment_chain_lines",
+    )
+    target_picking = models.ForeignKey(
+        InventoryPicking,
+        on_delete=models.PROTECT,
+        related_name="target_inventory_shipment_chain_lines",
+    )
+    target_line = models.ForeignKey(
+        InventoryPickingLine,
+        on_delete=models.PROTECT,
+        related_name="target_inventory_shipment_chain_lines",
+    )
+    product = models.ForeignKey(
+        Product,
+        on_delete=models.PROTECT,
+        related_name="inventory_shipment_chain_lines",
+    )
+    quantity = models.DecimalField(max_digits=18, decimal_places=3)
+    source_location = models.ForeignKey(
+        InventoryLocation,
+        on_delete=models.PROTECT,
+        related_name="inventory_shipment_chain_lines",
+        blank=True,
+        null=True,
+    )
+
+    class Meta:
+        ordering = ["chain_id", "sequence", "pk"]
+        indexes = [
+            models.Index(fields=["chain", "sequence"], name="inv_ship_chain_line_idx"),
+        ]
+        constraints = [
+            models.CheckConstraint(condition=models.Q(quantity__gt=ZERO), name="inventory_ship_chain_qty_positive"),
+            models.UniqueConstraint(
+                fields=["chain", "sequence", "source_line", "target_line"],
+                name="unique_inventory_ship_chain_demand_pair",
+            ),
+        ]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.source_line_id and self.source_line.picking_id != self.source_picking_id:
+            errors["source_line"] = "Source demand must belong to source Picking."
+        if self.target_line_id and self.target_line.picking_id != self.target_picking_id:
+            errors["target_line"] = "Target demand must belong to target Picking."
+        if self.product_id and (
+            self.source_line.product_id != self.product_id
+            or self.target_line.product_id != self.product_id
+        ):
+            errors["product"] = "Source, target, and chain product must match."
+        if self.source_picking_id and self.target_picking_id and (
+            self.source_picking.company_id != self.target_picking.company_id
+            or self.source_picking.warehouse_id != self.target_picking.warehouse_id
+        ):
+            errors["target_picking"] = "Chain demand Pickings must share company and warehouse."
+        if self.quantity is not None and self.quantity <= ZERO:
+            errors["quantity"] = "Chain quantity must be greater than zero."
+        if errors:
+            raise ValidationError(errors)
+
+    def save(self, *args, **kwargs):
+        if self.pk:
+            previous = type(self).objects.filter(pk=self.pk).values(
+                "chain_id", "sequence", "source_picking_id", "source_line_id",
+                "target_picking_id", "target_line_id", "product_id", "quantity", "source_location_id",
+            ).first()
+            if previous and any(
+                previous[field] != getattr(self, field)
+                for field in (
+                    "chain_id", "sequence", "source_picking_id", "source_line_id",
+                    "target_picking_id", "target_line_id", "product_id", "quantity", "source_location_id",
+                )
+            ) and InventoryShipmentChain.objects.filter(
+                pk=self.chain_id,
+                status__in=(InventoryShipmentChain.Status.READY, InventoryShipmentChain.Status.IN_PROGRESS,
+                            InventoryShipmentChain.Status.DONE, InventoryShipmentChain.Status.CANCELLED),
+            ).exists():
+                raise ValidationError("Released shipment-chain lines are immutable.")
+        self.full_clean()
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        if InventoryShipmentChain.objects.filter(
+            pk=self.chain_id,
+            status__in=(InventoryShipmentChain.Status.READY, InventoryShipmentChain.Status.IN_PROGRESS,
+                        InventoryShipmentChain.Status.DONE, InventoryShipmentChain.Status.CANCELLED),
+        ).exists():
+            raise ValidationError("Released shipment-chain lines cannot be deleted.")
+        return super().delete(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.chain} · {self.product} · {self.quantity}"
+
+
 class InventoryPackageType(TimeStampedModel):
     """Company package master adapted from HMX ``stock_package_type``."""
 
@@ -3052,6 +4186,10 @@ class InventoryProofOfDelivery(TimeStampedModel):
         on_delete=models.PROTECT,
         related_name="proof_of_delivery",
     )
+    carrier_name = models.CharField(max_length=120, blank=True)
+    tracking_reference = models.CharField(max_length=120, blank=True)
+    dispatched_at = models.DateTimeField(blank=True, null=True, editable=False)
+    delivered_at = models.DateTimeField(blank=True, null=True, editable=False)
     status = models.CharField(
         max_length=24,
         choices=Status.choices,
@@ -3173,6 +4311,18 @@ class InventoryProofOfDelivery(TimeStampedModel):
             InventoryPicking.Status.DONE,
         }:
             errors["notes"] = "POD notes and evidence require a Ready or Done Picking."
+        if (self.carrier_name or self.tracking_reference) and state not in {
+            InventoryPicking.Status.READY,
+            InventoryPicking.Status.DONE,
+        }:
+            errors["carrier_name"] = "Carrier details require a Ready or Done Picking."
+        if self.dispatched_at and state not in {
+            InventoryPicking.Status.READY,
+            InventoryPicking.Status.DONE,
+        }:
+            errors["dispatched_at"] = "A shipment can only be dispatched from a Ready or Done Picking."
+        if self.delivered_at and state != InventoryPicking.Status.DONE:
+            errors["delivered_at"] = "Delivery time requires a Done Picking."
         if state == InventoryPicking.Status.CANCELLED and (sender_changed or receiver_changed or evidence_changed):
             errors["notes"] = "Cancelled Pickings cannot be updated through POD."
         if errors:
@@ -3211,6 +4361,10 @@ class InventoryProofOfDelivery(TimeStampedModel):
             self.status = self.Status.PENDING_SENDER
         else:
             self.status = self.Status.PENDING_BOTH
+        if self.sender_signature and not self.dispatched_at:
+            self.dispatched_at = now
+        if self.receiver_signature and not self.delivered_at:
+            self.delivered_at = now
         self.full_clean()
         return super().save(*args, **kwargs)
 

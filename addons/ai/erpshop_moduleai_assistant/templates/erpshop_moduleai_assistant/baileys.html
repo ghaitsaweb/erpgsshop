@@ -1,0 +1,34 @@
+{% extends "base.html" %}
+{% block title %}WhatsApp Sales AI · ERP GSSHOP{% endblock %}
+{% block page_title %}WhatsApp Sales AI{% endblock %}
+{% block content %}
+<section class="page-shell">
+  <div class="page-header"><div><p class="eyebrow">GashyAI · Baileys integration</p><h1>WhatsApp Sales Conversations</h1><p>QR pairing, inbound conversation audit, customer validation, and Hashy sales digest.</p></div><a class="btn btn-secondary" href="{% url 'erpshop_moduleai_assistant:home' %}">Back to AI Assistant</a></div>
+  <div class="stats-grid">
+    <div class="stat-card"><small>Connected accounts</small><strong>{{ counts.connected }}</strong></div>
+    <div class="stat-card"><small>Ready for digest</small><strong>{{ counts.ready }}</strong></div>
+    <div class="stat-card"><small>Digest errors</small><strong>{{ counts.errors }}</strong></div>
+  </div>
+  {% if can_configure %}
+  <section class="card" style="margin:1rem 0;padding:1rem">
+    <h2>Add WhatsApp account</h2>
+    <form method="post" action="{% url 'erpshop_moduleai_assistant:baileys_sales_person_save' %}" style="display:flex;gap:.75rem;align-items:end;flex-wrap:wrap">
+      {% csrf_token %}<label>Name<input name="name" required maxlength="160"></label><label>Owner user ID<input name="owner_user" type="number"></label><label>Company ref<input name="company_ref" maxlength="128"></label><button class="btn btn-primary" type="submit">Add account</button>
+    </form>
+  </section>
+  {% endif %}
+  <div class="card" style="margin:1rem 0;padding:1rem;overflow:auto">
+    <h2>WhatsApp Accounts</h2>
+    <table class="data-table"><thead><tr><th>Name</th><th>Owner</th><th>Session</th><th>Status</th><th>Actions</th></tr></thead><tbody>
+      {% for person in sales_people %}<tr><td>{{ person.name }}</td><td>{{ person.owner_user|default:"—" }}</td><td><code>{{ person.wa_session_id|default:"not paired" }}</code></td><td>{{ person.get_status_display }}</td><td><form method="post" action="{% url 'erpshop_moduleai_assistant:baileys_pair' person.pk %}" style="display:inline">{% csrf_token %}<button class="btn btn-secondary" type="submit">Show QR / Pair</button></form> <form method="post" action="{% url 'erpshop_moduleai_assistant:baileys_status' person.pk %}" style="display:inline">{% csrf_token %}<button class="btn btn-secondary" type="submit">Refresh status</button></form></td></tr>{% empty %}<tr><td colspan="5">No WhatsApp sales account configured.</td></tr>{% endfor %}
+    </tbody></table>
+  </div>
+  <div class="card" style="margin:1rem 0;padding:1rem;overflow:auto">
+    <h2>Conversations</h2>
+    <table class="data-table"><thead><tr><th>Customer / Chat</th><th>Sales</th><th>Phone</th><th>Validation</th><th>Digest</th><th>Messages</th><th>Last message</th><th></th></tr></thead><tbody>
+      {% for conversation in conversations %}<tr><td><a href="{% url 'erpshop_moduleai_assistant:baileys_conversation' conversation.pk %}">{{ conversation.chat_display_name|default:conversation.name|default:conversation.chat_ref }}</a></td><td>{{ conversation.sales_person|default:"—" }}</td><td>{{ conversation.chat_phone_number|default:"—" }}</td><td>{{ conversation.get_customer_validation_status_display }}</td><td>{{ conversation.get_digest_status_display }}</td><td>{{ conversation.message_count }}</td><td>{{ conversation.last_message_at|date:"d M Y H:i" }}</td><td>{% if conversation.customer_validation_status != 'valid_customer' %}<form method="post" action="{% url 'erpshop_moduleai_assistant:baileys_validate_customer' conversation.pk %}">{% csrf_token %}<button class="btn btn-secondary" type="submit">Validate</button></form>{% endif %}{% if conversation.digest_status == 'ready' %}<form method="post" action="{% url 'erpshop_moduleai_assistant:baileys_generate_digest' conversation.pk %}">{% csrf_token %}<button class="btn btn-primary" type="submit">Generate digest</button></form>{% endif %}</td></tr>{% empty %}<tr><td colspan="8">No inbound customer conversations yet.</td></tr>{% endfor %}
+    </tbody></table>
+  </div>
+  <div class="card" style="margin:1rem 0;padding:1rem;overflow:auto"><h2>Sales Digests</h2><table class="data-table"><thead><tr><th>Conversation</th><th>Customer</th><th>Status</th><th>Summary</th><th>Next action</th><th>Confidence</th></tr></thead><tbody>{% for digest in digests %}<tr><td>{{ digest.conversation }}</td><td>{{ digest.customer|default:"—" }}</td><td>{{ digest.get_status_display }}</td><td>{{ digest.summary|truncatechars:180 }}</td><td>{{ digest.next_action|default:"—" }}</td><td>{{ digest.confidence_score }}</td></tr>{% empty %}<tr><td colspan="6">No digest yet.</td></tr>{% endfor %}</tbody></table></div>
+</section>
+{% endblock %}

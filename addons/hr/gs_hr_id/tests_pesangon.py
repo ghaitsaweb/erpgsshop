@@ -16,6 +16,7 @@ from modules.hr.models import (
     SalaryComponent,
     SalaryPackage,
     SalaryPackageLine,
+    SalaryPayslipType,
 )
 
 from .models import (
@@ -98,6 +99,25 @@ class PesangonWorkflowTests(TestCase):
             code="PES-ID",
             name="Pesangon Indonesia",
             currency="IDR",
+        )
+        for sequence, income_start, income_end, tax_rate in (
+            (1, "0", "50000000", "0"),
+            (2, "50000001", "100000000", "5"),
+            (3, "100000001", "500000000", "15"),
+            (4, "500000001", "999999999999", "25"),
+        ):
+            PesangonTaxBracket.objects.create(
+                sequence=sequence,
+                income_start=Decimal(income_start),
+                income_end=Decimal(income_end),
+                tax_rate=Decimal(tax_rate),
+            )
+        SalaryPayslipType.objects.create(
+            code="PESANGON",
+            name="Pesangon & UPMK",
+            sequence=90,
+            active=True,
+            is_flexible=False,
         )
         cls.employee = Employee.objects.create(
             company=cls.company,

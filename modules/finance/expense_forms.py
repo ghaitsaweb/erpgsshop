@@ -18,6 +18,18 @@ class ExpenseClaimForm(StyledModelForm):
             "description", "reimbursement_method", "payroll_period", "payroll_period_line",
         ]
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # Keep the model's Bank/Cash default compatible with older document
+        # payloads that predate the explicit reimbursement selector.
+        self.fields["reimbursement_method"].required = False
+        self.fields["reimbursement_method"].initial = ExpenseClaim._meta.get_field(
+            "reimbursement_method"
+        ).default
+
+    def clean_reimbursement_method(self):
+        return self.cleaned_data.get("reimbursement_method") or "bank"
+
 
 class ExpenseClaimLineForm(StyledModelForm):
     product = forms.ModelChoiceField(

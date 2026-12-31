@@ -56,5 +56,5 @@ class RecruitmentPortalTests(TestCase):
         response = self.client.post(apply_url, payload)
 
         self.assertEqual(response.status_code, 400)
-        self.assertContains(response, "already has an active application")
+        self.assertContains(response, "already has an active application", status_code=400)
         self.assertEqual(RecruitmentApplication.objects.count(), 1)

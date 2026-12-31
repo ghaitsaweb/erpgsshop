@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+
+{% block title %}{{ title }} · ERP GSSHOP{% endblock %}
+
+{% block content %}
+<div class="page-head">
+  <div>
+    <p class="eyebrow">Goods Receipt · {{ receipt.number }}</p>
+    <h1>{{ title }}</h1>
+    <p>Choose the destination warehouse for the accepted quantity that has not been transferred yet.</p>
+  </div>
+  <a class="btn btn-secondary" href="{{ cancel_url }}">Back to Receipt</a>
+</div>
+
+<form method="post" class="panel form-panel">
+  {% csrf_token %}
+  <div class="form-grid">
+    <div class="field">
+      <label for="destination_warehouse">Destination Warehouse<span class="required">*</span></label>
+      <select id="destination_warehouse" name="destination_warehouse" required>
+        <option value="">Select warehouse</option>
+        {% for warehouse in destinations %}<option value="{{ warehouse.pk }}">{{ warehouse.code }} · {{ warehouse.name }}</option>{% endfor %}
+      </select>
+    </div>
+  </div>
+  <div class="form-actions">
+    <a class="btn btn-secondary" href="{{ cancel_url }}">Cancel</a>
+    <button class="btn btn-primary" type="submit">Prepare Transfer</button>
+  </div>
+</form>
+{% endblock %}

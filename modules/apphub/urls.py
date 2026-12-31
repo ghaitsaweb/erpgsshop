@@ -22,6 +22,7 @@ urlpatterns = [
     path("apps/construction/feature/<slug:feature>/", views.construction_feature, name="construction_feature"),
     path("apps/pos/feature/<slug:feature>/", views.pos_feature, name="pos_feature"),
     path("apps/pos-fnb/feature/<slug:feature>/", views.pos_fnb_feature, name="pos_fnb_feature"),
+    path("apps/construction/feature/<slug:feature>/export.xlsx", views.construction_timesheet_export, name="construction_timesheet_export"),
     path("apps/<slug:slug>/", views.app_workspace, name="app_workspace"),
     path("apps/<slug:slug>/installation/", views.change_installation, name="app_installation"),
     path("apps/<slug:slug>/upgrade/", views.upgrade_application, name="app_upgrade"),

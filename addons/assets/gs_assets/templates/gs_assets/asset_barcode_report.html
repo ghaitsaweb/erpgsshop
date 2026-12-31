@@ -1,0 +1,11 @@
+{% extends "base.html" %}
+{% load static %}
+{% block title %}Asset Barcode Labels · ERP GSSHOP{% endblock %}
+{% block page_title %}Asset Barcode Labels{% endblock %}
+{% block extra_css %}<link rel="stylesheet" href="{% static 'gs_assets/asset.css' %}">{% endblock %}
+{% block content %}
+<section class="gs-asset-page gs-asset-print-page">
+  <header class="gs-asset-page__header no-print"><div><span class="gs-asset-eyebrow">GS Assets · Identity report</span><h1>Barcode labels</h1><p>{{ selected_count }} label(s) prepared. Filter the Asset list first and pass <code>?ids=...</code> for a selected print batch.</p></div><div class="gs-asset-actions"><button type="button" class="gs-asset-button primary" onclick="window.print()">Print labels</button><a class="gs-asset-button" href="{{ csv_url }}">Download CSV</a><a class="gs-asset-button" href="/apps/assets/dashboard/">Dashboard</a></div></header>
+  <div class="gs-asset-label-grid">{% for asset in assets %}<article class="gs-asset-label"><div class="gs-asset-label__brand">ERP GSSHOP · ASSET</div><h2>{{ asset.name }}</h2><strong>{{ asset.code }}</strong>{% if asset.generated_barcode %}<img src="{{ asset.generated_barcode }}" alt="Barcode {{ asset.code }}">{% else %}<div class="gs-asset-barcode-fallback">|||| {{ asset.code }} ||||</div>{% endif %}<dl><div><dt>Serial</dt><dd>{{ asset.serial_number|default:'—' }}</dd></div><div><dt>RFID</dt><dd>{{ asset.rfid|default:'—' }}</dd></div><div><dt>Area</dt><dd>{{ asset.facility_area.name|default:'Unassigned' }}</dd></div></dl></article>{% empty %}<div class="gs-asset-empty">No assets found for this report.</div>{% endfor %}</div>
+</section>
+{% endblock %}

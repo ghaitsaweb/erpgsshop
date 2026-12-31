@@ -5,6 +5,7 @@ from decimal import Decimal
 from urllib.parse import urlencode
 
 from django.core.paginator import Paginator
+from django.db import connection
 from django.db.models import (
     Avg,
     BigIntegerField,
@@ -103,6 +104,7 @@ ANALYTIC_FEATURES = {
     "my-leave-balance",
     "payroll-analysis",
     "recruitment-analytics",
+    "hr-intelligence",
 }
 
 ANALYTIC_BUILDERS = {}
@@ -1071,14 +1073,19 @@ def _attendance_analysis(user, params=None):
         F("check_out") - F("check_in"),
         output_field=DurationField(),
     )
-    calculated_work_duration = ExpressionWrapper(
-        (
-            F("calculation__worked_minutes")
-            + F("calculation__break_minutes")
+    calculated_minutes = F("calculation__worked_minutes") + F("calculation__break_minutes")
+    if connection.vendor == "sqlite":
+        # SQLite stores Django DurationField values as integer microseconds and
+        # cannot multiply a numeric expression by a timedelta literal.
+        calculated_work_duration = ExpressionWrapper(
+            calculated_minutes * Value(60 * 1000000),
+            output_field=DurationField(),
         )
-        * Value(timedelta(minutes=1)),
-        output_field=DurationField(),
-    )
+    else:
+        calculated_work_duration = ExpressionWrapper(
+            calculated_minutes * Value(timedelta(minutes=1)),
+            output_field=DurationField(),
+        )
     worked_duration = Case(
         When(
             check_in_at__isnull=False,

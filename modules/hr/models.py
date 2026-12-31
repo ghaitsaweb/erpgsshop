@@ -1400,10 +1400,6 @@ class CandidateMergeAudit(TimeStampedModel):
         ]
 
     def save(self, *args, **kwargs):
-        if not self.pk and self.template_id:
-            self.document_content = self.document_content or self.template.document_content
-            self.email_subject = self.email_subject or self.template.email_subject
-            self.email_body = self.email_body or self.template.email_body
         if self.pk:
             raise ValidationError("Candidate merge audit records are immutable.")
         return super().save(*args, **kwargs)
@@ -1487,6 +1483,155 @@ class CandidateBlacklistEntry(TimeStampedModel):
         return f"{self.candidate.name} · {self.status}"
 
 
+class RecruitmentPipeline(TimeStampedModel):
+    """Company-scoped recruitment pipeline blueprint.
+
+    HMX keeps the pipeline definition separate from an applicant's current
+    stage.  The legacy Candidate status remains available for compatibility,
+    while new applications can use this configurable stage model.
+    """
+
+    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="recruitment_pipelines")
+    code = models.CharField(max_length=64)
+    name = models.CharField(max_length=160)
+    description = models.TextField(blank=True)
+    active = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ["name", "code", "pk"]
+        constraints = [
+            models.UniqueConstraint(fields=["company", "code"], name="unique_hr_recruitment_pipeline_code"),
+        ]
+        indexes = [
+            models.Index(fields=["company", "active", "name"], name="hr_recruit_pipeline_idx"),
+        ]
+
+    def clean(self):
+        super().clean()
+        self.code = (self.code or "").strip().upper()
+        self.name = (self.name or "").strip()
+        if not self.code:
+            raise ValidationError({"code": "Pipeline code is required."})
+        if not self.name:
+            raise ValidationError({"name": "Pipeline name is required."})
+
+    def __str__(self):
+        return f"[{self.code}] {self.name}"
+
+
+class RecruitmentStage(TimeStampedModel):
+    """Ordered, company-safe recruitment stage owned by one pipeline."""
+
+    class Category(models.TextChoices):
+        INITIAL = "initial", "Initial"
+        SCREENING = "screening", "Screening"
+        ASSESSMENT = "assessment", "Assessment"
+        INTERVIEW = "interview", "Interview"
+        OFFERING = "offering", "Offering"
+        HIRED = "hired", "Hired"
+        REJECTED = "rejected", "Rejected"
+        WITHDRAWN = "withdrawn", "Withdrawn"
+
+    class AssessmentType(models.TextChoices):
+        TECHNICAL = "technical", "Technical"
+        BEHAVIORAL = "behavioral", "Behavioral"
+        LANGUAGE = "language", "Language"
+        COGNITIVE = "cognitive", "Cognitive"
+        OTHER = "other", "Other"
+
+    pipeline = models.ForeignKey(RecruitmentPipeline, on_delete=models.CASCADE, related_name="stages")
+    code = models.CharField(max_length=64)
+    name = models.CharField(max_length=160)
+    sequence = models.PositiveIntegerField(default=10)
+    category = models.CharField(max_length=20, choices=Category.choices, default=Category.SCREENING)
+    is_initial = models.BooleanField(default=False)
+    assessment_required = models.BooleanField(default=False)
+    assessment_type = models.CharField(max_length=20, choices=AssessmentType.choices, blank=True)
+    passing_score = models.PositiveSmallIntegerField(blank=True, null=True)
+    sla_days = models.PositiveIntegerField(blank=True, null=True)
+    active = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ["pipeline_id", "sequence", "pk"]
+        constraints = [
+            models.UniqueConstraint(fields=["pipeline", "code"], name="unique_hr_recruitment_stage_code"),
+            models.UniqueConstraint(fields=["pipeline", "sequence"], name="unique_hr_recruitment_stage_sequence"),
+            models.UniqueConstraint(
+                fields=["pipeline"],
+                condition=models.Q(is_initial=True, active=True),
+                name="unique_active_hr_recruitment_initial_stage",
+            ),
+        ]
+        indexes = [
+            models.Index(fields=["pipeline", "active", "sequence"], name="hr_recruit_stage_order_idx"),
+        ]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        self.code = (self.code or "").strip().upper()
+        self.name = (self.name or "").strip()
+        if not self.code:
+            errors["code"] = "Stage code is required."
+        if not self.name:
+            errors["name"] = "Stage name is required."
+        if self.pipeline_id and self.pipeline and not self.pipeline.active:
+            errors["pipeline"] = "Stages cannot be added to an inactive pipeline."
+        if self.category in {self.Category.HIRED, self.Category.REJECTED, self.Category.WITHDRAWN}:
+            if self.category == self.Category.HIRED and self.assessment_required and self.passing_score is None:
+                errors["passing_score"] = "A hired assessment stage requires a passing score."
+        if self.assessment_required and not self.assessment_type:
+            errors["assessment_type"] = "Assessment type is required when assessment is enabled."
+        if self.passing_score is not None and not 0 <= self.passing_score <= 100:
+            errors["passing_score"] = "Passing score must be between 0 and 100."
+        if errors:
+            raise ValidationError(errors)
+
+    @property
+    def is_terminal(self):
+        return self.category in {
+            self.Category.HIRED,
+            self.Category.REJECTED,
+            self.Category.WITHDRAWN,
+        }
+
+    def __str__(self):
+        return f"{self.pipeline.code} · {self.name}"
+
+
+class RecruitmentStageAssessment(TimeStampedModel):
+    """Reusable assessment configuration attached to a recruitment stage."""
+
+    stage = models.ForeignKey(RecruitmentStage, on_delete=models.CASCADE, related_name="assessment_configs")
+    code = models.CharField(max_length=64)
+    name = models.CharField(max_length=160)
+    provider = models.CharField(max_length=80, default="internal")
+    assessment_type = models.CharField(max_length=20, choices=RecruitmentStage.AssessmentType.choices)
+    sequence = models.PositiveIntegerField(default=10)
+    required = models.BooleanField(default=True)
+    active = models.BooleanField(default=True)
+    configuration = models.JSONField(default=dict, blank=True)
+
+    class Meta:
+        ordering = ["stage_id", "sequence", "pk"]
+        constraints = [
+            models.UniqueConstraint(fields=["stage", "code"], name="unique_hr_recruitment_stage_assessment"),
+        ]
+        indexes = [
+            models.Index(fields=["stage", "active", "sequence"], name="hr_recruit_stage_assess_idx"),
+        ]
+
+    def clean(self):
+        super().clean()
+        if not (self.code or "").strip():
+            raise ValidationError({"code": "Assessment code is required."})
+        if not (self.name or "").strip():
+            raise ValidationError({"name": "Assessment name is required."})
+
+    def __str__(self):
+        return f"{self.stage} · {self.name}"
+
+
 class RecruitmentApplication(TimeStampedModel):
     """One candidate applying to one company job position."""
 
@@ -1502,6 +1647,20 @@ class RecruitmentApplication(TimeStampedModel):
     company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="recruitment_applications")
     candidate = models.ForeignKey(Candidate, on_delete=models.PROTECT, related_name="applications")
     job_position = models.ForeignKey("JobPosition", on_delete=models.PROTECT, related_name="recruitment_applications")
+    pipeline = models.ForeignKey(
+        RecruitmentPipeline,
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="applications",
+    )
+    current_stage = models.ForeignKey(
+        RecruitmentStage,
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="applications",
+    )
     reference = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
     applied_date = models.DateField(default=timezone.localdate)
     source = models.CharField(max_length=20, default="other", blank=True)
@@ -1514,8 +1673,21 @@ class RecruitmentApplication(TimeStampedModel):
     )
     score = models.PositiveSmallIntegerField(blank=True, null=True)
     screening_notes = models.TextField(blank=True)
+    assessment_type = models.CharField(max_length=100, blank=True)
     expected_salary = models.DecimalField(max_digits=18, decimal_places=2, blank=True, null=True)
+    proposed_salary = models.DecimalField(max_digits=18, decimal_places=2, blank=True, null=True)
+    offer_date = models.DateField(blank=True, null=True)
+    offer_accepted = models.BooleanField(default=False)
+    start_date = models.DateField(blank=True, null=True)
     status = models.CharField(max_length=16, choices=Status.choices, default=Status.APPLIED)
+    stage_entered_at = models.DateTimeField(default=timezone.now, editable=False)
+    stage_sla_deadline = models.DateTimeField(blank=True, null=True, editable=False)
+    outcome = models.CharField(
+        max_length=16,
+        choices=[("active", "Active"), ("withdrawn", "Withdrawn"), ("rejected", "Rejected"), ("hired", "Hired")],
+        default="active",
+    )
+    closed_at = models.DateTimeField(blank=True, null=True, editable=False)
     disposition_reason = models.TextField(blank=True, editable=False)
     disposition_at = models.DateTimeField(blank=True, null=True, editable=False)
     disposition_by = models.ForeignKey(
@@ -1563,6 +1735,7 @@ class RecruitmentApplication(TimeStampedModel):
         indexes = [
             models.Index(fields=["company", "status", "applied_date"], name="hr_recruit_app_status_idx"),
             models.Index(fields=["job_position", "status"], name="hr_recruit_app_job_idx"),
+            models.Index(fields=["pipeline", "current_stage", "stage_entered_at"], name="hr_recruit_app_stage_idx"),
         ]
 
     def clean(self):
@@ -1572,6 +1745,12 @@ class RecruitmentApplication(TimeStampedModel):
             errors["candidate"] = "Candidate must belong to the application company."
         if self.job_position_id and self.company_id and self.job_position.company_id != self.company_id:
             errors["job_position"] = "Job position must belong to the application company."
+        if self.pipeline_id and self.company_id and self.pipeline.company_id != self.company_id:
+            errors["pipeline"] = "Pipeline must belong to the application company."
+        if self.current_stage_id and self.pipeline_id and self.current_stage.pipeline_id != self.pipeline_id:
+            errors["current_stage"] = "Current stage must belong to the selected pipeline."
+        if self.current_stage_id and self.company_id and self.current_stage.pipeline.company_id != self.company_id:
+            errors["current_stage"] = "Current stage must belong to the application company."
         if self.employee_id and self.company_id and self.employee.company_id != self.company_id:
             errors["employee"] = "Employee must belong to the application company."
         if self.employee_handoff and not self.employee_id:
@@ -1594,6 +1773,140 @@ class RecruitmentApplication(TimeStampedModel):
 
     def __str__(self):
         return f"{self.candidate.name} · {self.job_position.name}"
+
+
+class RecruitmentStageHistory(TimeStampedModel):
+    """Append-only stage movement record used for SLA and pipeline audit."""
+
+    application = models.ForeignKey(RecruitmentApplication, on_delete=models.PROTECT, related_name="stage_history")
+    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="recruitment_stage_history")
+    from_stage = models.ForeignKey(
+        RecruitmentStage,
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="outgoing_history",
+    )
+    to_stage = models.ForeignKey(RecruitmentStage, on_delete=models.PROTECT, related_name="incoming_history")
+    movement_type = models.CharField(max_length=16, default="next")
+    source = models.CharField(max_length=16, default="manual")
+    actor = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="recruitment_stage_movements",
+    )
+    reason = models.TextField(blank=True)
+    entered_at = models.DateTimeField(default=timezone.now)
+    sla_deadline = models.DateTimeField(blank=True, null=True)
+    snapshot = models.JSONField(default=dict, blank=True)
+
+    class Meta:
+        ordering = ["-entered_at", "-pk"]
+        indexes = [
+            models.Index(fields=["company", "application", "entered_at"], name="hr_recruit_stage_hist_idx"),
+        ]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.application_id and self.company_id and self.application.company_id != self.company_id:
+            errors["application"] = "Application must belong to the history company."
+        if self.to_stage_id and self.company_id and self.to_stage.pipeline.company_id != self.company_id:
+            errors["to_stage"] = "Destination stage must belong to the history company."
+        if self.from_stage_id and self.to_stage_id and self.from_stage.pipeline_id != self.to_stage.pipeline_id:
+            errors["from_stage"] = "Stages must belong to the same pipeline."
+        if errors:
+            raise ValidationError(errors)
+
+    def save(self, *args, **kwargs):
+        if self.pk:
+            raise ValidationError("Recruitment stage history is immutable.")
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise ValidationError("Recruitment stage history cannot be deleted.")
+
+
+class RecruitmentApplicationAssessment(TimeStampedModel):
+    """Idempotent per-application assessment assignment and result snapshot."""
+
+    class Status(models.TextChoices):
+        QUEUED = "queued", "Queued"
+        PROCESSING = "processing", "Processing"
+        ASSIGNED = "assigned", "Assigned"
+        IN_PROGRESS = "in_progress", "In Progress"
+        SUBMITTED = "submitted", "Submitted"
+        PASSED = "passed", "Passed"
+        FAILED = "failed", "Failed"
+        CANCELLED = "cancelled", "Cancelled"
+
+    application = models.ForeignKey(RecruitmentApplication, on_delete=models.PROTECT, related_name="assessments")
+    stage = models.ForeignKey(RecruitmentStage, on_delete=models.PROTECT, related_name="application_assessments")
+    configuration = models.ForeignKey(
+        RecruitmentStageAssessment,
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="assignments",
+    )
+    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="recruitment_assessments")
+    assessment_key = models.CharField(max_length=128)
+    name = models.CharField(max_length=160)
+    provider = models.CharField(max_length=80, default="internal")
+    assessment_type = models.CharField(max_length=20, choices=RecruitmentStage.AssessmentType.choices)
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.QUEUED)
+    passing_score = models.PositiveSmallIntegerField(blank=True, null=True)
+    score = models.DecimalField(max_digits=6, decimal_places=2, blank=True, null=True)
+    assessment_url = models.URLField(max_length=2048, blank=True)
+    external_reference = models.CharField(max_length=255, blank=True)
+    queued_at = models.DateTimeField(default=timezone.now, editable=False)
+    assigned_at = models.DateTimeField(blank=True, null=True, editable=False)
+    submitted_at = models.DateTimeField(blank=True, null=True, editable=False)
+    attempt_count = models.PositiveIntegerField(default=0, editable=False)
+    last_error = models.TextField(blank=True, editable=False)
+    result_payload = models.JSONField(default=dict, blank=True, editable=False)
+
+    class Meta:
+        ordering = ["application_id", "stage_id", "assessment_key", "pk"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["application", "stage", "assessment_key"],
+                name="unique_hr_recruit_application_assessment",
+            ),
+        ]
+        indexes = [
+            models.Index(fields=["company", "status", "queued_at"], name="hr_recruit_assess_queue_idx"),
+        ]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.application_id and self.company_id and self.application.company_id != self.company_id:
+            errors["application"] = "Application must belong to the assessment company."
+        if self.stage_id and self.application_id and self.stage.pipeline_id != self.application.pipeline_id:
+            errors["stage"] = "Assessment stage must belong to the application pipeline."
+        if self.configuration_id and self.configuration.stage_id != self.stage_id:
+            errors["configuration"] = "Assessment configuration must belong to the selected stage."
+        if self.score is not None and not 0 <= self.score <= 100:
+            errors["score"] = "Assessment score must be between 0 and 100."
+        if errors:
+            raise ValidationError(errors)
+
+    def save(self, *args, **kwargs):
+        if self.pk:
+            previous = type(self).objects.filter(pk=self.pk).values("status", "score", "result_payload").first()
+            if previous and previous["status"] != self.status and not getattr(self, "_assessment_transition", False):
+                raise ValidationError("Use the recruitment assessment service to change assessment status.")
+            if previous and previous["status"] in {self.Status.SUBMITTED, self.Status.PASSED, self.Status.FAILED}:
+                immutable = {"application", "stage", "configuration", "assessment_key", "provider", "assessment_type"}
+                if any(field in kwargs.get("update_fields", immutable) for field in immutable):
+                    raise ValidationError("Submitted assessment identity is immutable.")
+        return super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.application} · {self.name} · {self.status}"
 
 
 class ManpowerRequisition(TimeStampedModel):
@@ -2306,7 +2619,14 @@ class RecruitmentInterviewNotification(TimeStampedModel):
         ordering = ["scheduled_for", "pk"]
         constraints = [
             models.UniqueConstraint(
-                fields=["interview", "event_type", "recipient_type", "recipient_email", "schedule_version"],
+                fields=[
+                    "interview",
+                    "event_type",
+                    "recipient_type",
+                    "recipient_email",
+                    "schedule_version",
+                    "scheduled_for",
+                ],
                 name="unique_recruitment_interview_notification",
             ),
         ]
@@ -3085,6 +3405,13 @@ class WorkLocation(TimeStampedModel):
 class JobPosition(TimeStampedModel):
     company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="job_positions")
     department = models.ForeignKey(Department, on_delete=models.SET_NULL, blank=True, null=True, related_name="job_positions")
+    recruitment_pipeline = models.ForeignKey(
+        RecruitmentPipeline,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="job_positions",
+    )
     code = models.CharField(max_length=30)
     name = models.CharField(max_length=120)
     planned_headcount = models.PositiveIntegerField(default=1)
@@ -3121,6 +3448,8 @@ class JobPosition(TimeStampedModel):
             errors["recruitment_enabled"] = "Enable recruitment before publishing a portal vacancy."
         if self.portal_published_at and not self.portal_slug:
             errors["portal_slug"] = "A portal slug is required for a published vacancy."
+        if self.recruitment_pipeline_id and self.recruitment_pipeline.company_id != self.company_id:
+            errors["recruitment_pipeline"] = "Recruitment pipeline must belong to the job position company."
         if self.portal_deadline and self.portal_published_at and self.portal_deadline < self.portal_published_at.date():
             errors["portal_deadline"] = "Portal deadline cannot be before the publish date."
         if errors:
@@ -6324,6 +6653,16 @@ class SalaryComponent(TimeStampedModel):
 
 
 class TravelRequest(TimeStampedModel):
+    class WorkflowState(models.TextChoices):
+        DRAFT = "draft", "Draft"
+        WAITING_APPROVAL = "waiting_approval", "Waiting for Approval"
+        CONFIRMED = "confirmed", "Confirmed"
+        ON_TRAVEL = "on_travel", "On Travel"
+        RETURNED = "returned", "Returned"
+        EXPENSE_CREATED = "expense_created", "Expense Created"
+        REJECTED = "rejected", "Rejected"
+        CANCELLED = "cancelled", "Cancelled"
+
     employee = models.ForeignKey(Employee, on_delete=models.PROTECT, related_name="travel_requests")
     number = models.CharField(max_length=40, unique=True)
     destination = models.CharField(max_length=160)
@@ -6332,10 +6671,63 @@ class TravelRequest(TimeStampedModel):
     purpose = models.TextField()
     estimated_amount = models.DecimalField(max_digits=18, decimal_places=2, default=0)
     status = models.CharField(max_length=16, choices=ApprovalStatus.choices, default=ApprovalStatus.DRAFT)
+    workflow_state = models.CharField(
+        max_length=20,
+        choices=WorkflowState.choices,
+        default=WorkflowState.DRAFT,
+        editable=False,
+        db_index=True,
+    )
+    expected_use_date = models.DateField(blank=True, null=True)
+    expected_settlement_date = models.DateField(blank=True, null=True)
+    travel_package = models.ForeignKey(
+        "TravelPackage",
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="travel_requests",
+    )
+    need_cash_advance = models.BooleanField(default=True)
+    need_expense = models.BooleanField(default=True)
+    cash_advance = models.ForeignKey(
+        "CashAdvance",
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="travel_request_links",
+    )
+    expense_claim = models.ForeignKey(
+        "gsshop_finance.ExpenseClaim",
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="travel_request_links",
+    )
+    approved_at = models.DateTimeField(blank=True, null=True, editable=False)
+    returned_at = models.DateTimeField(blank=True, null=True, editable=False)
+    return_date = models.DateField(blank=True, null=True)
+    cancel_reason = models.TextField(blank=True)
+    cancelled_at = models.DateTimeField(blank=True, null=True, editable=False)
     approver = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, blank=True, null=True, related_name="travel_approvals")
 
     class Meta:
         ordering = ["-date_start"]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.date_end and self.date_start and self.date_end < self.date_start:
+            errors["date_end"] = "Travel return date must be on or after the departure date."
+        if self.expected_settlement_date and self.expected_use_date and self.expected_settlement_date < self.expected_use_date:
+            errors["expected_settlement_date"] = "Settlement date must be on or after the expected use date."
+        if self.travel_package_id and self.employee_id and self.travel_package.company_id != self.employee.company_id:
+            errors["travel_package"] = "Travel Package must belong to the employee company."
+        if self.cash_advance_id and self.cash_advance.employee_id != self.employee_id:
+            errors["cash_advance"] = "Cash Advance must belong to the travelling employee."
+        if self.expense_claim_id and self.expense_claim.employee_id != self.employee_id:
+            errors["expense_claim"] = "Expense Claim must belong to the travelling employee."
+        if errors:
+            raise ValidationError(errors)
 
     def __str__(self):
         return self.number
@@ -6368,6 +6760,17 @@ class TrainingProgram(TimeStampedModel):
 
 
 class CashAdvance(TimeStampedModel):
+    class WorkflowState(models.TextChoices):
+        DRAFT = "draft", "Draft"
+        WAITING_APPROVAL = "waiting_approval", "Waiting for Approval"
+        CONFIRMED = "confirmed", "Confirmed"
+        PARTIALLY_DISBURSED = "partially_disbursed", "Partially Disbursed"
+        DISBURSED = "disbursed", "Disbursed"
+        SETTLEMENT = "settlement", "Settlement"
+        RETURNED = "returned", "Returned"
+        SETTLED = "settled", "Settled"
+        REJECTED = "rejected", "Rejected"
+
     employee = models.ForeignKey(Employee, on_delete=models.PROTECT, related_name="cash_advances")
     number = models.CharField(max_length=40, unique=True)
     request_date = models.DateField(default=timezone.localdate)
@@ -6426,6 +6829,21 @@ class CashAdvance(TimeStampedModel):
     )
     payroll_settled_at = models.DateTimeField(blank=True, null=True, editable=False)
     status = models.CharField(max_length=16, choices=ApprovalStatus.choices, default=ApprovalStatus.DRAFT)
+    expected_use_date = models.DateField(blank=True, null=True)
+    workflow_state = models.CharField(
+        max_length=20,
+        choices=WorkflowState.choices,
+        default=WorkflowState.DRAFT,
+        editable=False,
+        db_index=True,
+    )
+    disbursed_amount = models.DecimalField(max_digits=18, decimal_places=2, default=0, editable=False)
+    disbursement_reference = models.CharField(max_length=100, blank=True, editable=False)
+    disbursement_date = models.DateTimeField(blank=True, null=True, editable=False)
+    returned_amount = models.DecimalField(max_digits=18, decimal_places=2, default=0, editable=False)
+    return_date = models.DateField(blank=True, null=True, editable=False)
+    closed_at = models.DateTimeField(blank=True, null=True, editable=False)
+    closed_reason = models.CharField(max_length=24, blank=True, editable=False)
     approver = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, blank=True, null=True, related_name="cash_advance_approvals")
 
     class Meta:
@@ -6486,6 +6904,299 @@ class CashAdvanceLine(TimeStampedModel):
 
     def __str__(self):
         return f"{self.advance} · {self.product}"
+
+
+class CashAdvanceDisbursement(TimeStampedModel):
+    class Method(models.TextChoices):
+        BANK = "bank", "Bank Transfer"
+        CASH = "cash", "Cash"
+        PAYROLL = "payroll", "Payroll"
+        CHEQUE = "cheque", "Cheque"
+
+    class Status(models.TextChoices):
+        DRAFT = "draft", "Draft"
+        POSTED = "posted", "Posted"
+        CANCELLED = "cancelled", "Cancelled"
+
+    advance = models.ForeignKey(CashAdvance, on_delete=models.PROTECT, related_name="disbursements")
+    amount = models.DecimalField(max_digits=18, decimal_places=2, validators=[MinValueValidator(Decimal("0.01"))])
+    method = models.CharField(max_length=12, choices=Method.choices, default=Method.BANK)
+    disbursement_date = models.DateTimeField(default=timezone.now)
+    reference = models.CharField(max_length=100)
+    status = models.CharField(max_length=12, choices=Status.choices, default=Status.DRAFT)
+    actor = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="cash_advance_disbursements",
+    )
+    notes = models.TextField(blank=True)
+
+    class Meta:
+        ordering = ["-disbursement_date", "-pk"]
+        constraints = [
+            models.UniqueConstraint(fields=["advance", "reference"], name="unique_cash_advance_disbursement_reference"),
+        ]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.advance_id and self.advance.status != ApprovalStatus.APPROVED:
+            errors["advance"] = "Only an approved Cash Advance can be disbursed."
+        if self.amount is not None and self.amount <= 0:
+            errors["amount"] = "Disbursement amount must be greater than zero."
+        if self.advance_id and self.amount and self.status != self.Status.CANCELLED:
+            posted = self.advance.disbursements.filter(status=self.Status.POSTED).exclude(pk=self.pk).aggregate(
+                total=models.Sum("amount")
+            )["total"] or Decimal("0.00")
+            if posted + self.amount > self.advance.amount:
+                errors["amount"] = "Total disbursements cannot exceed the approved advance amount."
+        if errors:
+            raise ValidationError(errors)
+
+    def __str__(self):
+        return f"{self.advance} · {self.reference}"
+
+
+class CashAdvanceReturn(TimeStampedModel):
+    class Status(models.TextChoices):
+        DRAFT = "draft", "Draft"
+        POSTED = "posted", "Posted"
+        CANCELLED = "cancelled", "Cancelled"
+
+    advance = models.ForeignKey(CashAdvance, on_delete=models.PROTECT, related_name="returns")
+    amount = models.DecimalField(max_digits=18, decimal_places=2, validators=[MinValueValidator(Decimal("0.01"))])
+    return_date = models.DateField(default=timezone.localdate)
+    reference = models.CharField(max_length=100)
+    status = models.CharField(max_length=12, choices=Status.choices, default=Status.DRAFT)
+    actor = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="cash_advance_returns",
+    )
+    notes = models.TextField(blank=True)
+
+    class Meta:
+        ordering = ["-return_date", "-pk"]
+        constraints = [
+            models.UniqueConstraint(fields=["advance", "reference"], name="unique_cash_advance_return_reference"),
+        ]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.advance_id:
+            disbursed = self.advance.disbursements.filter(status=CashAdvanceDisbursement.Status.POSTED).aggregate(
+                total=models.Sum("amount")
+            )["total"] or Decimal("0.00")
+            returned = self.advance.returns.filter(status=self.Status.POSTED).exclude(pk=self.pk).aggregate(
+                total=models.Sum("amount")
+            )["total"] or Decimal("0.00")
+            if self.amount and self.amount > disbursed - returned:
+                errors["amount"] = "Return amount cannot exceed the outstanding disbursed advance."
+        if errors:
+            raise ValidationError(errors)
+
+    def __str__(self):
+        return f"{self.advance} · {self.reference}"
+
+
+class TravelRequestLine(TimeStampedModel):
+    request = models.ForeignKey(TravelRequest, on_delete=models.CASCADE, related_name="lines")
+    category = models.CharField(max_length=40)
+    description = models.CharField(max_length=240)
+    quantity = models.DecimalField(max_digits=12, decimal_places=2, default=1, validators=[MinValueValidator(Decimal("0.01"))])
+    unit_amount = models.DecimalField(max_digits=18, decimal_places=2, validators=[MinValueValidator(Decimal("0.01"))])
+    subtotal = models.DecimalField(max_digits=18, decimal_places=2, default=0, editable=False)
+    receipt_required = models.BooleanField(default=False)
+
+    class Meta:
+        ordering = ["category", "pk"]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.request_id and self.request.employee_id and self.request.employee.company_id:
+            if self.quantity <= 0:
+                errors["quantity"] = "Quantity must be greater than zero."
+            if self.unit_amount <= 0:
+                errors["unit_amount"] = "Unit amount must be greater than zero."
+        if errors:
+            raise ValidationError(errors)
+
+    def save(self, *args, **kwargs):
+        self.subtotal = (self.quantity * self.unit_amount).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        return super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.request} · {self.category}"
+
+
+class HRExpenseClaimAttachment(TimeStampedModel):
+    expense = models.ForeignKey(
+        "gsshop_finance.ExpenseClaim",
+        on_delete=models.CASCADE,
+        related_name="hr_attachments",
+    )
+    line = models.ForeignKey(
+        "gsshop_finance.ExpenseClaimLine",
+        on_delete=models.CASCADE,
+        blank=True,
+        null=True,
+        related_name="hr_attachments",
+    )
+    name = models.CharField(max_length=180)
+    content_type = models.CharField(max_length=120, blank=True)
+    file_content = models.BinaryField()
+    file_hash = models.CharField(max_length=64, editable=False)
+    file_size = models.PositiveBigIntegerField(default=0, editable=False)
+    uploaded_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, blank=True, null=True, related_name="hr_expense_attachments")
+    uploaded_at = models.DateTimeField(default=timezone.now, editable=False)
+
+    class Meta:
+        ordering = ["-uploaded_at", "-pk"]
+
+    def save(self, *args, **kwargs):
+        if self.pk:
+            raise ValidationError("Expense attachments are immutable; upload a replacement attachment.")
+        if self.line_id and self.line.expense_id != self.expense_id:
+            raise ValidationError("Expense attachment line must belong to the expense claim.")
+        if self.file_content:
+            import hashlib
+
+            self.file_hash = hashlib.sha256(bytes(self.file_content)).hexdigest()
+            self.file_size = len(self.file_content)
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise ValidationError("Expense attachments cannot be deleted from an approved claim.")
+
+    def __str__(self):
+        return f"{self.expense} · {self.name}"
+
+
+class HRExpenseClaimTaxLine(TimeStampedModel):
+    expense = models.ForeignKey("gsshop_finance.ExpenseClaim", on_delete=models.CASCADE, related_name="hr_tax_lines")
+    code = models.CharField(max_length=40)
+    rate = models.DecimalField(max_digits=7, decimal_places=4, default=0, validators=[MinValueValidator(Decimal("0"))])
+    base_amount = models.DecimalField(max_digits=18, decimal_places=2, default=0, validators=[MinValueValidator(Decimal("0"))])
+    tax_amount = models.DecimalField(max_digits=18, decimal_places=2, default=0, editable=False)
+    jurisdiction = models.CharField(max_length=3, default="ID")
+
+    class Meta:
+        ordering = ["code", "pk"]
+        constraints = [
+            models.UniqueConstraint(fields=["expense", "code"], name="unique_hr_expense_tax_code"),
+        ]
+
+    def clean(self):
+        super().clean()
+        self.jurisdiction = (self.jurisdiction or "").strip().upper()
+        if self.jurisdiction and len(self.jurisdiction) not in {2, 3}:
+            raise ValidationError({"jurisdiction": "Use a two or three-letter country code."})
+
+    def save(self, *args, **kwargs):
+        self.tax_amount = (self.base_amount * self.rate / Decimal("100")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        return super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.expense} · {self.code}"
+
+
+class HRExpenseReimbursement(TimeStampedModel):
+    class Method(models.TextChoices):
+        BANK = "bank", "Bank / Cash"
+        PAYROLL = "payroll", "Payroll"
+
+    class Status(models.TextChoices):
+        DRAFT = "draft", "Draft"
+        RESERVED = "reserved", "Reserved"
+        POSTED = "posted", "Posted"
+        CANCELLED = "cancelled", "Cancelled"
+
+    expense = models.ForeignKey("gsshop_finance.ExpenseClaim", on_delete=models.PROTECT, related_name="hr_reimbursements")
+    amount = models.DecimalField(max_digits=18, decimal_places=2, validators=[MinValueValidator(Decimal("0.01"))])
+    method = models.CharField(max_length=12, choices=Method.choices, default=Method.BANK)
+    status = models.CharField(max_length=12, choices=Status.choices, default=Status.DRAFT)
+    reference = models.CharField(max_length=100)
+    payment_date = models.DateTimeField(blank=True, null=True)
+    actor = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, blank=True, null=True, related_name="hr_expense_reimbursements")
+    notes = models.TextField(blank=True)
+
+    class Meta:
+        ordering = ["-created_at", "-pk"]
+        constraints = [
+            models.UniqueConstraint(fields=["expense", "reference"], name="unique_hr_expense_reimbursement_reference"),
+        ]
+
+    def clean(self):
+        super().clean()
+        if self.expense_id and self.expense.status not in {"approved", "waiting_payroll", "paid", "closed"}:
+            raise ValidationError({"expense": "Only an approved Expense Claim can be reimbursed."})
+        if self.amount and self.expense_id:
+            existing = self.expense.hr_reimbursements.filter(status__in={self.Status.RESERVED, self.Status.POSTED}).exclude(pk=self.pk).aggregate(total=models.Sum("amount"))["total"] or Decimal("0.00")
+            if existing + self.amount > self.expense.amount:
+                raise ValidationError({"amount": "Total reimbursements cannot exceed the Expense Claim amount."})
+
+    def __str__(self):
+        return f"{self.expense} · {self.reference}"
+
+
+class EmployeeLoanRequestHistory(TimeStampedModel):
+    request = models.ForeignKey("EmployeeLoanRequest", on_delete=models.PROTECT, related_name="history")
+    from_status = models.CharField(max_length=16, blank=True)
+    to_status = models.CharField(max_length=16)
+    action = models.CharField(max_length=40)
+    actor = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, blank=True, null=True, related_name="employee_loan_request_history")
+    reason = models.TextField(blank=True)
+    snapshot = models.JSONField(default=dict, blank=True)
+    occurred_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        ordering = ["-occurred_at", "-pk"]
+
+    def save(self, *args, **kwargs):
+        if self.pk:
+            raise ValidationError("Loan request history is immutable.")
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise ValidationError("Loan request history is immutable.")
+
+    def __str__(self):
+        return f"{self.request} · {self.action}"
+
+
+class EmployeeLoanScheduleSnapshot(TimeStampedModel):
+    request = models.ForeignKey("EmployeeLoanRequest", on_delete=models.PROTECT, related_name="schedule_snapshots")
+    version = models.PositiveIntegerField(default=1)
+    calculation_method = models.CharField(max_length=16)
+    principal = models.DecimalField(max_digits=18, decimal_places=2)
+    total_interest = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+    total_repayment = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+    generated_at = models.DateTimeField(default=timezone.now)
+    generated_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, blank=True, null=True, related_name="employee_loan_schedule_snapshots")
+    schedule = models.JSONField(default=list, blank=True)
+
+    class Meta:
+        ordering = ["-version", "-generated_at"]
+        constraints = [
+            models.UniqueConstraint(fields=["request", "version"], name="unique_employee_loan_schedule_version"),
+        ]
+
+    def save(self, *args, **kwargs):
+        if self.pk:
+            raise ValidationError("Loan schedule snapshots are immutable.")
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise ValidationError("Loan schedule snapshots are immutable.")
+
+    def __str__(self):
+        return f"{self.request} · v{self.version}"
 
 
 class HRSetting(TimeStampedModel):
@@ -6549,6 +7260,41 @@ class HRSetting(TimeStampedModel):
 
     def __str__(self):
         return f"HR Settings - {self.company}"
+
+
+class HRCountryPolicyProfile(TimeStampedModel):
+    class Country(models.TextChoices):
+        INDONESIA = "ID", "Indonesia"
+        SINGAPORE = "SG", "Singapore"
+        MALAYSIA = "MY", "Malaysia"
+        PHILIPPINES = "PH", "Philippines"
+        THAILAND = "TH", "Thailand"
+        AUSTRALIA = "AU", "Australia"
+        GENERIC = "GEN", "Generic"
+
+    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="hr_country_policies")
+    country_code = models.CharField(max_length=3, choices=Country.choices, default=Country.INDONESIA)
+    effective_date = models.DateField(default=timezone.localdate)
+    active = models.BooleanField(default=True)
+    policy_settings = models.JSONField(default=dict, blank=True)
+
+    class Meta:
+        ordering = ["company__name"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["company", "effective_date"],
+                name="unique_hr_country_policy_effective_date",
+            ),
+        ]
+
+    def clean(self):
+        super().clean()
+        self.country_code = (self.country_code or "GEN").strip().upper()
+        if self.country_code not in {value for value, _label in self.Country.choices}:
+            raise ValidationError({"country_code": "Select a supported HR country policy."})
+
+    def __str__(self):
+        return f"{self.company} · {self.country_code}"
 
 
 class ExpenseAdvancePayrollConfiguration(TimeStampedModel):
@@ -8843,6 +9589,7 @@ class LeaveEncashment(TimeStampedModel):
         APPROVED = "approved", "Approved"
         WAITING_FOR_PAYROLL = "waiting_for_payroll", "Waiting for Payroll"
         PAYROLL_GENERATED = "payroll_generated", "Payroll Generated"
+        DISBURSED = "disbursed", "Disbursed"
         REJECTED = "rejected", "Refused"
         CANCELLED = "cancelled", "Cancelled"
 
@@ -9507,6 +10254,12 @@ class EmployeeLoanRequest(TimeStampedModel):
     amount = models.DecimalField(max_digits=18, decimal_places=2, validators=[MinValueValidator(Decimal("0.01"))])
     term_months = models.PositiveIntegerField(default=12, validators=[MinValueValidator(1)])
     interest_rate = models.DecimalField(max_digits=6, decimal_places=3, default=0)
+    disbursement_amount = models.DecimalField(max_digits=18, decimal_places=2, default=0, editable=False)
+    disbursed_amount = models.DecimalField(max_digits=18, decimal_places=2, default=0, editable=False)
+    disbursement_reference = models.CharField(max_length=100, blank=True, editable=False)
+    disbursement_date = models.DateTimeField(blank=True, null=True, editable=False)
+    approved_at = models.DateTimeField(blank=True, null=True, editable=False)
+    settled_at = models.DateTimeField(blank=True, null=True, editable=False)
     purpose = models.TextField(blank=True)
     disbursement_method = models.CharField(
         max_length=12,
@@ -10262,23 +11015,60 @@ class PayrollDisbursement(TimeStampedModel):
         CANCELLED = "cancelled", "Cancelled"
 
     payroll_run = models.ForeignKey(PayrollRun, on_delete=models.PROTECT, related_name="disbursements")
+    branch = models.ForeignKey(
+        "organization.Branch",
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="payroll_disbursements",
+    )
     reference = models.CharField(max_length=80, unique=True)
+    idempotency_key = models.CharField(
+        max_length=160,
+        unique=True,
+        editable=False,
+        default=uuid.uuid4,
+    )
     disbursement_date = models.DateField(default=timezone.localdate)
     amount = models.DecimalField(max_digits=18, decimal_places=2)
     bank_file_url = models.URLField(blank=True)
     preparation_cursor = models.PositiveBigIntegerField(default=0, editable=False)
     prepared_count = models.PositiveIntegerField(default=0, editable=False)
     prepared_at = models.DateTimeField(blank=True, null=True, editable=False)
-    payment_reference = models.CharField(max_length=160, blank=True, editable=False)
+    payment_reference = models.CharField(max_length=255, blank=True, editable=False)
     payment_event = models.OneToOneField(
         "PayrollAccountingEvent", on_delete=models.PROTECT, blank=True, null=True,
         related_name="disbursement", editable=False,
     )
+    confirmed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        editable=False,
+        related_name="confirmed_payroll_disbursements",
+    )
     status = models.CharField(max_length=16, choices=Status.choices, default=Status.DRAFT)
     response_message = models.TextField(blank=True)
+    account_snapshot = models.JSONField(default=dict, blank=True, editable=False)
+    posted_at = models.DateTimeField(blank=True, null=True, editable=False)
+    settlement_sync_error = models.TextField(blank=True, editable=False)
 
     class Meta:
         ordering = ["-disbursement_date"]
+
+    def save(self, *args, **kwargs):
+        if self.pk and type(self).objects.filter(
+            pk=self.pk,
+            status=self.Status.COMPLETED,
+        ).exists():
+            raise ValidationError("Posted payroll disbursements are immutable.")
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        if self.status == self.Status.COMPLETED:
+            raise ValidationError("Posted payroll disbursements cannot be deleted.")
+        return super().delete(*args, **kwargs)
 
     def __str__(self):
         return self.reference
@@ -10326,6 +11116,16 @@ class PayrollAccountingEvent(TimeStampedModel):
     class Meta:
         ordering = ["-event_date", "-id"]
         constraints = [models.UniqueConstraint(fields=["payroll_run", "event_type", "reference"], name="unique_payroll_accounting_event")]
+
+    def save(self, *args, **kwargs):
+        if self.pk and type(self).objects.filter(pk=self.pk, status="posted").exists():
+            raise ValidationError("Posted payroll accounting events are immutable.")
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        if self.status == "posted":
+            raise ValidationError("Posted payroll accounting events cannot be deleted.")
+        return super().delete(*args, **kwargs)
 
     def __str__(self):
         return self.reference

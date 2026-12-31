@@ -9,6 +9,7 @@ from django.utils import timezone
 
 from core.models import Company, Employee
 from modules.finance.models import Account, AccountJournal, AccountingIntegrationEvent
+from modules.finance.services import reverse_journal_entry
 from modules.hr.models import (
     ApprovalStatus,
     CompensationBenefit,
@@ -199,6 +200,12 @@ class PayrollParityFlowTests(TestCase):
         self.assertEqual(payslip.status, Payslip.Status.GENERATED)
         self.assertEqual(payslip.net_salary, Decimal("900.00"))
         self.assertEqual(payslip.employer_contributions, Decimal("50.00"))
+        self.assertEqual(payslip.basic_salary + payslip.allowances + payslip.employer_contributions, Decimal("1050.00"))
+        self.assertEqual(
+            self.run.gross_amount,
+            Decimal("1050.00"),
+            f"gross={self.run.gross_amount} contribution_total={self.run.contribution_amount}",
+        )
         self.assertEqual(
             set(payslip.lines.values_list("component_code", flat=True)),
             {"BASIC", "DEDUCTION", "EMPLOYER_CONTRIBUTION"},
@@ -267,6 +274,70 @@ class PayrollParityFlowTests(TestCase):
         self.assertContains(payslip_response, "Net Pay")
         self.assertContains(payslip_response, "Salary Components")
         self.assertContains(payslip_response, "EMPLOYER_CONTRIBUTION")
+
+    def test_disbursement_selects_cash_journal_and_allows_optional_proof(self):
+        self._generate()
+        transition_payroll_run(self.run, "submit", self.actor)
+        transition_payroll_run(self.run, "approve", self.actor)
+        transition_payroll_run(self.run, "finalize", self.actor)
+        disbursement = prepare_disbursement(self.run, self.actor)
+        cash = self._account("1101", "Payroll Cash", Account.AccountType.ASSET)
+        cash_journal = AccountJournal.objects.create(
+            company=self.company,
+            code="PAYCASH",
+            name="Payroll Cash",
+            journal_type=AccountJournal.JournalType.CASH,
+            default_debit_account=self.salary_payable,
+            default_credit_account=cash,
+        )
+        line = disbursement.accounting_detail.liability_lines.order_by("pk").first()
+        response = self.client.post(
+            f"/app/payroll-disbursements/{disbursement.pk}/payment/",
+            {
+                "payment_method": "cash",
+                "journal_id": cash_journal.pk,
+                f"select_{line.pk}": "on",
+                f"line_{line.pk}": str(line.amount),
+            },
+        )
+        self.assertEqual(response.status_code, 302)
+        detail = disbursement.accounting_detail
+        detail.refresh_from_db()
+        self.assertEqual(detail.payment_method, "cash")
+        self.assertEqual(detail.journal_id, cash_journal.pk)
+        self.assertEqual(detail.proof_name, "")
+
+        completed = confirm_disbursement(
+            disbursement,
+            self.actor,
+            payment_reference="CASH-001",
+        )
+        self.assertEqual(completed.status, PayrollDisbursement.Status.COMPLETED)
+        payment_bridge = AccountingIntegrationEvent.objects.get(
+            source_model=completed.payment_event._meta.label_lower,
+            source_id=completed.payment_event.pk,
+            event_type=completed.payment_event.event_type,
+        )
+        self.assertEqual(payment_bridge.journal_entry.lines.get(account=cash).credit, line.amount)
+
+    def test_reversed_accrual_journal_blocks_payroll_disbursement(self):
+        self._generate()
+        transition_payroll_run(self.run, "submit", self.actor)
+        transition_payroll_run(self.run, "approve", self.actor)
+        event = PayrollAccountingEvent.objects.get(
+            payroll_run=self.run,
+            event_type=PayrollAccountingEvent.EventType.ACCRUAL,
+        )
+        bridge = AccountingIntegrationEvent.objects.get(
+            source_model=event._meta.label_lower,
+            source_id=event.pk,
+            event_type=event.event_type,
+        )
+        reverse_journal_entry(bridge.journal_entry, self.actor)
+        transition_payroll_run(self.run, "finalize", self.actor)
+
+        with self.assertRaisesMessage(ValidationError, "reversed or cancelled"):
+            prepare_disbursement(self.run, self.actor)
 
     def test_configuration_rejects_wrong_account_and_journal_roles(self):
         config = PayrollAccountingConfiguration.objects.get(company=self.company)

@@ -15,6 +15,8 @@ from .models import (
     InventoryPackageAllocation,
     InventoryPackageType,
     InventoryPicking,
+    InventoryPickingBatch,
+    InventoryProductBarcode,
     InventoryPickingLine,
     InventoryProofOfDelivery,
     InventoryReorderRule,
@@ -23,6 +25,8 @@ from .models import (
     InventoryReservation,
     InventoryRouteExecution,
     InventoryRouteStep,
+    InventoryScannerDevice,
+    InventoryScannerProfile,
     InventoryStockBalance,
     InventoryStockCount,
     InventoryStockCountLine,
@@ -30,6 +34,37 @@ from .models import (
     InventoryTransferLine,
     InventoryVendorReceipt,
 )
+
+
+class InventoryScannerProfileForm(StyledModelForm):
+    class Meta:
+        model = InventoryScannerProfile
+        fields = [
+            "company",
+            "warehouse",
+            "code",
+            "name",
+            "input_mode",
+            "default_quantity",
+            "auto_submit",
+            "allow_lot_scan",
+            "allow_manual_product",
+            "active",
+        ]
+
+
+class InventoryScannerDeviceForm(StyledModelForm):
+    class Meta:
+        model = InventoryScannerDevice
+        fields = [
+            "company",
+            "branch",
+            "warehouse",
+            "operator",
+            "code",
+            "name",
+            "active",
+        ]
 
 
 class InventoryLocationForm(StyledModelForm):
@@ -259,6 +294,54 @@ class InventoryPickingForm(StyledModelForm):
                 field.disabled = True
 
 
+class InventoryPickingBatchForm(StyledModelForm):
+    class Meta:
+        model = InventoryPickingBatch
+        fields = [
+            "company",
+            "branch",
+            "warehouse",
+            "reference",
+            "batch_type",
+            "responsible",
+            "pickings",
+        ]
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if self.instance.pk and self.instance.status != InventoryPickingBatch.Status.DRAFT:
+            for field in self.fields.values():
+                field.disabled = True
+        if self.instance.company_id:
+            self.fields["pickings"].queryset = InventoryPicking.objects.filter(
+                company_id=self.instance.company_id,
+                warehouse_id=self.instance.warehouse_id,
+                status__in={InventoryPicking.Status.PARTIAL, InventoryPicking.Status.READY},
+            ).order_by("reference", "pk")
+
+    def clean(self):
+        cleaned = super().clean()
+        company = cleaned.get("company")
+        warehouse = cleaned.get("warehouse")
+        pickings = cleaned.get("pickings") or ()
+        if company and warehouse and warehouse.company_id != company.pk:
+            self.add_error("warehouse", "Batch warehouse must belong to the selected company.")
+        for picking in pickings:
+            if company and picking.company_id != company.pk:
+                self.add_error("pickings", "Every Picking must belong to the Batch company.")
+            if warehouse and picking.warehouse_id != warehouse.pk:
+                self.add_error("pickings", "Every Picking must use the Batch warehouse.")
+            if picking.status not in {InventoryPicking.Status.PARTIAL, InventoryPicking.Status.READY}:
+                self.add_error("pickings", "Only Partially Available or Ready Pickings can be batched.")
+        return cleaned
+
+
+class InventoryProductBarcodeForm(StyledModelForm):
+    class Meta:
+        model = InventoryProductBarcode
+        fields = ["company", "product", "barcode", "unit", "quantity_factor", "active"]
+
+
 class InventoryPickingLineForm(StyledModelForm):
     reserved_quantity = forms.DecimalField(
         label="Reserved quantity",
@@ -459,6 +542,8 @@ class InventoryProofOfDeliveryForm(StyledModelForm):
         model = InventoryProofOfDelivery
         fields = [
             "picking",
+            "carrier_name",
+            "tracking_reference",
             "sender_name",
             "sender_signature",
             "sender_evidence_document",
@@ -518,6 +603,10 @@ class InventoryStockCountForm(StyledModelForm):
             "products",
             "include_zero_stock_product",
             "counted_qty_default",
+            "inv_gain_account",
+            "inv_loss_account",
+            "inv_revaluation_gain_account",
+            "inv_revaluation_loss_account",
             "notes",
         ]
 

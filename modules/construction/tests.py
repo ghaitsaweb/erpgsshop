@@ -77,8 +77,8 @@ class ConstructionParityTests(TestCase):
             labels[0],
             [
                 "All Projects", "Bill of Quantity", "Contracts", "Cost Sheet",
-                "Group of Product", "BoQ Template", "Project Account Settings", "OPBAL Import", "OPBAL Import List",
-                "S-Curve", "Project Gantt Chart",
+                "Group of Product", "BoQ Template", "Project Account Settings", "Unit Price Analysis", "OPBAL Import", "OPBAL Import List",
+                "S-Curve", "Daily Site Reports", "Project Gantt Chart",
             ],
         )
         self.assertEqual(labels[1:11], [
@@ -91,7 +91,7 @@ class ConstructionParityTests(TestCase):
             ["Quantity Surveys"],
             ["Progressive Claims"],
             ["Risk Register", "Issue Log"],
-            ["Employees", "Assets", "Resource Report"],
+            ["Employees", "Assets", "Labour Cost Rates", "Resource Report"],
         ])
         self.assertEqual(len(labels[11]), 12)
 

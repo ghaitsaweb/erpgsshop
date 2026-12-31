@@ -48,6 +48,11 @@ urlpatterns = [
         views.entity_attachment,
         name="entity_attachment",
     ),
+    path(
+        "app/construction/cost-sheet-attachments/<int:pk>/download/",
+        views.construction_cost_sheet_attachment_download,
+        name="construction_cost_sheet_attachment_download",
+    ),
     path("app/invoices/<int:pk>/add-payment/", views.invoice_add_payment, name="invoice_add_payment"),
     path("app/sales/merge/", views.sales_merge, name="sales_merge"),
     path("app/import/<slug:key>/", import_wizard_view, name="core_import_wizard"),

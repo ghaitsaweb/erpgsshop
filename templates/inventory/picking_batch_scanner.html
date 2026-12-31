@@ -1,0 +1,78 @@
+{% extends "base.html" %}
+{% block title %}Picking Batch Scanner · ERP GSSHOP{% endblock %}
+{% block page_title %}Picking Batch Scanner{% endblock %}
+{% block content %}
+<section class="panel inventory-mobile-workflow" style="max-width:1100px;margin:auto">
+  <div class="panel-head">
+    <div><p class="eyebrow">Warehouse execution · HMX-style multi-document scan</p><h2>{{ batch.get_batch_type_display }} · {{ batch.reference }}</h2></div>
+    <span class="status-pill">{{ batch.get_status_display }}</span>
+  </div>
+  <p>Each accepted scan is routed to the first eligible member Picking in reference order. Review the Accepted Scan Log, then Validate each member Picking from its document.</p>
+  {% if error %}<p class="form-error" role="alert">{{ error }}</p>{% endif %}
+  {% if batch.status == "confirmed" or batch.status == "ready" %}
+  <form method="post" class="stacked-form" data-picking-batch-scanner-form>
+    {% csrf_token %}
+    <label for="batch-barcode">Product or lot barcode</label>
+    <input type="hidden" name="client_request_id" value="" data-picking-batch-request-id>
+    <div style="display:grid;grid-template-columns:minmax(0,1fr) 110px auto;gap:.5rem;align-items:end">
+      <input id="batch-barcode" class="form-control" name="barcode" autofocus autocomplete="off" required data-picking-batch-barcode>
+      <input class="form-control" name="qty" value="1" type="number" min="0.001" step="0.001" aria-label="Quantity">
+      <button class="btn btn-primary" type="submit">Add scan</button>
+    </div>
+  </form>
+  {% else %}
+  <p class="notice">Batch scanning is available only while the Batch is Confirmed or Ready.</p>
+  {% endif %}
+  {% if result %}<p class="notice notice-success">Applied {{ result|length }} scan(s) across the Batch.</p>{% endif %}
+  <div class="table-wrap" style="margin-top:1rem">
+    <h3>Member Pickings</h3>
+    <table>
+      <thead><tr><th>Picking</th><th>Warehouse</th><th>Status</th><th>Scan</th></tr></thead>
+      <tbody>
+      {% for picking in pickings %}
+        <tr><td>{{ picking.reference }}</td><td>{{ picking.warehouse.name }}</td><td>{{ picking.get_status_display }}</td><td><a class="btn btn-secondary" href="{% url 'inventory_picking_scanner' picking.pk %}">Open</a></td></tr>
+      {% empty %}<tr><td colspan="4">No member Pickings.</td></tr>{% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <div class="table-wrap" style="margin-top:1rem">
+    <h3>Accepted Scan Review</h3>
+    <table>
+      <thead><tr><th>Picking</th><th>Product</th><th>Demand</th><th>Reserved</th><th>Accepted</th><th>Done</th><th>Review</th></tr></thead>
+      <tbody>
+      {% for line in lines %}
+        <tr><td>{{ line.picking.reference }}</td><td>{{ line.product.sku }}</td><td>{{ line.requested_quantity }}</td><td>{{ line.reserved_quantity }}</td><td>{{ line.scan_accepted_quantity }}</td><td>{{ line.done_quantity }}</td><td>{% if line.scan_has_mismatch %}<span class="form-error">Review mismatch</span>{% else %}OK{% endif %}</td></tr>
+      {% empty %}<tr><td colspan="7">No Picking lines.</td></tr>{% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% if scan_events %}
+  <div class="table-wrap" style="margin-top:1rem">
+    <h3>Accepted Scan Log</h3>
+    <table>
+      <thead><tr><th>Scanned</th><th>Picking</th><th>Product</th><th>Qty</th><th>Operator</th><th>Status</th><th>Action</th></tr></thead>
+      <tbody>
+      {% for event in scan_events %}
+        <tr>
+          <td>{{ event.scanned_at|date:"Y-m-d H:i:s" }}</td><td>{{ event.picking.reference }}</td><td>{{ event.product.sku }}</td><td>{{ event.quantity }}</td><td>{{ event.operator }}</td><td>{% if event.is_undone %}Undone{% else %}Accepted{% endif %}</td>
+          <td>{% if event.can_undo %}<form method="post" action="{% url 'inventory_picking_batch_scanner_undo' batch.pk event.pk %}">{% csrf_token %}<input type="hidden" name="undo_request_id" value="batch-undo-{{ event.pk }}"><input name="reason" maxlength="255" placeholder="Reason (optional)" aria-label="Undo reason"><button class="btn btn-secondary" type="submit">Undo</button></form>{% else %}—{% endif %}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+</section>
+{% endblock %}
+{% block extra_js %}
+<script>
+(() => {
+  const form = document.querySelector('[data-picking-batch-scanner-form]');
+  const requestId = document.querySelector('[data-picking-batch-request-id]');
+  if (!form || !requestId) return;
+  form.addEventListener('submit', () => {
+    if (!requestId.value) requestId.value = window.crypto?.randomUUID?.() || `batch-scan-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  });
+})();
+</script>
+{% endblock %}

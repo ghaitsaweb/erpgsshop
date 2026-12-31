@@ -1,0 +1,69 @@
+{% extends "base.html" %}
+{% block title %}{{ feature.title }} · ERP GSSHOP{% endblock %}
+{% block page_title %}{{ feature.title }}{% endblock %}
+{% block content %}
+  <section class="module-hero">
+    <div class="module-hero-main">
+      <span class="module-mark">{{ feature.title|slice:":1" }}</span>
+      <div>
+        <p class="eyebrow light">{{ app.name }} · {{ feature.group }}</p>
+        <h2>{{ feature.title }}</h2>
+        <p>{{ feature.description }} The figures below respect your role and company boundary.</p>
+      </div>
+      {% if export_url %}<a class="btn btn-secondary" href="{{ export_url }}">Export XLSX</a>{% endif %}
+    </div>
+  </section>
+
+  {% if analytics.site_report %}
+    <section class="panel accounting-report-filters">
+      <form method="get" class="accounting-filter-grid">
+        <label><span>From</span><input type="date" name="date_from" value="{{ analytics.date_from|date:'Y-m-d' }}"></label>
+        <label><span>To</span><input type="date" name="date_to" value="{{ analytics.date_to|date:'Y-m-d' }}"></label>
+        <label>
+          <span>Project</span>
+          <select name="project">
+            <option value="">All projects</option>
+            {% for row in analytics.site_report.projects %}<option value="{{ row.id }}" {% if request.GET.project == row.id|stringformat:'s' %}selected{% endif %}>{{ row.code }} · {{ row.name }}</option>{% endfor %}
+          </select>
+        </label>
+        <label><span>Customer ID</span><input type="number" name="customer" value="{{ request.GET.customer }}" min="1"></label>
+        <div class="accounting-filter-actions"><button class="btn btn-primary" type="submit">Apply</button></div>
+      </form>
+    </section>
+  {% endif %}
+
+  <section class="metric-grid">
+    {% for metric in analytics.metrics %}
+      <article class="metric-card {{ metric.tone }}"><span class="metric-dot"></span><p>{{ metric.label }}</p><strong>{{ metric.value }}</strong><small>{{ metric.detail }}</small></article>
+    {% endfor %}
+  </section>
+
+  {% if analytics.curve %}
+    <section class="panel">
+      <div class="panel-head"><div><p class="eyebrow">{{ analytics.curve.project.code }} · {{ analytics.curve.project.name }}</p><h2>Planned vs Actual S-Curve</h2></div></div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Date</th><th class="align-right">Planned %</th><th class="align-right">Actual %</th></tr></thead>
+          <tbody>{% for row in analytics.curve.rows %}<tr><td>{{ row.date|date:'d M Y' }}</td><td class="align-right">{{ row.planned|floatformat:2 }}%</td><td class="align-right">{{ row.actual|floatformat:2 }}%</td></tr>{% empty %}<tr><td colspan="3" class="empty">No BOQ/job-order progress data is available for this project.</td></tr>{% endfor %}</tbody>
+        </table>
+      </div>
+    </section>
+  {% endif %}
+
+  {% if analytics.site_report %}
+    <section class="panel">
+      <div class="panel-head"><h2>Daily Site Project Roll-up</h2></div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Project</th><th>Customer</th><th>Activity Days</th><th>Labour Hours</th><th>P&amp;M Hours</th><th>Material Lines</th><th>Open Issues</th></tr></thead>
+          <tbody>{% for row in analytics.site_report.projects %}<tr><td>{{ row.code }} · {{ row.name }}</td><td>{{ row.customer__name }}</td><td>{{ row.activity_days }}</td><td>{{ row.labour_hours|floatformat:2 }}</td><td>{{ row.pm_hours|floatformat:2 }}</td><td>{{ row.material_lines }}</td><td>{{ row.open_issues }}</td></tr>{% empty %}<tr><td colspan="7" class="empty">No site activity in the selected range.</td></tr>{% endfor %}</tbody>
+        </table>
+      </div>
+    </section>
+  {% else %}
+    <div class="dashboard-grid">
+      <section class="panel"><div class="panel-head"><h2>{{ analytics.breakdown_title }}</h2></div><div class="table-wrap"><table><thead><tr><th>Category</th><th class="align-right">Total</th></tr></thead><tbody>{% for row in analytics.breakdown %}<tr><td>{{ row.label|title }}</td><td class="align-right"><strong>{{ row.total }}</strong></td></tr>{% empty %}<tr><td colspan="2" class="empty">No data in your access scope.</td></tr>{% endfor %}</tbody></table></div></section>
+      <aside class="panel"><div class="panel-head"><h2>{{ analytics.recent_title }}</h2></div><div class="attention-list">{% for item in analytics.recent %}<div class="attention-item"><span><strong>{{ item }}</strong><small>{{ item.updated_at|date:'d M Y H:i' }}</small></span>{% if item.status %}<span class="status status-{{ item.status }}">{{ item.get_status_display }}</span>{% endif %}</div>{% empty %}<p class="empty">No records in your access scope.</p>{% endfor %}</div></aside>
+    </div>
+  {% endif %}
+{% endblock %}

@@ -289,6 +289,10 @@ class POSPromotion(TimeStampedModel):
     birthday_promotion = models.BooleanField(default=False)
     registered_member_required = models.BooleanField(default=False)
     tebus_murah = models.BooleanField(default=False)
+    priority = models.PositiveIntegerField(default=10)
+    stackable = models.BooleanField(default=False)
+    usage_limit = models.PositiveIntegerField(blank=True, null=True)
+    usage_limit_per_customer = models.PositiveIntegerField(blank=True, null=True)
     profiles = models.ManyToManyField(POSProfile, blank=True, related_name="promotions")
     active = models.BooleanField(default=True)
 
@@ -312,6 +316,7 @@ class POSPromotionCriterion(TimeStampedModel):
     criterion_type = models.CharField(max_length=24, choices=(("minimum_amount", "Minimum Amount"), ("minimum_quantity", "Minimum Quantity"), ("product", "Product"), ("pos_category", "POS Category"), ("payment_method", "Payment Method")), default="minimum_amount")
     product = models.ForeignKey(Product, on_delete=models.PROTECT, blank=True, null=True, related_name="pos_promotion_criteria")
     pos_category = models.ForeignKey(POSProductCategory, on_delete=models.PROTECT, blank=True, null=True, related_name="promotion_criteria")
+    payment_method = models.ForeignKey("POSPaymentMethod", on_delete=models.PROTECT, blank=True, null=True, related_name="promotion_criteria")
     threshold = models.DecimalField(**MONEY)
     notes = models.CharField(max_length=240, blank=True)
 
@@ -906,6 +911,7 @@ class LoyaltyProgram(TimeStampedModel):
     name = models.CharField(max_length=160)
     point_currency_rate = models.DecimalField(max_digits=18, decimal_places=6, default=1)
     minimum_redemption = models.DecimalField(**MONEY)
+    point_expiry_days = models.PositiveIntegerField(default=0, help_text="0 means loyalty points never expire.")
     valid_from = models.DateField(blank=True, null=True)
     valid_until = models.DateField(blank=True, null=True)
     active = models.BooleanField(default=True)
@@ -957,6 +963,7 @@ class LoyaltyTransaction(TimeStampedModel):
     balance_after = models.DecimalField(**MONEY)
     reference = models.CharField(max_length=120, blank=True)
     transaction_at = models.DateTimeField(default=timezone.now)
+    expires_at = models.DateTimeField(blank=True, null=True)
     notes = models.TextField(blank=True)
 
     class Meta:
@@ -1442,6 +1449,33 @@ class POSFNBSyncCommand(TimeStampedModel):
         return self.command_id
 
 
+class POSOmnichannelProductMapping(TimeStampedModel):
+    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="pos_omnichannel_product_mappings")
+    profile = models.ForeignKey(POSProfile, on_delete=models.PROTECT, related_name="omnichannel_product_mappings")
+    provider = models.CharField(max_length=40)
+    external_product_id = models.CharField(max_length=160)
+    product = models.ForeignKey(Product, on_delete=models.PROTECT, related_name="pos_omnichannel_mappings")
+    active = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ["provider", "external_product_id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["profile", "provider", "external_product_id"],
+                name="unique_pos_omnichannel_product_mapping",
+            )
+        ]
+
+    def clean(self):
+        if self.profile_id and self.company_id and self.profile.company_id != self.company_id:
+            raise ValidationError({"profile": "Profile must belong to the selected company."})
+        if self.product_id and self.company_id and self.product.company_id != self.company_id:
+            raise ValidationError({"product": "Product must belong to the selected company."})
+
+    def __str__(self):
+        return f"{self.provider}:{self.external_product_id} · {self.product}"
+
+
 class CardPayment(TimeStampedModel):
     company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="pos_card_payments")
     name = models.CharField(max_length=120)
@@ -1548,6 +1582,7 @@ class POSOutletOrder(TimeStampedModel):
     class Status(models.TextChoices):
         DRAFT = "draft", "Draft"
         SUBMITTED = "submitted", "Submitted"
+        APPROVED = "approved", "Approved"
         PREPARING = "preparing", "Preparing"
         DISPATCHED = "dispatched", "Dispatched"
         RECEIVED = "received", "Received"
@@ -1560,6 +1595,10 @@ class POSOutletOrder(TimeStampedModel):
     order_date = models.DateField(default=timezone.localdate)
     requested_delivery_date = models.DateField(blank=True, null=True)
     status = models.CharField(max_length=16, choices=Status.choices, default=Status.DRAFT)
+    requires_approval = models.BooleanField(default=False)
+    approved_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, blank=True, null=True, related_name="approved_pos_outlet_orders")
+    approved_at = models.DateTimeField(blank=True, null=True)
+    approval_note = models.TextField(blank=True)
     notes = models.TextField(blank=True)
 
     class Meta:

@@ -6,6 +6,9 @@ from .models import (
     InventoryLotSerial,
     InventoryCostLayer,
     InventoryCostLayerConsumption,
+    InventoryStockFinanceLedger,
+    InventoryShipmentChain,
+    InventoryShipmentChainLine,
     InventoryLandedCost,
     InventoryLandedCostAllocation,
     InventoryLandedCostLine,
@@ -17,6 +20,8 @@ from .models import (
     InventoryPackageType,
     InventoryPicking,
     InventoryPickingLine,
+    InventoryPickingScanMove,
+    InventoryPickingValidationJob,
     InventoryProofOfDelivery,
     InventoryReorderRule,
     InventoryReplenishmentSnapshot,
@@ -25,6 +30,7 @@ from .models import (
     InventoryRouteRule,
     InventoryRouteExecution,
     InventoryRouteStep,
+    InventoryScannerDevice,
     InventoryStockBalance,
     InventoryStockCount,
     InventoryStockCountLine,
@@ -48,6 +54,8 @@ admin.site.register(InventoryPackageAllocation)
 admin.site.register(InventoryPackageMovementHistory)
 admin.site.register(InventoryPicking)
 admin.site.register(InventoryPickingLine)
+admin.site.register(InventoryPickingScanMove)
+admin.site.register(InventoryPickingValidationJob)
 admin.site.register(InventoryProofOfDelivery)
 admin.site.register(InventoryStockBalance)
 admin.site.register(InventoryBalanceEvent)
@@ -63,10 +71,14 @@ admin.site.register(InventoryTransferLine)
 admin.site.register(InventoryValuationSnapshot)
 admin.site.register(InventoryCostLayer)
 admin.site.register(InventoryCostLayerConsumption)
+admin.site.register(InventoryStockFinanceLedger)
 admin.site.register(InventoryLandedCost)
 admin.site.register(InventoryLandedCostLine)
 admin.site.register(InventoryLandedCostAllocation)
 admin.site.register(InventoryValuationReconciliation)
 admin.site.register(InventoryRouteExecution)
 admin.site.register(InventoryRouteStep)
+admin.site.register(InventoryScannerDevice)
+admin.site.register(InventoryShipmentChain)
+admin.site.register(InventoryShipmentChainLine)
 admin.site.register(InventoryVendorReceipt)

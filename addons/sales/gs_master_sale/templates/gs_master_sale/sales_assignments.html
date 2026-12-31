@@ -1,0 +1,7 @@
+{% extends "base.html" %}
+{% block title %}Sales Team · {{ order.number }} · ERP GSSHOP{% endblock %}
+{% block page_title %}Sales Team · {{ order.number }}{% endblock %}
+{% block content %}
+  <section class="document-paper"><h2>Salesperson Assignments</h2><p>{{ order.customer }} · {{ order.total }}</p><form method="post">{% csrf_token %}{{ form.as_p }}<button class="btn btn-primary" type="submit">Add Salesperson</button></form></section>
+  <section class="table-card"><table class="data-table"><thead><tr><th>Salesperson</th><th>Role</th><th>Weightage</th><th></th></tr></thead><tbody>{% for row in assignments %}<tr><td>{{ row.salesperson }}</td><td>{{ row.role }}</td><td>{{ row.weightage }}%</td><td><form method="post" action="{% url 'gs_sales_assignment_delete' order.pk row.pk %}">{% csrf_token %}<button class="btn btn-secondary" type="submit">Remove</button></form></td></tr>{% empty %}<tr><td colspan="4">No salesperson assignment yet.</td></tr>{% endfor %}</tbody></table></section>
+{% endblock %}

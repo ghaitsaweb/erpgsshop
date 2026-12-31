@@ -1,0 +1,15 @@
+{
+  "slug": "gs-assets-control",
+  "name": "GS Asset Control",
+  "category": "Projects & Assets",
+  "summary": "Asset movement, usage, verification, custody request, and return workflows.",
+  "icon": "CTL",
+  "version": "1.0.0",
+  "status": "stable",
+  "enabled": true,
+  "sequence": 25,
+  "dependencies": ["gs-assets", "assets", "hr"],
+  "django_app": "addons.assets.gs_asset_control.apps.GSAssetControlConfig",
+  "urlconf": "addons.assets.gs_asset_control.urls",
+  "route": "/apps/assets/control/"
+}

@@ -3,10 +3,18 @@ from django.contrib import admin
 from .models import (
     AIDigestCategory,
     AIDigestRecord,
+    AIDigestRun,
     AIDigestRule,
     AIDigestRuleSource,
     AIDigestRuleSourceAction,
     AIHashyInteractionSignalOutbox,
+    AIBaileysConversation,
+    AIBaileysMessage,
+    AIBaileysPartner,
+    AIBaileysSalesDigest,
+    AIBaileysSalesPerson,
+    AIBaileysTranscriptOutbox,
+    AIBaileysWhatsAppQRWizard,
     AIKnowledgeChunk,
     AIKnowledgeBusinessFlow,
     AIKnowledgeBusinessFlowGenerationJob,
@@ -15,6 +23,7 @@ from .models import (
     AIKnowledgeDocument,
     AIWorkEpisode,
     AIWorkEpisodeEvent,
+    AIWorkEpisodeInteractionSignal,
     AIWorkProfileRefreshRun,
     AIWorkProfileRefreshSetting,
     AIWorkProfileSignal,
@@ -61,6 +70,58 @@ admin.site.register(AssistantAttachment)
 admin.site.register(AssistantAuditEvent)
 
 
+@admin.register(AIBaileysPartner)
+class AIBaileysPartnerAdmin(admin.ModelAdmin):
+    list_display = ("contact", "mobile_number_normalized", "updated_at")
+    search_fields = ("contact__name", "contact__code", "contact__phone", "mobile_number_normalized")
+
+
+@admin.register(AIBaileysSalesPerson)
+class AIBaileysSalesPersonAdmin(admin.ModelAdmin):
+    list_display = ("name", "company", "owner_user", "wa_session_id", "status", "active")
+    list_filter = ("company", "status", "active")
+    search_fields = ("name", "wa_session_id", "phone_number", "owner_user__username")
+
+
+@admin.register(AIBaileysConversation)
+class AIBaileysConversationAdmin(admin.ModelAdmin):
+    list_display = ("name", "company", "sales_person", "customer", "customer_validation_status", "digest_status", "last_message_at")
+    list_filter = ("company", "customer_validation_status", "digest_status")
+    search_fields = ("name", "chat_ref", "chat_phone_number", "normalized_chat_phone_number", "customer__name")
+    readonly_fields = tuple(field.name for field in AIBaileysConversation._meta.fields)
+
+
+@admin.register(AIBaileysMessage)
+class AIBaileysMessageAdmin(admin.ModelAdmin):
+    list_display = ("conversation", "direction", "message_type", "provider_message_id", "message_timestamp")
+    list_filter = ("direction", "message_type")
+    search_fields = ("text", "provider_message_id", "idempotency_key", "conversation__chat_ref")
+    readonly_fields = tuple(field.name for field in AIBaileysMessage._meta.fields)
+
+
+@admin.register(AIBaileysSalesDigest)
+class AIBaileysSalesDigestAdmin(admin.ModelAdmin):
+    list_display = ("conversation", "customer", "status", "next_action", "confidence_score", "created_at")
+    list_filter = ("status", "company")
+    search_fields = ("summary", "customer_intent", "next_action", "conversation__chat_ref")
+    readonly_fields = tuple(field.name for field in AIBaileysSalesDigest._meta.fields)
+
+
+@admin.register(AIBaileysTranscriptOutbox)
+class AIBaileysTranscriptOutboxAdmin(admin.ModelAdmin):
+    list_display = ("projection_key", "conversation", "state", "attempts", "next_attempt_at", "processed_at")
+    list_filter = ("state",)
+    search_fields = ("projection_key", "error")
+    readonly_fields = tuple(field.name for field in AIBaileysTranscriptOutbox._meta.fields)
+
+
+@admin.register(AIBaileysWhatsAppQRWizard)
+class AIBaileysWhatsAppQRWizardAdmin(admin.ModelAdmin):
+    list_display = ("sales_person", "user", "login_status", "login_success", "created_at", "closed_at")
+    list_filter = ("login_status", "login_success")
+    readonly_fields = tuple(field.name for field in AIBaileysWhatsAppQRWizard._meta.fields)
+
+
 @admin.register(AIKnowledgeBusinessFlow)
 class AIKnowledgeBusinessFlowAdmin(admin.ModelAdmin):
     list_display = ("name", "company", "status", "updated_at")
@@ -100,7 +161,7 @@ class AIWorkEpisodeAdmin(admin.ModelAdmin):
         return False
 
 
-@admin.register(AIWorkEpisodeEvent, AIWorkSignalOutbox, AIHashyInteractionSignalOutbox)
+@admin.register(AIWorkEpisodeEvent, AIWorkEpisodeInteractionSignal, AIWorkSignalOutbox, AIHashyInteractionSignalOutbox)
 class AIWorkAuditAdmin(admin.ModelAdmin):
     def get_readonly_fields(self, request, obj=None):
         return tuple(field.name for field in self.model._meta.fields)
@@ -177,6 +238,14 @@ class AIDigestRecordAdmin(admin.ModelAdmin):
 
     def has_delete_permission(self, request, obj=None):
         return False
+
+
+@admin.register(AIDigestRun)
+class AIDigestRunAdmin(admin.ModelAdmin):
+    list_display = ("run_key", "rule_key", "trigger_type", "status", "result_count", "started_at", "finished_at")
+    list_filter = ("status", "trigger_type", "owner_module")
+    search_fields = ("run_key", "rule_key", "detector_key", "idempotency_key")
+    readonly_fields = tuple(field.name for field in AIDigestRun._meta.fields)
 
 
 @admin.register(AIKnowledgeDocument)

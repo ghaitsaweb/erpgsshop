@@ -329,11 +329,13 @@ class PayrollConfigurationParityTests(TestCase):
             date_end=date(2026, 2, 28),
             status=PayrollPeriodLine.Status.OPEN,
         )
-        cls.standard_type = SalaryPayslipType.objects.create(code="STANDARD", name="Standard")
-        cls.flexible_type = SalaryPayslipType.objects.create(
+        cls.standard_type, _ = SalaryPayslipType.objects.get_or_create(
+            code="STANDARD",
+            defaults={"name": "Standard"},
+        )
+        cls.flexible_type, _ = SalaryPayslipType.objects.get_or_create(
             code="FLEXIBLE",
-            name="Flexible Payslip",
-            is_flexible=True,
+            defaults={"name": "Flexible Payslip", "is_flexible": True},
         )
         cls.tag = EmployeeCategory.objects.create(company=cls.company, code="OPS", name="Operations")
         cls.other_tag = EmployeeCategory.objects.create(

@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% load static %}
+{% block title %}Asset Dashboard · ERP GSSHOP{% endblock %}
+{% block page_title %}Asset Dashboard{% endblock %}
+{% block extra_css %}<link rel="stylesheet" href="{% static 'gs_assets/asset.css' %}">{% endblock %}
+{% block content %}
+<section class="gs-asset-page">
+  <header class="gs-asset-page__header">
+    <div><span class="gs-asset-eyebrow">GS Assets · Register intelligence</span><h1>Asset control center</h1><p>Live inventory, custody, location, and identity coverage for the active organization scope.</p></div>
+    <div class="gs-asset-actions"><a class="gs-asset-button primary" href="{{ report_links.barcodes }}">Print barcodes</a><a class="gs-asset-button" href="{{ report_links.mobile }}">Open mobile shell</a></div>
+  </header>
+  <div class="gs-asset-metrics">
+    {% for label,value,detail in metrics %}<article><span>{{ label }}</span><strong>{{ value }}</strong><small>{{ detail }}</small></article>{% endfor %}
+  </div>
+  <div class="gs-asset-grid">
+    <article class="gs-asset-panel"><div class="gs-asset-panel__heading"><h2>Lifecycle by state</h2><a href="{{ report_links.assets }}">Open register</a></div><table><thead><tr><th>State</th><th>Total</th></tr></thead><tbody>{% for row in state_rows %}<tr><td><span class="gs-asset-pill state-{{ row.value }}">{{ row.label }}</span></td><td>{{ row.total }}</td></tr>{% empty %}<tr><td colspan="2">No assets in scope.</td></tr>{% endfor %}</tbody></table></article>
+    <article class="gs-asset-panel"><h2>Assets by facility area</h2><table><thead><tr><th>Area</th><th>Total</th></tr></thead><tbody>{% for row in facility_rows %}<tr><td>{% if row.facility_area__code %}{{ row.facility_area__code }} · {% endif %}{{ row.facility_area__name|default:'Unassigned' }}</td><td>{{ row.total }}</td></tr>{% empty %}<tr><td colspan="2">No facility distribution.</td></tr>{% endfor %}</tbody></table></article>
+    <article class="gs-asset-panel gs-asset-panel--wide"><div class="gs-asset-panel__heading"><h2>Recently updated assets</h2><a href="{{ report_links.control }}">Control reports</a></div><table><thead><tr><th>Code</th><th>Asset</th><th>Category</th><th>Area</th><th>State</th><th>Custody</th></tr></thead><tbody>{% for asset in recent_assets %}<tr><td><a href="{% url 'entity_edit' 'assets' asset.pk %}">{{ asset.code }}</a></td><td>{{ asset.name }}</td><td>{{ asset.asset_category.name|default:'—' }}</td><td>{{ asset.facility_area.name|default:'—' }}</td><td>{{ asset.get_state_display }}</td><td>{% if asset.held_by %}{{ asset.held_by.name }}{% elif asset.pic %}{{ asset.pic.name }}{% else %}Unassigned{% endif %}</td></tr>{% empty %}<tr><td colspan="6">No assets in scope.</td></tr>{% endfor %}</tbody></table></article>
+  </div>
+</section>
+{% endblock %}

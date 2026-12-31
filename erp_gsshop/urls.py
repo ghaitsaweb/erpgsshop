@@ -24,6 +24,7 @@ urlpatterns = [
     path("accounting/tax/", include("modules.finance.tax_urls")),
     path("", include("modules.apphub.urls")),
     path("", include("modules.hr.urls")),
+    path("", include("modules.pos.urls")),
     path("", include("core.urls")),
     path("", include("modules.purchase.urls")),
     path("", include("modules.inventory.urls")),

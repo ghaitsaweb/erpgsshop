@@ -23,6 +23,7 @@ INSTALLED_APPS = [
     "django.contrib.sessions",
     "django.contrib.messages",
     "django.contrib.staticfiles",
+    "channels",
     "core.apps.CoreConfig",
     "modules.sales.apps.SalesConfig",
     "modules.organization.apps.OrganizationConfig",
@@ -40,6 +41,16 @@ INSTALLED_APPS = [
     "modules.localization.apps.LocalizationConfig",
     "modules.database_manager.apps.DatabaseManagerConfig",
 ] + discover_django_apps()
+
+# Manufacturing owns the gsshop_operations migration history while retaining
+# the historical app label and table names for existing databases.
+MIGRATION_MODULES = {
+    "gsshop_operations": "addons.manufacturing.gs_manuf.migrations",
+    # The add-on owns the implementation, but its models deliberately retain
+    # the historical gsshop_operations app label. Do not load the same
+    # migration package a second time under the physical add-on label.
+    "gs_manuf": None,
+}
 
 MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware",
@@ -75,6 +86,7 @@ TEMPLATES = [
 ]
 
 WSGI_APPLICATION = "erp_gsshop.wsgi.application"
+ASGI_APPLICATION = "erp_gsshop.asgi.application"
 
 DATABASES = {
     "default": {
@@ -147,6 +159,12 @@ DEFAULT_FROM_EMAIL = os.getenv(
 
 CELERY_BROKER_URL = os.getenv("CELERY_BROKER_URL", "redis://redis:6379/0")
 CELERY_RESULT_BACKEND = os.getenv("CELERY_RESULT_BACKEND", "redis://redis:6379/1")
+CHANNEL_LAYERS = {
+    "default": {
+        "BACKEND": "channels_redis.core.RedisChannelLayer",
+        "CONFIG": {"hosts": [os.getenv("CHANNEL_REDIS_URL", "redis://redis:6379/2")]},
+    }
+}
 CELERY_TASK_TRACK_STARTED = True
 CELERY_TASK_TIME_LIMIT = 1800
 CELERY_BEAT_SCHEDULE = {
@@ -173,6 +191,18 @@ CELERY_BEAT_SCHEDULE = {
     "ai-coworker-expire-tool-approvals": {
         "task": "ai_coworker.expire_due_tool_approvals",
         "schedule": 60.0,
+    },
+    "ai-baileys-transcript-projection": {
+        "task": "erpshop_ai_assistant.project_baileys_transcripts",
+        "schedule": 30.0,
+    },
+    "ai-baileys-digest-queue": {
+        "task": "erpshop_ai_assistant.queue_baileys_digests",
+        "schedule": 300.0,
+    },
+    "ai-baileys-digest-worker": {
+        "task": "erpshop_ai_assistant.process_baileys_digests",
+        "schedule": 300.0,
     },
     "approval-workflow-runtime": {
         "task": "approval_workflow.scan_due_runtime",

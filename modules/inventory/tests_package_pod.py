@@ -256,6 +256,7 @@ class InventoryPackageAndPODTests(TestCase):
             requested_quantity=Decimal("1"),
         )
         confirm_inventory_picking(picking, self.user)
+        check_inventory_picking_availability(picking, self.user)
         pod.refresh_from_db()
         pod.sender_name = "Warehouse Sender"
         pod.sender_signature = SimpleUploadedFile("sender.png", PNG_1X1, content_type="image/png")
@@ -269,7 +270,6 @@ class InventoryPackageAndPODTests(TestCase):
         with self.assertRaises(ValidationError):
             pod.save()
 
-        check_inventory_picking_availability(picking, self.user)
         set_inventory_picking_done_quantities(picking, self.user)
         validate_inventory_picking(picking, self.user)
         pod.refresh_from_db()

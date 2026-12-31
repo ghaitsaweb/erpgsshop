@@ -99,6 +99,8 @@ def purchase_tender_action_available(tender, action_key):
 
 
 def purchase_tender_action_audit(tender, action, actor, previous_status):
+    if getattr(tender, "_tender_audit_logged", False):
+        return
     details = dict(getattr(tender, "_tender_audit_details", {}))
     details.update(
         {
@@ -114,6 +116,7 @@ def purchase_tender_action_audit(tender, action, actor, previous_status):
         actor=actor,
         details=details,
     )
+    tender._tender_audit_logged = True
 
 
 def purchase_tender_completion_tab_visible(tender, actor):
@@ -135,6 +138,19 @@ def purchase_tender_scoring_tab_visible(tender, actor):
 
 
 def register_purchase_document_extensions():
+    register_document_action(
+        "goods-receipts",
+        "prepare-transfer",
+        {
+            "label": "Prepare Inventory Transfer",
+            "from": ["received"],
+            "to": "received",
+            "href_builder": lambda receipt: reverse(
+                "purchase_receipt_prepare_inventory_transfer",
+                kwargs={"pk": receipt.pk},
+            ),
+        },
+    )
     register_document_option(
         "purchases",
         "header_form",

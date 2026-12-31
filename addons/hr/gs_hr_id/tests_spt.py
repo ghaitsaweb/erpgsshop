@@ -58,6 +58,8 @@ class IndonesiaSPTGenerationTests(TestCase):
             username="spt-regular",
             password="safe-test-password",
         )
+        seeded_spt_type = TaxSPTType.objects.create(name="1721 A1")
+        TaxSPTCategory.objects.create(spt_type=seeded_spt_type, name=LABEL_GAJI)
         cls.spt_type = TaxSPTType.objects.get(code=SPT_TYPE_A1_CODE)
         cls.spt_category = TaxSPTCategory.objects.get(
             spt_type=cls.spt_type,

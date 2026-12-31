@@ -203,6 +203,14 @@ def register_hr_recruitment_workspace():
                 {"label": "Scorecard Templates", "entity": "recruitment-scorecard-templates", "required_groups": ATTENDANCE_CONFIGURATION_GROUPS},
                 {"label": "Scorecard Criteria", "entity": "recruitment-scorecard-criteria", "required_groups": ATTENDANCE_CONFIGURATION_GROUPS},
                 {"label": "Offering Letter Templates", "entity": "recruitment-offer-letter-templates", "required_groups": ATTENDANCE_CONFIGURATION_GROUPS},
+                {"label": "Recruitment Pipelines", "entity": "recruitment-pipelines", "required_groups": ATTENDANCE_CONFIGURATION_GROUPS},
+                {"label": "Recruitment Stages", "entity": "recruitment-stages", "required_groups": ATTENDANCE_CONFIGURATION_GROUPS},
+                {"label": "Stage Assessments", "entity": "recruitment-stage-assessments", "required_groups": ATTENDANCE_CONFIGURATION_GROUPS},
+                {"label": "Stage History", "entity": "recruitment-stage-history", "required_groups": ATTENDANCE_CONFIGURATION_GROUPS},
+                {"label": "Application Assessments", "entity": "recruitment-application-assessments", "required_groups": ATTENDANCE_CONFIGURATION_GROUPS},
+                {"label": "Interview History", "entity": "recruitment-interview-history", "required_groups": ATTENDANCE_CONFIGURATION_GROUPS},
+                {"label": "Interview Notifications", "entity": "recruitment-interview-notifications", "required_groups": ATTENDANCE_CONFIGURATION_GROUPS},
+                {"label": "Offer Letter Audits", "entity": "recruitment-offer-letter-audits", "required_groups": ATTENDANCE_CONFIGURATION_GROUPS},
             ]},
         ],
         replace=True,
@@ -239,7 +247,7 @@ def register_hr_recruitment_workspace():
 def register_hr_leave_workspace():
     register_workspace_group(
         "hr",
-        group_label="Leave",
+        group_label="Leave Management",
         group_icon="L",
         items=LEAVE_MENU_ITEMS,
         replace=True,

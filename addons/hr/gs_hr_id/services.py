@@ -514,7 +514,7 @@ def apply_indonesia_tax(run, employee_ids, results):
                 trace=trace,
             ))
 
-        gross = sum(
+        earnings = sum(
             (row["amount"] for row in result["components"] if row["line_group"] == PayslipLine.LineGroup.EARNING),
             ZERO,
         )
@@ -529,12 +529,14 @@ def apply_indonesia_tax(run, employee_ids, results):
             for row in result["components"]
             if row["line_group"] == PayslipLine.LineGroup.CONTRIBUTION or row["is_employer_borne"]
         ), ZERO)
-        net = gross - deductions
+        gross = earnings + contributions
+        net = earnings - deductions
         for row in result["components"]:
             if row["line_group"] == PayslipLine.LineGroup.TAKE_HOME_PAY:
                 row["amount"] = money(net)
         result.update({
             "components": sorted(result["components"], key=lambda row: (row["sequence"], row["component_code"])),
+            "earnings": money(earnings),
             "gross": money(gross),
             "deductions": money(deductions),
             "contributions": money(contributions),
@@ -655,7 +657,7 @@ def _recompute_payslip_and_run_totals(run, payslip_ids, *, update_run_totals=Tru
     line_rows = PayslipLine.objects.filter(payslip_id__in=payslip_ids).order_by().values(
         "payslip_id",
     ).annotate(
-        gross=Sum("amount", filter=Q(line_group=PayslipLine.LineGroup.EARNING)),
+        earnings=Sum("amount", filter=Q(line_group=PayslipLine.LineGroup.EARNING)),
         deductions=Sum(
             "amount",
             filter=Q(line_group__in={PayslipLine.LineGroup.DEDUCTION, PayslipLine.LineGroup.TAX})
@@ -681,14 +683,15 @@ def _recompute_payslip_and_run_totals(run, payslip_ids, *, update_run_totals=Tru
     now = timezone.now()
     for payslip in payslips:
         values = totals_by_payslip.get(payslip.pk, {})
-        gross = values.get("gross") or ZERO
+        earnings = values.get("earnings") or ZERO
         deductions = values.get("deductions") or ZERO
         contributions = values.get("contributions") or ZERO
+        gross = earnings + contributions
         payslip.basic_salary = basic_by_payslip.get(payslip.pk, ZERO)
-        payslip.allowances = gross - payslip.basic_salary
+        payslip.allowances = earnings - payslip.basic_salary
         payslip.deductions = deductions
         payslip.employer_contributions = contributions
-        payslip.net_salary = gross - deductions
+        payslip.net_salary = earnings - deductions
         payslip.updated_at = now
     if payslips:
         Payslip.objects.bulk_update(
@@ -707,7 +710,11 @@ def _recompute_run_totals(run):
         contributions=Sum("employer_contributions"),
         net=Sum("net_salary"),
     )
-    run.gross_amount = (aggregates["basic"] or ZERO) + (aggregates["allowances"] or ZERO)
+    run.gross_amount = (
+        (aggregates["basic"] or ZERO)
+        + (aggregates["allowances"] or ZERO)
+        + (aggregates["contributions"] or ZERO)
+    )
     run.deduction_amount = aggregates["deductions"] or ZERO
     run.contribution_amount = aggregates["contributions"] or ZERO
     run.net_amount = aggregates["net"] or ZERO

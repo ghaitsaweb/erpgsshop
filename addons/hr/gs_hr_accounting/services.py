@@ -6,7 +6,7 @@ from django.db import transaction
 from django.db.models import F, Sum
 from django.utils import timezone
 
-from modules.finance.models import Account, AccountingIntegrationEvent
+from modules.finance.models import Account, AccountingIntegrationEvent, JournalEntry
 from modules.finance.services import post_integration_event
 from modules.hr.models import (
     PayrollAccountingEvent,
@@ -16,7 +16,13 @@ from modules.hr.models import (
     PayslipLine,
     SalaryComponent,
 )
-from modules.hr.payroll_runs import _authorized_run, payroll_run_dates
+from modules.hr.payroll_runs import (
+    _authorized_payroll_payment,
+    _authorized_run,
+    payroll_run_dates,
+)
+from modules.organization.context import get_current_context
+from modules.organization.record_scope import default_branch_for_company
 
 from .models import (
     PayrollAccountingConfiguration,
@@ -48,6 +54,49 @@ def _default_role(row, component):
     if component and component.component_type == SalaryComponent.ComponentType.DEDUCTION:
         return PayrollComponentAccounting.PayableRole.OTHER
     return PayrollComponentAccounting.PayableRole.OTHER
+
+
+def _required_payroll_branch(company_id):
+    branch = default_branch_for_company(company_id, get_current_context())
+    if branch is None or branch.company_id != company_id:
+        raise ValidationError("A branch is required for payroll accounting.")
+    return branch
+
+
+def _default_payment_reference(disbursement):
+    run_name = str(disbursement.payroll_run)
+    roles = list(
+        PayrollLiability.objects.filter(
+            payroll_run=disbursement.payroll_run,
+        ).values_list("payable_role", flat=True)
+    )
+    labels = []
+    for role in roles:
+        label = "Employee Salary" if role == PayrollComponentAccounting.PayableRole.EMPLOYEE_SALARY else (
+            "Salary Tax" if role == PayrollComponentAccounting.PayableRole.TAX else "Contribution"
+        )
+        if label not in labels:
+            labels.append(label)
+    suffix = f" for {' + '.join(labels)}" if labels else ""
+    return f'Payroll disbursement for "{run_name}"{suffix}'[:255]
+
+
+def _accrual_source_snapshots_by_account(run):
+    event = (
+        PayrollAccountingEvent.objects.filter(
+            payroll_run=run,
+            event_type=PayrollAccountingEvent.EventType.ACCRUAL,
+        )
+        .order_by("-pk")
+        .first()
+    )
+    payload = event.payload if event and isinstance(event.payload, dict) else {}
+    snapshots = defaultdict(list)
+    for source in payload.get("source_snapshots", []):
+        if not isinstance(source, dict) or not source.get("account_id"):
+            continue
+        snapshots[int(source["account_id"])].append(source)
+    return {account_id: {"sources": rows} for account_id, rows in snapshots.items()}
 
 
 def _error_message(error):
@@ -94,6 +143,8 @@ def _validate_bridge_snapshot(
     journal_id,
     debit_type,
     credit_type,
+    branch_id=None,
+    idempotency_key=None,
 ):
     if (
         bridge.company_id != run.company_id
@@ -108,6 +159,10 @@ def _validate_bridge_snapshot(
     payload = bridge.payload if isinstance(bridge.payload, dict) else {}
     if payload.get("journal_id") != journal_id:
         raise ValidationError("The retained accounting snapshot journal no longer matches payroll configuration.")
+    if branch_id is not None and payload.get("branch_id") != branch_id:
+        raise ValidationError("The retained accounting snapshot branch no longer matches the Payroll Disbursement.")
+    if idempotency_key is not None and payload.get("idempotency_key") != idempotency_key:
+        raise ValidationError("The retained payment snapshot identity no longer matches the Payroll Disbursement.")
     lines = payload.get("lines")
     if not isinstance(lines, list) or not lines or len(lines) > MAX_POSTING_LINES:
         raise ValidationError(
@@ -153,12 +208,14 @@ def _validate_bridge_snapshot(
 
 
 def _create_accrual_liabilities(run, event, bridge, lines, credit_roles):
-    liabilities = []
+    amounts_by_account = defaultdict(Decimal)
     for line in lines:
         amount = Decimal(str(line.get("credit", 0)))
         if amount <= 0:
             continue
-        account_id = line["account_id"]
+        amounts_by_account[line["account_id"]] += amount
+    liabilities = []
+    for account_id, amount in amounts_by_account.items():
         liabilities.append(PayrollLiability(
             payroll_run=run,
             payroll_event=event,
@@ -170,6 +227,50 @@ def _create_accrual_liabilities(run, event, bridge, lines, credit_roles):
             original_amount=amount,
         ))
     PayrollLiability.objects.bulk_create(liabilities, ignore_conflicts=True)
+
+
+def _assert_accrual_journal_set_is_posted(run):
+    """Keep disbursement eligibility aligned with HMX's posted-entry guard.
+
+    A posted integration event is not sufficient by itself: Finance can later
+    reverse its journal entry. HMX treats that run as having an incomplete
+    accrual and blocks payment until the accounting correction is resolved.
+    """
+    event = (
+        PayrollAccountingEvent.objects.filter(
+            payroll_run=run,
+            event_type=PayrollAccountingEvent.EventType.ACCRUAL,
+        )
+        .order_by("-pk")
+        .first()
+    )
+    if event is None or event.status != AccountingIntegrationEvent.Status.POSTED:
+        raise ValidationError("Payroll accrual must be posted before disbursement.")
+    bridge = (
+        AccountingIntegrationEvent.objects.filter(
+            company_id=run.company_id,
+            source_model=event._meta.label_lower,
+            source_id=event.pk,
+            event_type=event.event_type,
+        )
+        .select_related("journal_entry")
+        .first()
+    )
+    if bridge is None or bridge.status != AccountingIntegrationEvent.Status.POSTED or not bridge.journal_entry_id:
+        raise ValidationError("Payroll accrual accounting bridge is incomplete; resolve it before payment.")
+    journal_entry_ids = bridge.payload.get("journal_entry_ids", []) if isinstance(bridge.payload, dict) else []
+    journal_entry_ids = [bridge.journal_entry_id, *journal_entry_ids]
+    journal_entry_ids = {int(entry_id) for entry_id in journal_entry_ids if str(entry_id).isdigit()}
+    posted_count = JournalEntry.objects.filter(
+        pk__in=journal_entry_ids,
+        company_id=run.company_id,
+        status=JournalEntry.Status.POSTED,
+        branch_id__isnull=False,
+    ).count()
+    if posted_count != len(journal_entry_ids):
+        raise ValidationError(
+            "Payroll accrual is incomplete: one or more accrual journal entries were reversed or cancelled."
+        )
 
 
 @transaction.atomic
@@ -209,6 +310,8 @@ def approve_payroll_accrual(record, actor):
         )
         return {"accounting_event_id": existing.pk, "journal_reference": existing.journal_reference, "bridge_id": bridge.pk}
 
+    posting_branch = _required_payroll_branch(run.company_id)
+
     slip_summary = Payslip.objects.filter(payroll_run=run).order_by().aggregate(net=Sum("net_salary"))
     slip_count = Payslip.objects.filter(payroll_run=run).count()
     if slip_count != run.generated_count or slip_summary["net"] != run.net_amount:
@@ -220,9 +323,26 @@ def approve_payroll_accrual(record, actor):
 
     grouped = list(
         PayslipLine.objects.filter(payslip__payroll_run=run).order_by().values(
-            "salary_component_id", "line_group", "contribution_category", "is_employer_borne"
+            "salary_component_id", "line_group", "contribution_category", "is_employer_borne",
+            "payslip__employee__branch_id",
         ).annotate(amount=Sum("amount")).iterator(chunk_size=200)
     )
+
+    def grouped_key(row):
+        return (
+            row["salary_component_id"],
+            row["line_group"],
+            row["contribution_category"],
+            row["is_employer_borne"],
+            row["payslip__employee__branch_id"],
+        )
+
+    source_rows_by_group = defaultdict(list)
+    for source_row in PayslipLine.objects.filter(payslip__payroll_run=run).order_by("pk").values(
+        "pk", "salary_component_id", "line_group", "contribution_category", "is_employer_borne",
+        "payslip__employee__branch_id", "amount",
+    ).iterator(chunk_size=500):
+        source_rows_by_group[grouped_key(source_row)].append(source_row)
     component_ids = {row["salary_component_id"] for row in grouped if row["salary_component_id"]}
     components = SalaryComponent.objects.in_bulk(component_ids)
     mapping_rows = list(
@@ -235,8 +355,48 @@ def approve_payroll_accrual(record, actor):
         item.clean()
     mappings = {item.salary_component_id: item for item in mapping_rows}
     totals = {}
+    partition_totals = defaultdict(dict)
+    line_totals = {}
+    partition_line_totals = defaultdict(dict)
     credit_roles = {}
+    source_snapshots = []
     gross = deductions = contributions = ZERO
+
+    def record_total(
+        branch_id,
+        account_id,
+        *,
+        debit=ZERO,
+        credit=ZERO,
+        source_rows=(),
+        role="",
+        canonical_source="COMPANY_CONFIGURATION",
+    ):
+        _add_account_total(totals, account_id, debit=debit, credit=credit)
+        _add_account_total(partition_totals[branch_id], account_id, debit=debit, credit=credit)
+        direction = "debit" if debit else "credit"
+        bucket = (account_id, role or "other", canonical_source, direction)
+        _add_account_total(line_totals, bucket, debit=debit, credit=credit)
+        _add_account_total(partition_line_totals[branch_id], bucket, debit=debit, credit=credit)
+        for source_row in source_rows:
+            source_snapshots.append({
+                "payslip_line_id": source_row["pk"],
+                "accrual_line_id": source_row["pk"],
+                "source_key": f"{role or 'other'}:{account_id}:{source_row['pk']}",
+                "component_id": source_row["salary_component_id"],
+                "salary_component_id": source_row["salary_component_id"],
+                "source_model": "gsshop_hr.payslipline",
+                "account_id": account_id,
+                "role_key": role,
+                "liability_type": role,
+                "direction": direction,
+                "canonical_source": canonical_source,
+                "guard_tier": None,
+                "amount": str(source_row["amount"]),
+                "branch_id": source_row["payslip__employee__branch_id"] or posting_branch.pk,
+                "cost_center_id": None,
+            })
+
     for row in grouped:
         amount = row["amount"] or ZERO
         if not amount:
@@ -245,21 +405,44 @@ def approve_payroll_accrual(record, actor):
         mapping = mappings.get(row["salary_component_id"])
         group = row["line_group"]
         employer_borne = row["is_employer_borne"]
+        branch_id = row["payslip__employee__branch_id"] or posting_branch.pk
+        source_rows = source_rows_by_group[grouped_key(row)]
         if group == PayslipLine.LineGroup.EARNING:
             if amount < 0:
                 continue
             gross += amount
             debit_account_id = mapping.debit_account_id if mapping and mapping.debit_account_id else config.salary_expense_account_id
-            _add_account_total(totals, debit_account_id, debit=amount)
+            record_total(
+                branch_id,
+                debit_account_id,
+                debit=amount,
+                source_rows=source_rows,
+                role="earning",
+                canonical_source="COMPONENT_OVERRIDE" if mapping and mapping.debit_account_id else "COMPANY_CONFIGURATION",
+            )
         elif group in {PayslipLine.LineGroup.DEDUCTION, PayslipLine.LineGroup.TAX} and not employer_borne:
             deductions += amount
             role = mapping.payable_role if mapping else _default_role(row, component)
             account_id = mapping.credit_account_id if mapping and mapping.credit_account_id else config.payable_account_id(role)
             if amount > 0:
-                _add_account_total(totals, account_id, credit=amount)
+                record_total(
+                    branch_id,
+                    account_id,
+                    credit=amount,
+                    source_rows=source_rows,
+                    role=role,
+                    canonical_source="COMPONENT_OVERRIDE" if mapping and mapping.credit_account_id else "COMPANY_CONFIGURATION",
+                )
                 credit_roles[account_id] = role
             else:
-                _add_account_total(totals, account_id, debit=-amount)
+                record_total(
+                    branch_id,
+                    account_id,
+                    debit=-amount,
+                    source_rows=source_rows,
+                    role=role,
+                    canonical_source="COMPONENT_OVERRIDE" if mapping and mapping.credit_account_id else "COMPANY_CONFIGURATION",
+                )
         elif group == PayslipLine.LineGroup.CONTRIBUTION or employer_borne:
             if amount < 0:
                 continue
@@ -270,29 +453,84 @@ def approve_payroll_accrual(record, actor):
             )
             role = mapping.payable_role if mapping else _default_role(row, component)
             account_id = mapping.credit_account_id if mapping and mapping.credit_account_id else config.payable_account_id(role)
-            _add_account_total(totals, debit_account_id, debit=amount)
-            _add_account_total(totals, account_id, credit=amount)
+            record_total(
+                branch_id,
+                debit_account_id,
+                debit=amount,
+                source_rows=source_rows,
+                role="employer_contribution_expense",
+                canonical_source="COMPONENT_OVERRIDE" if mapping and mapping.debit_account_id else "COMPANY_CONFIGURATION",
+            )
+            record_total(
+                branch_id,
+                account_id,
+                credit=amount,
+                source_rows=source_rows,
+                role=role,
+                canonical_source="COMPONENT_OVERRIDE" if mapping and mapping.credit_account_id else "COMPANY_CONFIGURATION",
+            )
             credit_roles[account_id] = role
 
     net_payable = gross - deductions
     if net_payable != run.net_amount or net_payable != (slip_summary["net"] or ZERO):
         raise ValidationError("THP lock failed: salary payable must equal the sum of payslip net pay.")
-    _add_account_total(totals, config.employee_salary_payable_account_id, credit=net_payable)
+    branch_net_rows = Payslip.objects.filter(payroll_run=run).order_by().values(
+        "employee__branch_id",
+    ).annotate(amount=Sum("net_salary"))
+    for branch_row in branch_net_rows:
+        branch_net = branch_row["amount"] or ZERO
+        if branch_net:
+            record_total(
+                branch_row["employee__branch_id"] or posting_branch.pk,
+                config.employee_salary_payable_account_id,
+                credit=branch_net,
+                role=PayrollComponentAccounting.PayableRole.EMPLOYEE_SALARY,
+            )
+            source_snapshots.append({
+                "source_model": "gsshop_hr.payslip",
+                "account_id": config.employee_salary_payable_account_id,
+                "role_key": PayrollComponentAccounting.PayableRole.EMPLOYEE_SALARY,
+                "liability_type": PayrollComponentAccounting.PayableRole.EMPLOYEE_SALARY,
+                "direction": "credit",
+                "canonical_source": "COMPANY_CONFIGURATION",
+                "guard_tier": None,
+                "amount": str(branch_net),
+                "branch_id": branch_row["employee__branch_id"] or posting_branch.pk,
+                "cost_center_id": None,
+            })
     credit_roles[config.employee_salary_payable_account_id] = PayrollComponentAccounting.PayableRole.EMPLOYEE_SALARY
+    branch_ids = {posting_branch.pk, *(branch_id for branch_id in partition_totals if branch_id)}
+    from modules.organization.models import Branch
+
+    if Branch.objects.filter(pk__in=branch_ids, company_id=run.company_id).count() != len(branch_ids):
+        raise ValidationError("Every payroll accounting branch must belong to the Payroll Run company.")
     total_debit = sum((row["debit"] for row in totals.values()), ZERO)
     total_credit = sum((row["credit"] for row in totals.values()), ZERO)
     if total_debit <= 0 or total_debit != total_credit:
         raise ValidationError("Payroll accrual accounts are not balanced.")
 
-    lines = [
-        {
-            "account_id": account_id,
-            "debit": str(values["debit"]),
-            "credit": str(values["credit"]),
-            "description": "Payroll accrual",
-        }
-        for account_id, values in sorted(totals.items())
-        if values["debit"] or values["credit"]
+    def lines_for(values):
+        return [
+            {
+                "account_id": bucket[0],
+                "debit": str(item["debit"]),
+                "credit": str(item["credit"]),
+                "description": f"Payroll accrual · {bucket[1]}",
+                "role_key": bucket[1],
+                "canonical_source": bucket[2],
+            }
+            for bucket, item in sorted(values.items())
+            if item["debit"] or item["credit"]
+        ]
+
+    lines = lines_for(line_totals)
+    partitions = [
+        {"branch_id": branch_id, "lines": lines_for(partition_line_totals[branch_id])}
+        for branch_id, values in sorted(
+            partition_totals.items(),
+            key=lambda item: (item[0] is not None, item[0] or 0),
+        )
+        if values
     ]
     if len(lines) > MAX_POSTING_LINES:
         raise ValidationError(
@@ -314,6 +552,8 @@ def approve_payroll_accrual(record, actor):
             "amount": total_debit,
             "payload": {
                 "lines": lines,
+                "partitions": partitions,
+                "source_snapshots": source_snapshots,
                 "net_payable": str(net_payable),
                 "credit_roles": credit_role_snapshot,
             },
@@ -331,10 +571,14 @@ def approve_payroll_accrual(record, actor):
             "reference": event.reference,
             "event_date": event.event_date,
             "amount": total_debit,
-            "payload": {"journal_id": config.accrual_journal_id, "lines": lines},
+            "payload": {"journal_id": config.accrual_journal_id, "lines": lines, "partitions": partitions},
         },
     )
-    if bridge.amount != total_debit or bridge.payload.get("lines") != lines:
+    if (
+        bridge.amount != total_debit
+        or bridge.payload.get("lines") != lines
+        or bridge.payload.get("partitions") != partitions
+    ):
         raise ValidationError("Existing accounting bridge differs from the payroll accrual.")
     if bridge.status != AccountingIntegrationEvent.Status.POSTED:
         try:
@@ -347,6 +591,8 @@ def approve_payroll_accrual(record, actor):
                 event,
                 error=message,
                 lines=lines,
+                partitions=partitions,
+                source_snapshots=source_snapshots,
                 net_payable=str(net_payable),
                 credit_roles=credit_role_snapshot,
                 bridge_id=bridge.pk,
@@ -363,6 +609,8 @@ def approve_payroll_accrual(record, actor):
     event.payload = _event_payload(
         event,
         lines=lines,
+        partitions=partitions,
+        source_snapshots=source_snapshots,
         net_payable=str(net_payable),
         credit_roles=credit_role_snapshot,
         bridge_id=bridge.pk,
@@ -422,6 +670,7 @@ def retry_payroll_accrual(record, actor):
         "default_disbursement_journal__default_credit_account",
     ).get(company_id=run.company_id)
     config.full_clean()
+    _required_payroll_branch(run.company_id)
     lines = _validate_bridge_snapshot(
         run,
         event,
@@ -466,8 +715,10 @@ def _disbursement_posting_snapshot(disbursement, detail, rows, payment_reference
     for row in rows:
         if row.status != PayrollDisbursementLiabilityLine.Status.PREPARED:
             raise ValidationError("A payroll liability payment line was already processed.")
-        if row.amount <= 0 or row.amount > row.liability.remaining_amount:
+        if row.amount < 0 or row.amount > row.liability.remaining_amount:
             raise ValidationError("A payment amount exceeds its outstanding payroll liability.")
+        if row.amount == 0:
+            continue
         if (
             row.liability.account.company_id != disbursement.payroll_run.company_id
             or not row.liability.account.active
@@ -480,6 +731,8 @@ def _disbursement_posting_snapshot(disbursement, detail, rows, payment_reference
     liquidity_account_id = detail.journal.default_credit_account_id
     if not liquidity_account_id:
         raise ValidationError("The selected payment journal has no default credit account.")
+    if total <= 0:
+        raise ValidationError("Select at least one payroll liability with an outstanding balance.")
     lines = [
         {
             "account_id": account_id,
@@ -502,14 +755,53 @@ def _disbursement_posting_snapshot(disbursement, detail, rows, payment_reference
     return total, lines
 
 
-def _complete_disbursement(disbursement, detail, event, bridge, rows, total, payment_reference):
+def _disbursement_account_snapshot(
+    disbursement,
+    detail,
+    event,
+    total,
+    payment_reference,
+    lines,
+    *,
+    bridge=None,
+):
+    accrual_event_id = PayrollAccountingEvent.objects.filter(
+        payroll_run=disbursement.payroll_run,
+        event_type=PayrollAccountingEvent.EventType.ACCRUAL,
+    ).order_by("-pk").values_list("pk", flat=True).first()
+    return {
+        "accrual_event_id": accrual_event_id,
+        "payment_event_id": event.pk,
+        "payment_journal_id": detail.journal_id,
+        "payment_journal_entry_id": bridge.journal_entry_id if bridge else None,
+        "liquidity_account_id": detail.journal.default_credit_account_id,
+        "payment_method": detail.payment_method,
+        "payment_date": str(disbursement.disbursement_date),
+        "total_amount": str(total),
+        "payment_reference": payment_reference,
+        "lines": lines,
+    }
+
+
+def _complete_disbursement(
+    disbursement,
+    detail,
+    event,
+    bridge,
+    rows,
+    total,
+    payment_reference,
+    *,
+    confirmed_by=None,
+):
     event.status = bridge.status
     event.journal_reference = bridge.journal_entry.number
     event.payload = _event_payload(event)
     event.save(update_fields=["status", "journal_reference", "payload", "updated_at"])
     now = timezone.now()
     liabilities = []
-    for row in rows:
+    paid_rows = [row for row in rows if row.amount > 0]
+    for row in paid_rows:
         row.status = PayrollDisbursementLiabilityLine.Status.PAID
         row.paid_at = now
         row.updated_at = now
@@ -522,18 +814,11 @@ def _complete_disbursement(disbursement, detail, event, bridge, rows, total, pay
         )
         liability.updated_at = now
         liabilities.append(liability)
-    PayrollDisbursementLiabilityLine.objects.bulk_update(rows, ["status", "paid_at", "updated_at"])
+    PayrollDisbursementLiabilityLine.objects.bulk_update(paid_rows, ["status", "paid_at", "updated_at"])
     PayrollLiability.objects.bulk_update(liabilities, ["paid_amount", "status", "updated_at"])
     detail.integration_event = bridge
     detail.save(update_fields=["integration_event", "updated_at"])
-    disbursement.amount = total
-    disbursement.payment_reference = payment_reference
-    disbursement.payment_event = event
-    disbursement.status = PayrollDisbursement.Status.COMPLETED
-    disbursement.response_message = ""
-    disbursement.save(update_fields=[
-        "amount", "payment_reference", "payment_event", "status", "response_message", "updated_at",
-    ])
+    settlement_sync_error = ""
     if not PayrollLiability.objects.filter(payroll_run=disbursement.payroll_run).exclude(
         status=PayrollLiability.Status.PAID
     ).exists():
@@ -547,7 +832,36 @@ def _complete_disbursement(disbursement, detail, event, bridge, rows, total, pay
         ).update(status=Payslip.Status.DISBURSED, disbursed_at=now, updated_at=now)
         from modules.hr.payroll_transactions import settle_payroll_sources
 
-        settle_payroll_sources(disbursement.payroll_run)
+        try:
+            with transaction.atomic():
+                settle_payroll_sources(disbursement.payroll_run)
+        except Exception as error:
+            # Keep the posted cash durable; source reconciliation can be
+            # retried from this explicit audit field without reposting cash.
+            settlement_sync_error = str(error)[:2000]
+    disbursement.amount = total
+    disbursement.payment_reference = payment_reference
+    disbursement.payment_event = event
+    disbursement.status = PayrollDisbursement.Status.COMPLETED
+    disbursement.response_message = ""
+    disbursement.account_snapshot = _disbursement_account_snapshot(
+        disbursement,
+        detail,
+        event,
+        total,
+        payment_reference,
+        event.payload.get("lines", []) if isinstance(event.payload, dict) else [],
+        bridge=bridge,
+    )
+    disbursement.posted_at = now
+    disbursement.settlement_sync_error = settlement_sync_error
+    if confirmed_by is not None:
+        disbursement.confirmed_by = confirmed_by
+    disbursement.save(update_fields=[
+        "amount", "payment_reference", "payment_event", "status",
+        "response_message", "account_snapshot", "posted_at", "settlement_sync_error",
+        "confirmed_by", "updated_at",
+    ])
     return disbursement
 
 
@@ -555,8 +869,9 @@ def _complete_disbursement(disbursement, detail, event, bridge, rows, total, pay
 def prepare_disbursement(record, actor):
     run = PayrollRun.objects.select_for_update().get(pk=record.pk)
     _authorized_run(run, actor)
-    if run.status != PayrollRun.Status.FINALIZED:
-        raise ValidationError("Finalize the Payroll Run before preparing a disbursement.")
+    if run.status not in {PayrollRun.Status.APPROVED, PayrollRun.Status.FINALIZED}:
+        raise ValidationError("Approve the Payroll Run before preparing a disbursement.")
+    _assert_accrual_journal_set_is_posted(run)
     config = PayrollAccountingConfiguration.objects.select_for_update(of=("self",)).select_related(
         "accrual_journal",
         "salary_expense_account",
@@ -578,13 +893,16 @@ def prepare_disbursement(record, actor):
     outstanding = [(item, item.remaining_amount) for item in liabilities if item.remaining_amount > 0]
     if not outstanding:
         raise ValidationError("This Payroll Run has no outstanding accounting liabilities.")
+    branch = _required_payroll_branch(run.company_id)
     sequence = PayrollDisbursement.objects.filter(payroll_run=run).count() + 1
     amount = sum((value for _item, value in outstanding), ZERO)
     disbursement = PayrollDisbursement.objects.create(
         payroll_run=run,
+        branch=branch,
         reference=f"PAY-{run.pk}-{sequence:03d}",
         disbursement_date=timezone.localdate(),
         amount=amount,
+        payment_reference="",
         prepared_count=len(outstanding),
         prepared_at=timezone.now(),
         status=PayrollDisbursement.Status.GENERATED,
@@ -594,10 +912,18 @@ def prepare_disbursement(record, actor):
         payment_method=config.default_disbursement_journal.journal_type,
         journal=config.default_disbursement_journal,
     )
+    source_snapshots = _accrual_source_snapshots_by_account(run)
     PayrollDisbursementLiabilityLine.objects.bulk_create([
-        PayrollDisbursementLiabilityLine(detail=detail, liability=liability, amount=value)
+        PayrollDisbursementLiabilityLine(
+            detail=detail,
+            liability=liability,
+            amount=value,
+            source_snapshot=source_snapshots.get(liability.account_id, {}),
+        )
         for liability, value in outstanding
     ])
+    disbursement.payment_reference = _default_payment_reference(disbursement)
+    disbursement.save(update_fields=["payment_reference", "updated_at"])
     return disbursement
 
 
@@ -606,18 +932,21 @@ def confirm_disbursement(record, actor, *, payment_reference):
     disbursement = PayrollDisbursement.objects.select_for_update(of=("self",)).select_related(
         "payroll_run", "accounting_detail__journal__default_credit_account"
     ).get(pk=record.pk)
-    _authorized_run(disbursement.payroll_run, actor)
+    _authorized_payroll_payment(disbursement.payroll_run, actor)
     if disbursement.status == PayrollDisbursement.Status.COMPLETED:
         return disbursement
     if disbursement.status != PayrollDisbursement.Status.GENERATED:
         raise ValidationError("Only a prepared disbursement can be confirmed.")
+    if not disbursement.branch_id:
+        raise ValidationError("A branch is required for payroll disbursement.")
+    _assert_accrual_journal_set_is_posted(disbursement.payroll_run)
     detail = disbursement.accounting_detail
     detail.clean()
-    if not detail.proof_url and not detail.proof_name:
-        raise ValidationError("Attach payment proof before confirming the payroll disbursement.")
-    payment_reference = (payment_reference or "").strip()
-    if not payment_reference or len(payment_reference) > 160:
-        raise ValidationError("Enter a payment reference of at most 160 characters.")
+    payment_reference = (
+        payment_reference or disbursement.payment_reference or _default_payment_reference(disbursement)
+    ).strip()
+    if len(payment_reference) > 255:
+        raise ValidationError("Enter a payment reference of at most 255 characters.")
     rows = list(
         PayrollDisbursementLiabilityLine.objects.select_for_update().filter(detail=detail)
         .select_related("liability__account").order_by("pk").iterator(chunk_size=200)
@@ -631,7 +960,12 @@ def confirm_disbursement(record, actor, *, payment_reference):
         reference=f"PAYROLL-{disbursement.payroll_run_id}-PAYMENT-{disbursement.pk}",
         event_date=disbursement.disbursement_date,
         amount=total,
-        payload={"lines": lines, "payment_reference": payment_reference},
+        payload={
+            "lines": lines,
+            "payment_reference": payment_reference,
+            "idempotency_key": disbursement.idempotency_key,
+            "internal_note": detail.internal_note,
+        },
     )
     bridge = AccountingIntegrationEvent.objects.create(
         company_id=disbursement.payroll_run.company_id,
@@ -642,7 +976,13 @@ def confirm_disbursement(record, actor, *, payment_reference):
         reference=event.reference,
         event_date=event.event_date,
         amount=total,
-        payload={"journal_id": detail.journal_id, "lines": lines},
+        payload={
+            "journal_id": detail.journal_id,
+            "branch_id": disbursement.branch_id,
+            "lines": lines,
+            "idempotency_key": disbursement.idempotency_key,
+            "internal_note": detail.internal_note,
+        },
     )
     try:
         bridge = post_integration_event(bridge, actor)
@@ -656,15 +996,26 @@ def confirm_disbursement(record, actor, *, payment_reference):
         disbursement.amount = total
         disbursement.payment_reference = payment_reference
         disbursement.payment_event = event
+        disbursement.confirmed_by = actor
         disbursement.status = PayrollDisbursement.Status.FAILED
         disbursement.response_message = message
+        disbursement.account_snapshot = _disbursement_account_snapshot(
+            disbursement, detail, event, total, payment_reference, lines, bridge=bridge
+        )
         disbursement.save(update_fields=[
             "amount", "payment_reference", "payment_event", "status",
-            "response_message", "updated_at",
+            "response_message", "account_snapshot", "confirmed_by", "updated_at",
         ])
         return disbursement
     return _complete_disbursement(
-        disbursement, detail, event, bridge, rows, total, payment_reference
+        disbursement,
+        detail,
+        event,
+        bridge,
+        rows,
+        total,
+        payment_reference,
+        confirmed_by=actor,
     )
 
 
@@ -674,9 +1025,10 @@ def retry_disbursement(record, actor):
         "payroll_run", "payment_event", "accounting_detail__journal__default_credit_account",
         "accounting_detail__integration_event",
     ).get(pk=record.pk)
-    _authorized_run(disbursement.payroll_run, actor)
+    _authorized_payroll_payment(disbursement.payroll_run, actor)
     if disbursement.status != PayrollDisbursement.Status.FAILED:
         raise ValidationError("Only a failed payroll disbursement can be retried.")
+    _assert_accrual_journal_set_is_posted(disbursement.payroll_run)
     event = disbursement.payment_event
     detail = disbursement.accounting_detail
     bridge = detail.integration_event
@@ -685,11 +1037,10 @@ def retry_disbursement(record, actor):
     if not bridge or bridge.status != AccountingIntegrationEvent.Status.FAILED:
         raise ValidationError("The failed payroll disbursement has no retained accounting snapshot.")
     detail.clean()
-    if not detail.proof_url and not detail.proof_name:
-        raise ValidationError("Attach payment proof before retrying the payroll disbursement.")
-    payment_reference = (disbursement.payment_reference or "").strip()
-    if not payment_reference:
-        raise ValidationError("The failed payroll disbursement has no payment reference.")
+    payment_reference = (disbursement.payment_reference or _default_payment_reference(disbursement)).strip()
+    retained_event_payload = event.payload if isinstance(event.payload, dict) else {}
+    if retained_event_payload.get("idempotency_key") not in {None, disbursement.idempotency_key}:
+        raise ValidationError("The retained payment event identity no longer matches the Payroll Disbursement.")
     rows = list(
         PayrollDisbursementLiabilityLine.objects.select_for_update().filter(detail=detail)
         .select_related("liability__account").order_by("pk").iterator(chunk_size=200)
@@ -697,7 +1048,7 @@ def retry_disbursement(record, actor):
     total, lines = _disbursement_posting_snapshot(
         disbursement, detail, rows, payment_reference
     )
-    if event.amount != total or event.payload.get("lines") != lines:
+    if event.amount != total or retained_event_payload.get("lines") != lines:
         raise ValidationError("The retained payment event differs from its prepared liability snapshot.")
     retained_lines = _validate_bridge_snapshot(
         disbursement.payroll_run,
@@ -706,6 +1057,8 @@ def retry_disbursement(record, actor):
         journal_id=detail.journal_id,
         debit_type=Account.AccountType.LIABILITY,
         credit_type=Account.AccountType.ASSET,
+        branch_id=disbursement.branch_id,
+        idempotency_key=disbursement.idempotency_key,
     )
     if retained_lines != lines:
         raise ValidationError("The retained accounting bridge differs from its prepared liability snapshot.")
@@ -716,8 +1069,53 @@ def retry_disbursement(record, actor):
         event.payload = _event_payload(event, error=message)
         event.save(update_fields=["payload", "updated_at"])
         disbursement.response_message = message
-        disbursement.save(update_fields=["response_message", "updated_at"])
+        disbursement.confirmed_by = actor
+        disbursement.account_snapshot = _disbursement_account_snapshot(
+            disbursement, detail, event, total, payment_reference, lines, bridge=bridge
+        )
+        disbursement.save(update_fields=[
+            "response_message", "account_snapshot", "confirmed_by", "updated_at",
+        ])
         return disbursement
     return _complete_disbursement(
-        disbursement, detail, event, bridge, rows, total, payment_reference
+        disbursement,
+        detail,
+        event,
+        bridge,
+        rows,
+        total,
+        payment_reference,
+        confirmed_by=actor,
     )
+
+
+@transaction.atomic
+def retry_settlement_sync(record, actor):
+    """Retry linked payroll-source reconciliation without reposting cash."""
+    disbursement = PayrollDisbursement.objects.select_for_update(of=("self",)).select_related(
+        "payroll_run",
+    ).get(pk=record.pk)
+    _authorized_payroll_payment(disbursement.payroll_run, actor)
+    if disbursement.status != PayrollDisbursement.Status.COMPLETED:
+        raise ValidationError("Only a completed payroll disbursement can retry source reconciliation.")
+    if not disbursement.settlement_sync_error:
+        return disbursement
+    try:
+        with transaction.atomic():
+            from modules.hr.payroll_transactions import settle_payroll_sources
+
+            settle_payroll_sources(disbursement.payroll_run)
+    except Exception as error:
+        message = str(error)[:2000]
+        PayrollDisbursement.objects.filter(pk=disbursement.pk).update(
+            settlement_sync_error=message,
+            updated_at=timezone.now(),
+        )
+        disbursement.settlement_sync_error = message
+        return disbursement
+    PayrollDisbursement.objects.filter(pk=disbursement.pk).update(
+        settlement_sync_error="",
+        updated_at=timezone.now(),
+    )
+    disbursement.settlement_sync_error = ""
+    return disbursement

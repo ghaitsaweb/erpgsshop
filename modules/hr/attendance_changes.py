@@ -96,7 +96,7 @@ def transition_attendance_change_request(change_request, action, actor, *, reaso
     transition = ATTENDANCE_CHANGE_TRANSITIONS.get(action)
     if transition is None or change_request.status != transition[0]:
         raise ValidationError("That attendance change action is not available for the current status.")
-    if action == "reject" and not reason.strip():
+    if action == "reject" and not (reason or "").strip():
         raise ValidationError("A rejection reason is required.")
 
     if action in {"submit", "approve"}:

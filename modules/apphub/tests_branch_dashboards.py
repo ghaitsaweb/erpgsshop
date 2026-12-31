@@ -7,12 +7,12 @@ from django.test import TestCase
 from django.test.utils import CaptureQueriesContext
 
 from core.models import Company, Employee, Product, StockMove, Warehouse
+from addons.manufacturing.gs_manuf.models import BillOfMaterial, ManufacturingOrder
 from modules.apphub.domain_dashboards import build_inventory_dashboard, build_manufacturing_dashboard
 from modules.apphub.models import ERPApp
 from modules.finance.dashboard import build_accounting_analytics
 from modules.finance.models import JournalEntry
 from modules.hr.dashboard import build_hr_analytics
-from modules.operations.models import BillOfMaterial, ManufacturingOrder
 from modules.organization.context import OrganizationContext, reset_current_context, set_current_context
 
 

@@ -206,6 +206,7 @@ class PayrollDisbursementDetail(TimeStampedModel):
     proof_content_type = models.CharField(max_length=120, blank=True, editable=False)
     proof_size = models.PositiveIntegerField(default=0, editable=False)
     proof_content = models.BinaryField(blank=True, null=True, editable=False)
+    internal_note = models.TextField(blank=True)
     proof_uploaded_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         on_delete=models.SET_NULL,
@@ -254,6 +255,7 @@ class PayrollDisbursementLiabilityLine(TimeStampedModel):
     detail = models.ForeignKey(PayrollDisbursementDetail, on_delete=models.PROTECT, related_name="liability_lines")
     liability = models.ForeignKey(PayrollLiability, on_delete=models.PROTECT, related_name="disbursement_lines")
     amount = models.DecimalField(max_digits=18, decimal_places=2)
+    source_snapshot = models.JSONField(default=dict, blank=True, editable=False)
     status = models.CharField(max_length=12, choices=Status.choices, default=Status.PREPARED)
     paid_at = models.DateTimeField(blank=True, null=True, editable=False)
 
@@ -275,8 +277,15 @@ class PayrollDisbursementLiabilityLine(TimeStampedModel):
             raise ValidationError({"liability": "Liability must belong to the disbursement Payroll Run."})
 
     def save(self, *args, **kwargs):
+        if self.pk and self.detail.disbursement.status == PayrollDisbursement.Status.COMPLETED:
+            raise ValidationError("Posted payroll disbursement lines are immutable.")
         self.full_clean()
         return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        if self.detail.disbursement.status == PayrollDisbursement.Status.COMPLETED:
+            raise ValidationError("Posted payroll disbursement lines cannot be deleted.")
+        return super().delete(*args, **kwargs)
 
     def __str__(self):
         return f"{self.detail} · {self.liability.account}"

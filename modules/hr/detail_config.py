@@ -121,6 +121,14 @@ from .recruitment import (
     transition_interview_panel,
     transition_scorecard_template,
 )
+from .recruitment_pipeline import transition_recruitment_application_stage, transition_recruitment_assessment
+from .employee_finance import (
+    post_cash_advance_disbursement,
+    post_cash_advance_return,
+    post_expense_reimbursement,
+    transition_employee_loan_request,
+    transition_travel_request,
+)
 
 
 ENTITY_MODELS = {
@@ -220,6 +228,20 @@ ENTITY_MODELS = {
     "manpower-requisition-fulfillments": hr_models.ManpowerRequisitionFulfillment,
     "recruitment-interview-history": hr_models.RecruitmentInterviewHistory,
     "recruitment-interview-notifications": hr_models.RecruitmentInterviewNotification,
+    "recruitment-pipelines": hr_models.RecruitmentPipeline,
+    "recruitment-stages": hr_models.RecruitmentStage,
+    "recruitment-stage-assessments": hr_models.RecruitmentStageAssessment,
+    "recruitment-stage-history": hr_models.RecruitmentStageHistory,
+    "recruitment-application-assessments": hr_models.RecruitmentApplicationAssessment,
+    "cash-advance-disbursements": hr_models.CashAdvanceDisbursement,
+    "cash-advance-returns": hr_models.CashAdvanceReturn,
+    "travel-request-lines": hr_models.TravelRequestLine,
+    "expense-claim-attachments": hr_models.HRExpenseClaimAttachment,
+    "expense-claim-tax-lines": hr_models.HRExpenseClaimTaxLine,
+    "expense-reimbursements": hr_models.HRExpenseReimbursement,
+    "employee-loan-request-history": hr_models.EmployeeLoanRequestHistory,
+    "employee-loan-schedule-snapshots": hr_models.EmployeeLoanScheduleSnapshot,
+    "hr-country-policies": hr_models.HRCountryPolicyProfile,
 }
 
 APPROVAL_WORKFLOW = {
@@ -270,6 +292,13 @@ def _build_config(entity, model):
         "payroll-preview-variables",
         "attendance-calculations",
         "attendance-status-lines",
+        "cash-advance-disbursements",
+        "cash-advance-returns",
+        "expense-claim-attachments",
+        "expense-claim-tax-lines",
+        "expense-reimbursements",
+        "employee-loan-request-history",
+        "employee-loan-schedule-snapshots",
     }:
         config.update({"creatable": False, "editable": False, "deletable": False})
     return config
@@ -591,10 +620,10 @@ HR_DETAIL_ENTITY_CONFIG.update({
         "model": hr_models.RecruitmentApplication,
         "title": "Recruitment Applications",
         "singular": "Recruitment Application",
-        "columns": [("reference", "Reference"), ("candidate", "Candidate"), ("job_position", "Job Position"), ("applied_date", "Applied"), ("recruiter", "Recruiter"), ("status", "Stage"), ("employee", "Employee"), ("employee_handoff_at", "Employee Handoff At"), ("disposition_reason", "Disposition Reason"), ("disposition_at", "Disposition At"), ("disposition_by", "Disposition By")],
+        "columns": [("reference", "Reference"), ("candidate", "Candidate"), ("job_position", "Job Position"), ("pipeline", "Pipeline"), ("current_stage", "Current Stage"), ("stage_entered_at", "Stage Entered"), ("stage_sla_deadline", "SLA Deadline"), ("applied_date", "Applied"), ("recruiter", "Recruiter"), ("status", "Legacy Stage"), ("outcome", "Outcome"), ("employee", "Employee"), ("employee_handoff_at", "Employee Handoff At"), ("disposition_reason", "Disposition Reason"), ("disposition_at", "Disposition At"), ("disposition_by", "Disposition By")],
         "search": ["candidate__name", "candidate__email", "job_position__name"],
-        "form_fields": ["company", "candidate", "job_position", "applied_date", "source", "recruiter", "score", "screening_notes", "expected_salary"],
-        "select_related": ["company", "candidate", "job_position", "recruiter", "disposition_by", "employee", "employee_handoff_by"],
+        "form_fields": ["company", "candidate", "job_position", "pipeline", "current_stage", "applied_date", "source", "recruiter", "score", "screening_notes", "assessment_type", "expected_salary", "proposed_salary", "offer_date", "offer_accepted", "start_date"],
+        "select_related": ["company", "candidate", "job_position", "pipeline", "current_stage", "recruiter", "disposition_by", "employee", "employee_handoff_by"],
         "view_modes": ("kanban", "list", "form"),
         "kanban_group_by": "status",
         "workflow": {
@@ -605,6 +634,7 @@ HR_DETAIL_ENTITY_CONFIG.update({
             "handoff-to-employee": {"label": "Handoff to Employee", "from": ["hired"], "to": "hired", "handler": handoff_recruitment_application_workflow, "employee_label": "Employee ID or Employee Record ID", "note_label": "Handoff note", "preserve_status": True},
             "reject": {"label": "Reject", "from": ["applied", "screening", "interview", "offer"], "to": "rejected", "reason_label": "Rejection reason", "handler": transition_recruitment_application},
             "withdraw": {"label": "Withdraw", "from": ["applied", "screening", "interview", "offer"], "to": "withdrawn", "reason_label": "Withdrawal reason", "handler": transition_recruitment_application},
+            "move-next": {"label": "Move to Next Configured Stage", "from": ["applied", "screening", "interview", "offer"], "to": "same", "handler": transition_recruitment_application_stage, "preserve_status": True},
         },
         "workflow_handler_receives_action": True,
         "workflow_locked_statuses": {"hired", "rejected", "withdrawn"},
@@ -850,6 +880,110 @@ HR_DETAIL_ENTITY_CONFIG.update({
         "form_fields": ["company", "evaluation", "criterion", "score", "score_state", "note"],
         "select_related": ["company", "evaluation__panel", "criterion"],
         "deletable": False,
+    },
+})
+
+HR_DETAIL_ENTITY_CONFIG.update({
+    "cash-advance-disbursements": {
+        "model": hr_models.CashAdvanceDisbursement,
+        "title": "Cash Advance Disbursements",
+        "singular": "Cash Advance Disbursement",
+        "columns": [("advance", "Cash Advance"), ("amount", "Amount"), ("method", "Method"), ("disbursement_date", "Date"), ("reference", "Reference"), ("status", "Status")],
+        "search": ["advance__number", "reference"],
+        "form_fields": ["advance", "amount", "method", "disbursement_date", "reference", "notes"],
+        "select_related": ["advance__employee", "actor"],
+        "creatable": False,
+        "editable": False,
+        "deletable": False,
+    },
+    "cash-advance-returns": {
+        "model": hr_models.CashAdvanceReturn,
+        "title": "Cash Advance Returns",
+        "singular": "Cash Advance Return",
+        "columns": [("advance", "Cash Advance"), ("amount", "Amount"), ("return_date", "Date"), ("reference", "Reference"), ("status", "Status")],
+        "search": ["advance__number", "reference"],
+        "form_fields": ["advance", "amount", "return_date", "reference", "notes"],
+        "select_related": ["advance__employee", "actor"],
+        "creatable": False,
+        "editable": False,
+        "deletable": False,
+    },
+    "travel-request-lines": {
+        "model": hr_models.TravelRequestLine,
+        "title": "Travel Request Lines",
+        "singular": "Travel Request Line",
+        "columns": [("request", "Travel Request"), ("category", "Category"), ("description", "Description"), ("quantity", "Quantity"), ("unit_amount", "Unit Amount"), ("subtotal", "Subtotal")],
+        "search": ["request__number", "category", "description"],
+        "form_fields": ["request", "category", "description", "quantity", "unit_amount", "receipt_required"],
+        "select_related": ["request__employee"],
+    },
+    "expense-claim-attachments": {
+        "model": hr_models.HRExpenseClaimAttachment,
+        "title": "Expense Claim Attachments",
+        "singular": "Expense Claim Attachment",
+        "columns": [("expense", "Expense"), ("line", "Line"), ("name", "File"), ("content_type", "Type"), ("file_size", "Bytes"), ("uploaded_at", "Uploaded")],
+        "search": ["expense__reference", "name"],
+        "form_fields": ["expense", "line", "name", "content_type", "file_content"],
+        "select_related": ["expense__employee", "line", "uploaded_by"],
+        "creatable": False,
+        "editable": False,
+        "deletable": False,
+        "defer": ["file_content"],
+    },
+    "expense-claim-tax-lines": {
+        "model": hr_models.HRExpenseClaimTaxLine,
+        "title": "Expense Claim Tax Lines",
+        "singular": "Expense Tax Line",
+        "columns": [("expense", "Expense"), ("code", "Tax Code"), ("jurisdiction", "Jurisdiction"), ("rate", "Rate"), ("base_amount", "Tax Base"), ("tax_amount", "Tax Amount")],
+        "search": ["expense__reference", "code", "jurisdiction"],
+        "form_fields": ["expense", "code", "rate", "base_amount", "jurisdiction"],
+        "select_related": ["expense__employee"],
+    },
+    "expense-reimbursements": {
+        "model": hr_models.HRExpenseReimbursement,
+        "title": "Expense Reimbursements",
+        "singular": "Expense Reimbursement",
+        "columns": [("expense", "Expense"), ("amount", "Amount"), ("method", "Method"), ("status", "Status"), ("reference", "Reference"), ("payment_date", "Paid At")],
+        "search": ["expense__reference", "reference"],
+        "form_fields": ["expense", "amount", "method", "reference", "notes"],
+        "select_related": ["expense__employee", "actor"],
+        "creatable": False,
+        "editable": False,
+        "deletable": False,
+    },
+    "employee-loan-request-history": {
+        "model": hr_models.EmployeeLoanRequestHistory,
+        "title": "Employee Loan Request History",
+        "singular": "Loan Request History",
+        "columns": [("request", "Loan Request"), ("from_status", "From"), ("to_status", "To"), ("action", "Action"), ("actor", "Actor"), ("occurred_at", "Occurred")],
+        "search": ["request__number", "action", "reason"],
+        "form_fields": [],
+        "select_related": ["request__employee", "actor"],
+        "creatable": False,
+        "editable": False,
+        "deletable": False,
+    },
+    "employee-loan-schedule-snapshots": {
+        "model": hr_models.EmployeeLoanScheduleSnapshot,
+        "title": "Employee Loan Schedule Snapshots",
+        "singular": "Loan Schedule Snapshot",
+        "columns": [("request", "Loan Request"), ("version", "Version"), ("calculation_method", "Calculation"), ("principal", "Principal"), ("total_interest", "Interest"), ("total_repayment", "Total"), ("generated_at", "Generated")],
+        "search": ["request__number", "calculation_method"],
+        "form_fields": [],
+        "select_related": ["request__employee", "generated_by"],
+        "creatable": False,
+        "editable": False,
+        "deletable": False,
+        "defer": ["schedule"],
+    },
+    "hr-country-policies": {
+        "model": hr_models.HRCountryPolicyProfile,
+        "title": "HR Country Policies",
+        "singular": "HR Country Policy",
+        "columns": [("company", "Company"), ("country_code", "Country"), ("effective_date", "Effective Date"), ("active", "Active")],
+        "search": ["company__name", "country_code"],
+        "form_fields": ["company", "country_code", "effective_date", "active", "policy_settings"],
+        "select_related": ["company"],
     },
 })
 
@@ -1921,6 +2055,12 @@ HR_DETAIL_ENTITY_CONFIG["attendance-integrity-cases"].update({
     },
 })
 
+if "job-positions" in HR_DETAIL_ENTITY_CONFIG:
+    HR_DETAIL_ENTITY_CONFIG["job-positions"]["form_fields"] = [
+        *HR_DETAIL_ENTITY_CONFIG["job-positions"].get("form_fields", []),
+        "recruitment_pipeline",
+    ]
+
 HR_DETAIL_ENTITY_CONFIG["employee-lifecycle-tasks"].update({
     "title": "Employee Lifecycle Checklist Tasks",
     "singular": "Lifecycle Checklist Task",
@@ -1995,7 +2135,7 @@ HR_DETAIL_ENTITY_CONFIG["payroll-disbursements"].update({
     "workflow_locked_statuses": set(hr_models.PayrollDisbursement.Status.values),
     "workflow": {
         "confirm-payment": {
-            "label": "Confirm Bank Payment",
+            "label": "Confirm Payment",
             "from": [hr_models.PayrollDisbursement.Status.GENERATED],
             "to": hr_models.PayrollDisbursement.Status.COMPLETED,
             "primary": True,
@@ -2006,7 +2146,7 @@ HR_DETAIL_ENTITY_CONFIG["payroll-disbursements"].update({
     "columns": [
         ("reference", "Reference"), ("payroll_run", "Payroll Run"),
         ("amount", "Amount"), ("prepared_count", "Payslips"),
-        ("payment_reference", "Bank Reference"), ("status", "Status"),
+        ("payment_reference", "Payment Reference"), ("status", "Status"),
     ],
     "select_related": ["payroll_run"],
     "form_template": "hr/payroll_form.html",
@@ -2170,4 +2310,64 @@ HR_DETAIL_ENTITY_CONFIG["attendance-integrity-cases"].update({
         ("reviewed_by", "Reviewed By"), ("reviewed_at", "Reviewed At"),
     ],
     "select_related": ["company", "employee", "attendance", "reviewed_by", "disciplinary_case"],
+})
+
+HR_DETAIL_ENTITY_CONFIG.update({
+    "recruitment-pipelines": {
+        "model": hr_models.RecruitmentPipeline,
+        "title": "Recruitment Pipelines",
+        "singular": "Recruitment Pipeline",
+        "columns": [("code", "Code"), ("name", "Pipeline"), ("company", "Company"), ("active", "Active")],
+        "search": ["code", "name"],
+        "form_fields": ["company", "code", "name", "description", "active"],
+        "select_related": ["company"],
+    },
+    "recruitment-stages": {
+        "model": hr_models.RecruitmentStage,
+        "title": "Recruitment Stages",
+        "singular": "Recruitment Stage",
+        "columns": [("pipeline", "Pipeline"), ("code", "Code"), ("name", "Stage"), ("sequence", "Sequence"), ("category", "Category"), ("assessment_required", "Assessment"), ("sla_days", "SLA Days"), ("active", "Active")],
+        "search": ["code", "name", "pipeline__code"],
+        "form_fields": ["pipeline", "code", "name", "sequence", "category", "is_initial", "assessment_required", "assessment_type", "passing_score", "sla_days", "active"],
+        "select_related": ["pipeline"],
+    },
+    "recruitment-stage-assessments": {
+        "model": hr_models.RecruitmentStageAssessment,
+        "title": "Recruitment Stage Assessments",
+        "singular": "Stage Assessment",
+        "columns": [("stage", "Stage"), ("code", "Code"), ("name", "Assessment"), ("provider", "Provider"), ("assessment_type", "Type"), ("required", "Required"), ("active", "Active")],
+        "search": ["code", "name", "provider", "stage__name"],
+        "form_fields": ["stage", "code", "name", "provider", "assessment_type", "sequence", "required", "active", "configuration"],
+        "select_related": ["stage", "stage__pipeline"],
+    },
+    "recruitment-stage-history": {
+        "model": hr_models.RecruitmentStageHistory,
+        "title": "Recruitment Stage History",
+        "singular": "Stage History",
+        "columns": [("application", "Application"), ("from_stage", "From"), ("to_stage", "To"), ("movement_type", "Movement"), ("source", "Source"), ("actor", "Actor"), ("entered_at", "Entered")],
+        "search": ["application__candidate__name", "from_stage__name", "to_stage__name", "reason"],
+        "form_fields": [],
+        "select_related": ["company", "application__candidate", "from_stage", "to_stage", "actor"],
+        "creatable": False,
+        "editable": False,
+        "deletable": False,
+    },
+    "recruitment-application-assessments": {
+        "model": hr_models.RecruitmentApplicationAssessment,
+        "title": "Recruitment Application Assessments",
+        "singular": "Application Assessment",
+        "columns": [("application", "Application"), ("stage", "Stage"), ("name", "Assessment"), ("provider", "Provider"), ("status", "Status"), ("score", "Score"), ("assigned_at", "Assigned")],
+        "search": ["application__candidate__name", "name", "provider", "external_reference"],
+        "form_fields": ["application", "stage", "configuration", "assessment_key", "name", "provider", "assessment_type", "passing_score", "assessment_url", "external_reference"],
+        "select_related": ["company", "application__candidate", "application__job_position", "stage", "configuration"],
+        "workflow": {
+            "assign": {"label": "Assign", "from": ["queued"], "to": "assigned", "handler": transition_recruitment_assessment},
+            "submit": {"label": "Submit Result", "from": ["assigned", "in_progress"], "to": "submitted", "handler": transition_recruitment_assessment, "score_label": "Score"},
+            "retry": {"label": "Retry", "from": ["failed", "cancelled"], "to": "queued", "handler": transition_recruitment_assessment},
+            "cancel": {"label": "Cancel", "from": ["queued", "assigned", "in_progress"], "to": "cancelled", "handler": transition_recruitment_assessment},
+        },
+        "workflow_handler_receives_action": True,
+        "workflow_locked_statuses": {"submitted", "passed", "failed", "cancelled"},
+        "deletable": False,
+    },
 })

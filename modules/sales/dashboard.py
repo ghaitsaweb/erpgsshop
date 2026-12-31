@@ -8,6 +8,9 @@ from django.db.models import (
     BigIntegerField,
     CharField,
     Count,
+    DecimalField,
+    ExpressionWrapper,
+    F,
     OuterRef,
     Subquery,
     Sum,
@@ -15,7 +18,7 @@ from django.db.models import (
 from django.db.models.functions import Cast, Coalesce, TruncMonth
 from django.utils import timezone
 
-from core.models import SaleOrder
+from core.models import SaleOrder, SaleOrderLine
 from modules.organization.context import get_current_context, scope_queryset
 from modules.organization.models import Branch, RecordOrganizationScope
 
@@ -286,6 +289,72 @@ def _revenue_trend(visible_orders, end):
     }
 
 
+def _hmx_sales_tiles(visible_orders, revenue_orders):
+    """Return the bounded operational tiles used by HMX master-sale."""
+    pending_invoice = (
+        visible_orders.filter(
+            status__in=(SaleOrder.Status.SALE, SaleOrder.Status.CLOSED),
+            invoice_accounting__settlement_invoice__status__in=("draft", "posted"),
+        )
+        .annotate(
+            invoice_balance=ExpressionWrapper(
+                F("invoice_accounting__settlement_invoice__total")
+                - F("invoice_accounting__settlement_invoice__paid_amount"),
+                output_field=DecimalField(max_digits=18, decimal_places=2),
+            )
+        )
+        .aggregate(value=Sum("invoice_balance"))["value"]
+        or Decimal("0")
+    )
+    open_quotation_value = (
+        visible_orders.filter(
+            status__in=(SaleOrder.Status.DRAFT, SaleOrder.Status.SENT, SaleOrder.Status.TO_APPROVE)
+        ).aggregate(value=Sum("total"))["value"]
+        or Decimal("0")
+    )
+    top_customers = list(
+        revenue_orders.values("customer_id", "customer__name")
+        .annotate(value=Sum("total"), order_count=Count("pk"))
+        .order_by("-value", "customer__name")[:5]
+    )
+    confirmed_orders = list(
+        revenue_orders.select_related("customer")
+        .order_by("-confirmation_date", "-pk")[:8]
+    )
+    top_products = list(
+        SaleOrderLine.objects.filter(
+            order_id__in=revenue_orders.values("pk"),
+            display_type="",
+            product_id__isnull=False,
+        )
+        .values("product_id", "product__sku", "product__name")
+        .annotate(
+            value=Sum(
+                ExpressionWrapper(
+                    F("quantity") * F("unit_price"),
+                    output_field=DecimalField(max_digits=18, decimal_places=2),
+                )
+            )
+        )
+        .order_by("-value", "product__name")[:5]
+    )
+    return {
+        "pending_invoice_value": pending_invoice,
+        "pending_invoice_label": _money(pending_invoice),
+        "open_quotation_value": open_quotation_value,
+        "open_quotation_label": _money(open_quotation_value),
+        "top_customers": [
+            {**row, "value_label": _money(row["value"]), "name": row["customer__name"]}
+            for row in top_customers
+        ],
+        "confirmed_orders": confirmed_orders,
+        "top_products": [
+            {**row, "value_label": _money(row["value"]), "name": row["product__name"]}
+            for row in top_products
+        ],
+    }
+
+
 def build_sales_dashboard(user, params, *, context=None, today=None):
     """Return fixed-query, date-bounded Sales analytics for the active branches."""
     context = context or get_current_context()
@@ -359,6 +428,7 @@ def build_sales_dashboard(user, params, *, context=None, today=None):
     selected_branch_count = len(tuple(getattr(context, "active_branch_ids", ()) or ()))
     gross_sales = revenue + promo_savings
     promo_share = promo_savings / gross_sales * 100 if gross_sales else Decimal("0")
+    hmx_tiles = _hmx_sales_tiles(visible_orders, revenue_orders)
     metrics = [
         {
             "key": "revenue",
@@ -407,4 +477,5 @@ def build_sales_dashboard(user, params, *, context=None, today=None):
         "branch_count": selected_branch_count,
         "statuses": statuses,
         "trend": _revenue_trend(visible_orders, end),
+        **hmx_tiles,
     }

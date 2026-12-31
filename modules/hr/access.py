@@ -10,6 +10,7 @@ from django.db.models import Q
 from django.db.models.expressions import RawSQL
 
 from core.models import Company, Employee
+from modules.finance.access import ACCOUNTING_MANAGER, ACCOUNTING_SUPER_USER
 
 
 HR_SUPER_USER = "HR Super User"
@@ -66,6 +67,15 @@ PAYROLL_ENTITIES = {
     "payroll-liabilities",
     "payroll-disbursement-details",
     "payroll-disbursement-liabilities",
+    "hr-country-policies",
+}
+ACCOUNTING_PAYROLL_ENTITIES = {
+    "payroll-disbursements",
+    "payroll-disbursement-lines",
+    "payroll-disbursement-details",
+    "payroll-disbursement-liabilities",
+    "payroll-liabilities",
+    "payroll-accounting-events",
 }
 FINANCE_ENTITIES = {
     "expenses",
@@ -83,6 +93,14 @@ FINANCE_ENTITIES = {
     "advance-limit-consumptions",
     "expense-limit-consumptions",
     "employee-loan-offers",
+    "cash-advance-disbursements",
+    "cash-advance-returns",
+    "travel-request-lines",
+    "expense-claim-attachments",
+    "expense-claim-tax-lines",
+    "expense-reimbursements",
+    "employee-loan-request-history",
+    "employee-loan-schedule-snapshots",
     "expense-product-categories",
 }
 CAREER_ENTITIES = {
@@ -203,6 +221,20 @@ HR_SCOPED_ENTITIES = {
     "recruitment-interview-history",
     "recruitment-interview-notifications",
     "recruitment-offers",
+    "recruitment-pipelines",
+    "recruitment-stages",
+    "recruitment-stage-assessments",
+    "recruitment-stage-history",
+    "recruitment-application-assessments",
+    "cash-advance-disbursements",
+    "cash-advance-returns",
+    "travel-request-lines",
+    "expense-claim-attachments",
+    "expense-claim-tax-lines",
+    "expense-reimbursements",
+    "employee-loan-request-history",
+    "employee-loan-schedule-snapshots",
+    "hr-country-policies",
     "recruitment-scorecard-templates",
     "recruitment-scorecard-criteria",
     "recruitment-interview-panels",
@@ -364,7 +396,17 @@ HR_SCOPED_ENTITIES = {
 }
 
 HR_GLOBAL_SCOPE_MODELS = set()
-HR_MODEL_SCOPE_LOOKUPS = {}
+HR_MODEL_SCOPE_LOOKUPS = {
+    "cashadvancedisbursement": ("advance__employee_id", "employee"),
+    "cashadvancereturn": ("advance__employee_id", "employee"),
+    "travelrequestline": ("request__employee_id", "employee"),
+    "hrexpenseclaimattachment": ("expense__employee_id", "employee"),
+    "hrexpenseclaimtaxline": ("expense__employee_id", "employee"),
+    "hrexpensereimbursement": ("expense__employee_id", "employee"),
+    "employeeloanrequesthistory": ("request__employee_id", "employee"),
+    "employeeloanschedulesnapshot": ("request__employee_id", "employee"),
+    "hrcountrypolicyprofile": ("company_id", "company"),
+}
 HR_ACCESS_EXTENSIONS = {}
 
 
@@ -466,6 +508,8 @@ def can_hr_entity_action(user, entity, action):
     groups = _group_names(user)
     if groups & FULL_HR_GROUPS:
         return True
+    if entity in ACCOUNTING_PAYROLL_ENTITIES and groups & {ACCOUNTING_SUPER_USER, ACCOUNTING_MANAGER}:
+        return action in {"view", "change"}
     if entity in PAYROLL_ENTITIES and PAYROLL_ADMIN in groups:
         return True
     if entity in FINANCE_ENTITIES and FINANCE_MANAGER in groups:

@@ -14,12 +14,68 @@ from .models import (
     TalentPool,
     SuccessionPlan,
     PerformanceCycle,
+    PerformanceCyclePhase,
     PerformanceFeedbackRequest,
     PerformanceGoal,
     PerformanceGoalCheckIn,
+    PerformanceReviewPhase,
     PerformanceReviewSnapshot,
     PerformanceReview,
 )
+
+
+def ensure_default_performance_cycle_phases(cycle):
+    """Create the HMX-shaped phase skeleton when a legacy cycle has none."""
+    if cycle.phases.filter(active=True).exists():
+        return list(cycle.phases.filter(active=True).order_by("sequence", "pk"))
+    phase_specs = (
+        (10, "PLANNING", "Planning", PerformanceCyclePhase.PhaseType.PLANNING, PerformanceCyclePhase.ReviewerGroup.HR),
+        (20, "SELF_REVIEW", "Self Review", PerformanceCyclePhase.PhaseType.SELF_REVIEW, PerformanceCyclePhase.ReviewerGroup.EMPLOYEE),
+        (30, "MANAGER_REVIEW", "Manager Review", PerformanceCyclePhase.PhaseType.MANAGER_REVIEW, PerformanceCyclePhase.ReviewerGroup.MANAGER),
+        (40, "CALIBRATION", "Calibration", PerformanceCyclePhase.PhaseType.CALIBRATION, PerformanceCyclePhase.ReviewerGroup.HR),
+        (50, "PUBLICATION", "Publication", PerformanceCyclePhase.PhaseType.PUBLICATION, PerformanceCyclePhase.ReviewerGroup.HR),
+    )
+    phases = [
+        PerformanceCyclePhase(
+            cycle=cycle,
+            sequence=sequence,
+            code=code,
+            name=name,
+            phase_type=phase_type,
+            reviewer_group=reviewer_group,
+            planned_start_date=cycle.planned_start_date,
+            planned_end_date=cycle.planned_end_date,
+            minimum_reviewers=1,
+            maximum_reviewers=1,
+            required=True,
+            active=True,
+        )
+        for sequence, code, name, phase_type, reviewer_group in phase_specs
+    ]
+    PerformanceCyclePhase.objects.bulk_create(phases)
+    return list(cycle.phases.filter(active=True).order_by("sequence", "pk"))
+
+
+def ensure_performance_review_phases(review):
+    """Materialize phase progress and resolve employee/manager reviewers."""
+    phases = ensure_default_performance_cycle_phases(review.cycle)
+    existing = {row.phase_id: row for row in review.phases.all()}
+    rows = []
+    for phase in phases:
+        if phase.pk in existing:
+            continue
+        reviewer = None
+        if phase.reviewer_group == PerformanceCyclePhase.ReviewerGroup.EMPLOYEE:
+            reviewer = review.employee
+        elif phase.reviewer_group == PerformanceCyclePhase.ReviewerGroup.MANAGER:
+            reviewer = review.reviewer
+        else:
+            explicit = phase.reviewer_rules.filter(active=True).select_related("reviewer").order_by("sequence", "pk").first()
+            reviewer = explicit.reviewer if explicit else None
+        rows.append(PerformanceReviewPhase(review=review, phase=phase, reviewer=reviewer))
+    if rows:
+        PerformanceReviewPhase.objects.bulk_create(rows, ignore_conflicts=True)
+    return list(review.phases.select_related("phase", "reviewer").order_by("phase__sequence", "pk"))
 
 
 def transition_performance_cycle(cycle, action, actor, _request=None):
@@ -36,6 +92,8 @@ def transition_performance_cycle(cycle, action, actor, _request=None):
         raise ValidationError("That performance cycle transition is not available from its current status.")
     if action == "submit" and not cycle.participants.exists():
         raise ValidationError("Add at least one employee before submitting the performance cycle.")
+    if action == "submit":
+        ensure_default_performance_cycle_phases(cycle)
     if action == "activate" and not cycle.goals.exists():
         raise ValidationError("Add at least one goal before activating the performance cycle.")
     if action == "close" and timezone.localdate() < cycle.planned_end_date:
@@ -126,6 +184,13 @@ def transition_performance_review(review, action, actor, _request=None):
         raise ValidationError("That performance review transition is not available from its current status.")
     if review.cycle.status != PerformanceCycle.Status.ACTIVE:
         raise ValidationError("A performance review can only be completed while its cycle is active.")
+    review_phases = ensure_performance_review_phases(review)
+    if action == "start" and review_phases:
+        first = review_phases[0]
+        if first.status == PerformanceReviewPhase.Status.PENDING:
+            first.status = PerformanceReviewPhase.Status.IN_PROGRESS
+            first.started_at = timezone.now()
+            first.save(update_fields=["status", "started_at", "updated_at"])
     score_was_computed = False
     if action == "complete" and review.score <= 0:
         computed_score = review.calculate_competency_score()
@@ -138,6 +203,12 @@ def transition_performance_review(review, action, actor, _request=None):
             raise ValidationError("Enter a review score or competency rating greater than zero before completing the review.")
     if action == "complete":
         review.validate_feedback_reviewer_scheme()
+        completed_at = timezone.now()
+        for phase in review_phases:
+            if phase.status not in {PerformanceReviewPhase.Status.SKIPPED, PerformanceReviewPhase.Status.APPROVED}:
+                phase.status = PerformanceReviewPhase.Status.SUBMITTED
+                phase.completed_at = completed_at
+                phase.save(update_fields=["status", "completed_at", "updated_at"])
     feedback_score, feedback_response_count = review.calculate_feedback_summary()
     review.feedback_score = feedback_score
     review.feedback_response_count = feedback_response_count
@@ -160,7 +231,7 @@ def transition_performance_review_snapshot(snapshot, action, actor, _request=Non
     snapshot.state = PerformanceReviewSnapshot.State.PUBLISHED
     snapshot.published_at = timezone.now()
     snapshot.published_by = actor
-    snapshot.save(update_fields=["score", "feedback_score", "feedback_response_count", "competency_score", "strengths", "development_plan", "payload", "state", "published_at", "published_by", "updated_at"])
+    snapshot.save(update_fields=["score", "feedback_score", "feedback_response_count", "competency_score", "kpi_score", "strengths", "development_plan", "payload", "state", "published_at", "published_by", "updated_at"])
     return snapshot
 
 

@@ -49,7 +49,7 @@ was changed by this audit.
 | Purchase budget | `core_purchase_budget` + `kernel_purchase_budget` | `modules.purchase.budget`, `ProductBudget`, reservation/commitment ledger | ADAPTED | PR approval reserves budget idempotently; PO confirmation commits only its own value and transfers only the matching PR hold; cancel/reject releases PO commitment without reopening the PR hold; close retains received value and releases the unreceived remainder. HMX's full budget header/monthly-allocation UI and kernel currency-ledger internals remain adapted rather than 1:1. |
 | Construction Purchase allocation | `core_construction_purchase` | `modules.construction.procurement`, Construction cost sheet/resource, Purchase lifecycle hooks | ADAPTED / HMX-PARTIAL | Material Demand creates/reconciles one PR and one resource allocation idempotently; approved PR exposure is reserved, confirmed PO exposure takes over the reservation, and cancel/reject/close paths rebuild the metrics. The full HMX construction header fields, tender/subcontract lanes, UoM policy, and budget wizard remain unverified. |
 | Construction Purchase → Inventory receipt bridge | `core_construction_purchase_inventory` | `modules.construction.procurement`, Purchase receiving lifecycle | ADAPTED / HMX-PARTIAL | PO-line provenance carries the Construction allocation; posted receipt quantities update Construction delivered metrics and cancellation clears active exposure. The full HMX Stock Demand/Transfer extensions and backorder/view behavior remain unverified. |
-| Manufacturing, intercompany, SG, MCP | extension modules listed above | No complete local owner established | NOT VERIFIED | Presence of similarly named records is not behavioral parity. Each extension requires its own owner, workflow, security, side-effect, UI, and rollback audit. |
+| Manufacturing, intercompany, SG, MCP | `gs_manuf_purchase`, `gs_intercomp_sale_purchase`, `gs_purchase_sg`, `gs_purchase_mcp` | ADAPTED | Each lane now has a physical owner add-on, scoped workflow/API boundary, bounded side effects, and atomic failure behavior. Intercompany supports both Sale → Purchase Request and Purchase → Sale Order handoffs. Exact HMX source commit/runtime remains outside the local worktree evidence boundary. |
 | Philippines Purchase print | `core_purchase_ph` | generic PDF hook + `modules.purchase.localized_reports` + Finance `CountryTaxProfile` | ADAPTED | PH taxpayer name, registered address, VAT REG TIN, printing actor/time, and configured software name/version are injected into Purchase Order and RFQ PDFs only when an active PH company tax profile exists. Focused DB test remains pending the reusable test-database rebuild. |
 
 ## Six-track execution record — 29 December 2026
@@ -69,8 +69,8 @@ was changed by this audit.
 - **Dashboard/visualisation:** analytics breakdowns expose bounded percentage
   shares and render a bar chart in the generic AppHub analytics shell.
 - **Extension owners:** the owner ledger is recorded in
-  `docs/hmx-purchase-extension-owner-audit.md`; absent manufacturing,
-  intercompany, SG, and MCP owners remain explicitly **NOT VERIFIED**. The
+  `docs/hmx-purchase-extension-owner-audit.md`; Manufacturing, intercompany,
+  SG, and MCP now have physical `gs_` owners with bounded local contracts. The
   adapted Construction Purchase/Inventory bridge and core Purchase Budget
   side-effect slice are recorded separately below as **ADAPTED / HMX-PARTIAL**.
 - **Regression/performance:** `manage.py check`, Purchase migration drift,

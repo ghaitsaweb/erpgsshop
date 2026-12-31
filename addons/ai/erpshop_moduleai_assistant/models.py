@@ -12,7 +12,7 @@ from django.core.exceptions import ValidationError
 from django.db import models
 from django.utils import timezone
 
-from core.models import Company, TimeStampedModel
+from core.models import Company, Contact, TimeStampedModel
 from modules.organization.models import Branch
 
 
@@ -534,6 +534,32 @@ class AIHashyInteractionSignalOutbox(TimeStampedModel):
         super().save(*args, **kwargs)
 
 
+class AIWorkEpisodeInteractionSignal(TimeStampedModel):
+    """Link an interaction signal to the episode it explains."""
+
+    episode = models.ForeignKey(AIWorkEpisode, on_delete=models.CASCADE, related_name="interaction_signal_links")
+    interaction_signal = models.OneToOneField(
+        AIHashyInteractionSignalOutbox, on_delete=models.CASCADE, related_name="episode_link"
+    )
+    event_id = models.CharField(max_length=160, unique=True, db_index=True)
+    database_alias = models.CharField(max_length=255, blank=True, db_index=True)
+    actor_user_key = models.CharField(max_length=64, blank=True, db_index=True)
+    model_key = models.CharField(max_length=128, blank=True, db_index=True)
+    record_scope_token = models.CharField(max_length=255, blank=True, db_index=True)
+    workflow_scope = models.CharField(max_length=128, blank=True, db_index=True)
+    semantic_bucket = models.CharField(max_length=64, blank=True, db_index=True)
+    semantic_confidence = models.FloatField(default=0)
+    evidence_strength = models.CharField(max_length=32, blank=True)
+    occurred_at = models.DateTimeField(blank=True, null=True, db_index=True)
+    link_status = models.CharField(max_length=32, default="linked", db_index=True)
+    link_confidence = models.FloatField(default=1.0)
+    link_reason = models.CharField(max_length=128, blank=True)
+    payload = models.JSONField(default=dict, blank=True)
+
+    class Meta:
+        ordering = ["-occurred_at", "-created_at"]
+
+
 class AIDigestCategory(TimeStampedModel):
     company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="ai_digest_categories")
     name = models.CharField(max_length=100)
@@ -660,6 +686,36 @@ class AIDigestRecord(TimeStampedModel):
 
     def __str__(self):
         return self.summary or self.source_ref or "AI digest"
+
+
+class AIDigestRun(TimeStampedModel):
+    class Status(models.TextChoices):
+        PENDING = "pending", "Pending"
+        RUNNING = "running", "Running"
+        COMPLETED = "completed", "Completed"
+        PARTIAL = "partial", "Partial"
+        FAILED = "failed", "Failed"
+        SKIPPED = "skipped", "Skipped"
+
+    run_key = models.CharField(max_length=128, unique=True, default=uuid.uuid4, editable=False, db_index=True)
+    rule = models.ForeignKey(AIDigestRule, on_delete=models.SET_NULL, blank=True, null=True, related_name="runs")
+    rule_key = models.CharField(max_length=100, db_index=True)
+    detector_key = models.CharField(max_length=255, blank=True, db_index=True)
+    owner_module = models.CharField(max_length=255, blank=True, db_index=True)
+    trigger_type = models.CharField(max_length=20)
+    idempotency_key = models.CharField(max_length=255, unique=True, db_index=True)
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.PENDING, db_index=True)
+    scheduled_for = models.DateTimeField(blank=True, null=True, db_index=True)
+    started_at = models.DateTimeField(default=timezone.now, db_index=True)
+    finished_at = models.DateTimeField(blank=True, null=True)
+    result_count = models.IntegerField(default=0)
+    result_state = models.CharField(max_length=32, blank=True)
+    error_code = models.CharField(max_length=64, blank=True)
+    error_message = models.TextField(blank=True)
+    metadata = models.JSONField(default=dict, blank=True)
+
+    class Meta:
+        ordering = ["-started_at", "-pk"]
 
 
 class AIKnowledgeDocument(TimeStampedModel):
@@ -966,3 +1022,286 @@ class AIKnowledgeRecordModelMapping(TimeStampedModel):
 
     def __str__(self):
         return self.display_name or self.record_model
+
+
+class AIBaileysPartner(TimeStampedModel):
+    """Normalized WhatsApp phone projection for the local customer master."""
+
+    contact = models.OneToOneField(Contact, on_delete=models.CASCADE, related_name="ai_baileys_partner")
+    mobile_number_normalized = models.CharField(max_length=64, blank=True, db_index=True)
+
+    class Meta:
+        ordering = ["contact__name", "pk"]
+
+    @staticmethod
+    def normalize_mobile(value):
+        digits = "".join(char for char in str(value or "") if char.isdigit())
+        if not digits:
+            return ""
+        if digits.startswith("0"):
+            return f"62{digits[1:]}"
+        if digits.startswith("8"):
+            return f"62{digits}"
+        return digits
+
+    def save(self, *args, **kwargs):
+        self.mobile_number_normalized = self.normalize_mobile(self.contact.phone)
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return str(self.contact)
+
+
+class AIBaileysSalesPerson(TimeStampedModel):
+    class Status(models.TextChoices):
+        DRAFT = "draft", "Draft"
+        PAIRED = "paired", "Paired"
+        CONNECTED = "connected", "Connected"
+        DISCONNECTED = "disconnected", "Disconnected"
+        ERROR = "error", "Error"
+
+    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="ai_baileys_sales_people")
+    name = models.CharField(max_length=160)
+    owner_user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, blank=True, null=True)
+    company_ref = models.CharField(max_length=128, blank=True)
+    wa_session_id = models.CharField(max_length=128, blank=True, db_index=True)
+    phone_number = models.CharField(max_length=64, blank=True)
+    status = models.CharField(max_length=32, choices=Status.choices, default=Status.DRAFT)
+    last_qr_requested_at = models.DateTimeField(blank=True, null=True)
+    last_status_checked_at = models.DateTimeField(blank=True, null=True)
+    last_connected_at = models.DateTimeField(blank=True, null=True)
+    last_disconnected_at = models.DateTimeField(blank=True, null=True)
+    last_error = models.TextField(blank=True)
+    notes = models.TextField(blank=True)
+    active = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ["name", "pk"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["company", "wa_session_id"],
+                condition=models.Q(wa_session_id__gt=""),
+                name="ai_baileys_sales_session_uniq",
+            )
+        ]
+        indexes = [models.Index(fields=["company", "status", "active"], name="ai_baileys_sales_scope")]
+
+    def __str__(self):
+        return self.name or self.wa_session_id or "Baileys Sales Person"
+
+
+class AIBaileysConversation(TimeStampedModel):
+    class CustomerValidationStatus(models.TextChoices):
+        UNVALIDATED = "unvalidated", "Unvalidated"
+        VALID_CUSTOMER = "valid_customer", "Valid Customer"
+        NOT_CUSTOMER = "not_customer", "Not Customer"
+        UNKNOWN_PHONE = "unknown_phone", "Unknown Phone"
+        ERROR = "error", "Error"
+
+    class DigestStatus(models.TextChoices):
+        DRAFT = "draft", "Draft"
+        READY = "ready", "Ready"
+        QUEUED = "queued", "Queued"
+        PROCESSING = "processing", "Processing"
+        GENERATED = "generated", "Generated"
+        IGNORED = "ignored", "Ignored"
+        ERROR = "error", "Error"
+
+    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="ai_baileys_conversations")
+    name = models.CharField(max_length=180, blank=True)
+    hm_service_id = models.CharField(max_length=128, blank=True, db_index=True)
+    sales_person = models.ForeignKey(
+        AIBaileysSalesPerson, on_delete=models.SET_NULL, blank=True, null=True, related_name="conversations"
+    )
+    wa_session_id = models.CharField(max_length=128, blank=True, db_index=True)
+    chat_ref = models.CharField(max_length=180, blank=True, db_index=True)
+    chat_display_name = models.CharField(max_length=180, blank=True)
+    chat_phone_number = models.CharField(max_length=64, blank=True)
+    normalized_chat_phone_number = models.CharField(max_length=64, blank=True, db_index=True)
+    customer_validation_status = models.CharField(
+        max_length=32, choices=CustomerValidationStatus.choices, default=CustomerValidationStatus.UNVALIDATED
+    )
+    customer = models.ForeignKey(Contact, on_delete=models.SET_NULL, blank=True, null=True, related_name="ai_baileys_conversations")
+    digest_status = models.CharField(max_length=32, choices=DigestStatus.choices, default=DigestStatus.DRAFT)
+    latest_digest = models.ForeignKey(
+        "AIBaileysSalesDigest", on_delete=models.SET_NULL, blank=True, null=True, related_name="source_conversations"
+    )
+    message_count = models.PositiveIntegerField(default=0)
+    incoming_count = models.PositiveIntegerField(default=0)
+    outgoing_count = models.PositiveIntegerField(default=0)
+    last_message_at = models.DateTimeField(blank=True, null=True)
+    last_digest_at = models.DateTimeField(blank=True, null=True)
+    last_digest_error = models.TextField(blank=True)
+    raw_payload = models.JSONField(default=dict, blank=True)
+    transcript_snapshot = models.TextField(blank=True)
+    notes = models.TextField(blank=True)
+
+    class Meta:
+        ordering = ["-last_message_at", "-created_at", "-pk"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["company", "wa_session_id", "chat_ref"],
+                condition=models.Q(wa_session_id__gt="") & models.Q(chat_ref__gt=""),
+                name="ai_baileys_conversation_identity_uniq",
+            )
+        ]
+        indexes = [
+            models.Index(fields=["company", "digest_status", "last_message_at"], name="ai_baileys_digest_scan"),
+            models.Index(fields=["company", "normalized_chat_phone_number"], name="ai_baileys_phone_scope"),
+        ]
+
+    @staticmethod
+    def normalize_phone(value):
+        return AIBaileysPartner.normalize_mobile(value)
+
+    def __str__(self):
+        return self.name or self.chat_display_name or self.chat_ref or "Baileys WhatsApp Conversation"
+
+
+class AIBaileysMessage(TimeStampedModel):
+    class Direction(models.TextChoices):
+        INCOMING = "incoming", "Incoming"
+        OUTGOING = "outgoing", "Outgoing"
+        SYSTEM = "system", "System"
+
+    class MessageType(models.TextChoices):
+        TEXT = "text", "Text"
+        IMAGE = "image", "Image"
+        DOCUMENT = "document", "Document"
+        AUDIO = "audio", "Audio"
+        OTHER = "other", "Other"
+
+    conversation = models.ForeignKey(AIBaileysConversation, on_delete=models.CASCADE, related_name="messages")
+    direction = models.CharField(max_length=16, choices=Direction.choices, default=Direction.INCOMING)
+    message_type = models.CharField(max_length=32, choices=MessageType.choices, default=MessageType.TEXT)
+    text = models.TextField(blank=True)
+    caption = models.TextField(blank=True)
+    sender_phone = models.CharField(max_length=64, blank=True)
+    sender_name = models.CharField(max_length=160, blank=True)
+    provider_message_id = models.CharField(max_length=160, blank=True, db_index=True)
+    idempotency_key = models.CharField(max_length=255, blank=True, db_index=True)
+    message_timestamp = models.DateTimeField(default=timezone.now)
+    received_at = models.DateTimeField(default=timezone.now)
+    media_key = models.CharField(max_length=160, blank=True)
+    media_url = models.CharField(max_length=512, blank=True)
+    media = models.JSONField(default=dict, blank=True)
+    raw_payload = models.JSONField(default=dict, blank=True)
+
+    class Meta:
+        ordering = ["message_timestamp", "pk"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["idempotency_key"],
+                condition=models.Q(idempotency_key__gt=""),
+                name="ai_baileys_message_idempotency_uniq",
+            )
+        ]
+
+    def __str__(self):
+        return self.text or self.provider_message_id or "Baileys Message"
+
+
+class AIBaileysSalesDigest(TimeStampedModel):
+    class Status(models.TextChoices):
+        DRAFT = "draft", "Draft"
+        SIMULATED = "simulated", "Simulated"
+        SENT = "sent", "Sent to Hashy"
+        ERROR = "error", "Error"
+
+    name = models.CharField(max_length=180, blank=True)
+    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="ai_baileys_sales_digests")
+    conversation = models.ForeignKey(AIBaileysConversation, on_delete=models.CASCADE, related_name="sales_digests")
+    sales_person = models.ForeignKey(AIBaileysSalesPerson, on_delete=models.SET_NULL, blank=True, null=True, related_name="sales_digests")
+    customer = models.ForeignKey(Contact, on_delete=models.SET_NULL, blank=True, null=True, related_name="ai_baileys_sales_digests")
+    status = models.CharField(max_length=32, choices=Status.choices, default=Status.DRAFT)
+    summary = models.TextField(blank=True)
+    customer_intent = models.TextField(blank=True)
+    sentiment = models.CharField(max_length=64, blank=True)
+    buying_signals = models.JSONField(default=list, blank=True)
+    objections = models.JSONField(default=list, blank=True)
+    recommended_follow_up = models.TextField(blank=True)
+    next_action = models.CharField(max_length=128, blank=True)
+    urgency = models.CharField(max_length=32, blank=True)
+    confidence_score = models.FloatField(default=0)
+    evidence = models.JSONField(default=list, blank=True)
+    message_count = models.PositiveIntegerField(default=0)
+    source_message_from = models.DateTimeField(blank=True, null=True)
+    source_message_to = models.DateTimeField(blank=True, null=True)
+    hashy_request_id = models.CharField(max_length=180, blank=True)
+    digest_payload = models.JSONField(default=dict, blank=True)
+    hashy_response = models.JSONField(default=dict, blank=True)
+    error_message = models.TextField(blank=True)
+
+    class Meta:
+        ordering = ["-created_at", "-pk"]
+        indexes = [models.Index(fields=["company", "status", "-created_at"], name="ai_baileys_digest_recent")]
+
+    def __str__(self):
+        return self.name or self.summary or "Baileys Sales Digest"
+
+
+class AIBaileysTranscriptOutbox(TimeStampedModel):
+    class State(models.TextChoices):
+        PENDING = "pending", "Pending"
+        PROCESSING = "processing", "Processing"
+        DONE = "done", "Done"
+        FAILED = "failed", "Failed"
+
+    conversation = models.ForeignKey(AIBaileysConversation, on_delete=models.CASCADE, related_name="transcript_outbox")
+    projection_key = models.CharField(max_length=255, unique=True, db_index=True)
+    state = models.CharField(max_length=16, choices=State.choices, default=State.PENDING, db_index=True)
+    payload = models.JSONField(default=dict, blank=True)
+    attempts = models.PositiveIntegerField(default=0)
+    error = models.TextField(blank=True)
+    locked_at = models.DateTimeField(blank=True, null=True)
+    next_attempt_at = models.DateTimeField(default=timezone.now, db_index=True)
+    processed_at = models.DateTimeField(blank=True, null=True)
+
+    class Meta:
+        ordering = ["next_attempt_at", "pk"]
+
+    @classmethod
+    def enqueue(cls, conversation_id, message_id):
+        return cls.objects.update_or_create(
+            projection_key=f"baileys-transcript:{conversation_id}:{message_id}",
+            defaults={"conversation_id": conversation_id, "payload": {"message_id": message_id}, "state": cls.State.PENDING},
+        )[0]
+
+    def claim(self):
+        self.state = self.State.PROCESSING
+        self.locked_at = timezone.now()
+        self.attempts += 1
+        self.save(update_fields=["state", "locked_at", "attempts", "updated_at"])
+
+    def mark_done(self):
+        self.state = self.State.DONE
+        self.processed_at = timezone.now()
+        self.error = ""
+        self.save(update_fields=["state", "processed_at", "error", "updated_at"])
+
+    def mark_failed(self, error, max_attempts=5, base_delay_seconds=10):
+        self.state = self.State.FAILED
+        self.error = str(error)[:4000]
+        self.next_attempt_at = timezone.now() + timezone.timedelta(seconds=base_delay_seconds * (2 ** min(self.attempts, 6)))
+        if self.attempts < max_attempts:
+            self.state = self.State.PENDING
+        self.save(update_fields=["state", "error", "next_attempt_at", "updated_at"])
+
+
+class AIBaileysWhatsAppQRWizard(TimeStampedModel):
+    """Server-side QR pairing state; machine secrets never reach the browser."""
+
+    sales_person = models.ForeignKey(AIBaileysSalesPerson, on_delete=models.CASCADE, related_name="qr_wizards")
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="ai_baileys_qr_wizards")
+    session_key = models.CharField(max_length=160, blank=True)
+    qr_code_data_uri = models.TextField(blank=True)
+    pairing_instruction = models.TextField(blank=True)
+    login_status = models.CharField(max_length=32, default="qr_ready")
+    login_success = models.BooleanField(default=False)
+    closed_at = models.DateTimeField(blank=True, null=True)
+
+    class Meta:
+        ordering = ["-created_at", "-pk"]
+
+    def __str__(self):
+        return f"{self.sales_person} · {self.login_status}"

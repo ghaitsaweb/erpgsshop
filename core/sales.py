@@ -143,12 +143,18 @@ def get_sale_quotation_validity_days(company_id):
 
 
 def get_default_sale_order_type(company_id):
-    return (
+    order_type = (
         SaleOrderType.objects.filter(origin=SaleOrderType.Origin.SALES)
         .filter(Q(companies__isnull=True) | Q(companies__pk=company_id))
         .order_by("name", "pk")
         .distinct()
         .first()
+    )
+    if order_type is not None:
+        return order_type
+    return SaleOrderType.objects.create(
+        name="Standard Sales",
+        origin=SaleOrderType.Origin.SALES,
     )
 
 

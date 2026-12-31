@@ -10,6 +10,9 @@
         <div class="form-command-actions">
           {% include "core/_record_navigator.html" %}
           <a class="btn btn-secondary" href="{% url 'entity_list' entity %}">Cancel</a>
+          {% if entity == 'inventory-pickings' and object %}<a class="btn btn-secondary" href="{% url 'inventory_picking_scanner' object.pk %}">Mobile Scanner</a>{% endif %}
+          {% if entity == 'inventory-picking-batches' and object %}<a class="btn btn-secondary" href="{% url 'inventory_picking_batch_scanner' object.pk %}">Batch Scanner</a>{% endif %}
+          {% if entity == 'inventory-stock-counts' and object %}<a class="btn btn-secondary" href="{% url 'inventory_stock_count_scanner' object.pk %}">Mobile Scanner</a>{% endif %}
           {% for link in record_links %}<a class="btn {% if link.primary %}btn-primary{% else %}btn-secondary{% endif %}" href="{{ link.url }}">{{ link.label }}</a>{% endfor %}
           {% if workflow_locked %}<span class="document-state status-{{ current_status }}">{% if current_status %}Locked · {{ object.get_status_display|default:current_status|title }}{% else %}Read only{% endif %}</span>{% else %}<button class="btn btn-primary" type="submit" form="entity-main-form">Save {{ config.singular }}</button>{% endif %}
           {% for action in workflow_actions %}
@@ -93,8 +96,8 @@
                 <summary class="btn {% if action.primary %}btn-primary{% else %}btn-secondary{% endif %}">{{ action.label }}</summary>
                 <form method="post" action="{% url 'document_action' entity object.pk action.key %}">
                   {% csrf_token %}
-                  <label for="payment-reference">Bank payment reference *</label>
-                  <input id="payment-reference" class="form-control" type="text" name="payment_reference" maxlength="160" required>
+                  <label for="payment-reference">Payment reference</label>
+                  <input id="payment-reference" class="form-control" type="text" name="payment_reference" value="{{ object.payment_reference }}" maxlength="160">
                   <button class="btn {% if action.primary %}btn-primary{% else %}btn-secondary{% endif %} btn-block" type="submit">{{ action.label }}</button>
                 </form>
               </details>
@@ -318,4 +321,7 @@
   {% endif %}
   {% block entity_extra %}{% endblock %}
 {% endblock %}
-{% block extra_js %}<script src="{% static 'js/image-field-preview.js' %}" defer></script>{% endblock %}
+{% block extra_js %}
+  <script src="{% static 'js/image-field-preview.js' %}" defer></script>
+  {% for asset in config.extra_js_assets %}<script src="{% static asset %}" defer></script>{% endfor %}
+{% endblock %}

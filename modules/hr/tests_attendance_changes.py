@@ -9,7 +9,13 @@ from django.utils import timezone
 
 from core.models import Attendance, Company, Employee
 from modules.hr.access import HR_MANAGER
-from modules.hr.models import AttendanceChangeRequest, HRWorkflowAudit
+from modules.hr.models import (
+    AttendanceChangeRequest,
+    HRWorkflowAudit,
+    ScheduleAssignment,
+    Shift,
+    WorkSchedule,
+)
 from modules.hr.security import ensure_hr_roles
 
 from .attendance_changes import transition_attendance_change_request
@@ -24,6 +30,25 @@ class AttendanceChangeRequestWorkflowTests(TestCase):
         self.company = Company.objects.create(code="ACR", name="Attendance Company")
         self.employee = Employee.objects.create(company=self.company, employee_id="ACR-1", name="Attendance Employee")
         self.today = timezone.localdate()
+        shift = Shift.objects.create(
+            company=self.company,
+            code="ACR-SHIFT",
+            name="Attendance Test Shift",
+            start_time=time(8),
+            end_time=time(17),
+        )
+        self.schedule = WorkSchedule.objects.create(
+            company=self.company,
+            code="ACR-SCHEDULE",
+            name="Attendance Test Schedule",
+            shift=shift,
+            working_days="Mon,Tue,Wed,Thu,Fri,Sat,Sun",
+        )
+        ScheduleAssignment.objects.create(
+            employee=self.employee,
+            schedule=self.schedule,
+            date_start=self.today - timedelta(days=365),
+        )
 
     def _request(self, **changes):
         values = {
@@ -160,6 +185,11 @@ class AttendanceChangeRequestWorkflowTests(TestCase):
                 company=self.company,
                 employee_id=f"ACR-SCALE-{suffix}",
                 name=f"Scale Employee {suffix}",
+            )
+            ScheduleAssignment.objects.create(
+                employee=employee,
+                schedule=self.schedule,
+                date_start=self.today - timedelta(days=365),
             )
             Attendance.objects.bulk_create(
                 [

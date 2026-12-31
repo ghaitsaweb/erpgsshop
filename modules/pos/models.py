@@ -140,6 +140,7 @@ class POSOrder(TimeStampedModel):
         "POSDevice", on_delete=models.SET_NULL, blank=True, null=True, related_name="orders"
     )
     number = models.CharField(max_length=40, unique=True)
+    client_request_id = models.CharField(max_length=64, blank=True, null=True, unique=True)
     customer = models.ForeignKey(Contact, on_delete=models.SET_NULL, blank=True, null=True, related_name="pos_orders")
     order_type = models.CharField(max_length=16, choices=OrderType.choices, default=OrderType.RETAIL)
     restaurant_table = models.ForeignKey(RestaurantTable, on_delete=models.SET_NULL, blank=True, null=True, related_name="orders")
@@ -224,6 +225,36 @@ class POSOrderLine(TimeStampedModel):
 
     def __str__(self):
         return f"{self.order.number} · {self.product.sku}"
+
+
+class POSReturnLine(TimeStampedModel):
+    class Status(models.TextChoices):
+        AUTHORIZED = "authorized", "Authorized"
+        COMPLETED = "completed", "Completed"
+        CANCELLED = "cancelled", "Cancelled"
+
+    return_reference = models.CharField(max_length=64)
+    source_order = models.ForeignKey(POSOrder, on_delete=models.PROTECT, related_name="return_lines")
+    source_line = models.ForeignKey(POSOrderLine, on_delete=models.PROTECT, related_name="return_lines")
+    return_type = models.CharField(max_length=20, choices=POSOrder.RETURN_TYPE_CHOICES, default="return")
+    quantity = models.DecimalField(max_digits=18, decimal_places=3, default=0)
+    refund_amount = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+    replacement_product = models.ForeignKey(Product, on_delete=models.PROTECT, blank=True, null=True, related_name="pos_replacement_lines")
+    replacement_quantity = models.DecimalField(max_digits=18, decimal_places=3, default=0)
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.AUTHORIZED)
+    notes = models.TextField(blank=True)
+
+    class Meta:
+        ordering = ["-created_at", "id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["return_reference", "source_line"],
+                name="unique_pos_return_line_reference",
+            )
+        ]
+
+    def __str__(self):
+        return f"{self.return_reference} · {self.source_line}"
 
 
 class KitchenTicket(TimeStampedModel):

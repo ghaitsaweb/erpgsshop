@@ -69,6 +69,7 @@ from .models import (
     PurchaseRemarkTemplate,
     PurchaseReturnRequest,
     PurchaseSetting,
+    PurchaseStockDemand,
     PurchaseTeam,
     PurchaseTender,
     PurchaseTenderLine,
@@ -1145,6 +1146,114 @@ def _stockable(line):
     return line.product.product_type == Product.ProductType.STOCKABLE
 
 
+def _stock_demand_status(demanded_quantity, fulfilled_quantity):
+    if fulfilled_quantity >= demanded_quantity:
+        return PurchaseStockDemand.Status.FULFILLED
+    if fulfilled_quantity > ZERO:
+        return PurchaseStockDemand.Status.PARTIAL
+    return PurchaseStockDemand.Status.PLANNED
+
+
+def plan_purchase_stock_demands(purchase_request, actor=None):
+    """Create or refresh one stock demand per approved stockable PR line."""
+
+    del actor
+    locked = (
+        PurchaseRequest.objects.select_related("destination_warehouse")
+        .get(pk=_pk(purchase_request))
+    )
+    lines = _require_bounded(
+        list(
+            PurchaseRequestLine.objects.filter(request_id=locked.pk)
+            .select_related("product", "destination_warehouse")
+            .order_by("pk")[: MAX_PURCHASE_DOCUMENT_LINES + 1]
+        ),
+        limit=MAX_PURCHASE_DOCUMENT_LINES,
+        label="Purchase Request stock demand",
+    )
+    for line in lines:
+        if (
+            not line.product_id
+            or not _stockable(line)
+            or line.line_status in {PurchaseRequestLine.Status.REJECTED, PurchaseRequestLine.Status.CLOSED}
+        ):
+            continue
+        warehouse_id = line.destination_warehouse_id or locked.destination_warehouse_id
+        if not warehouse_id:
+            continue
+        demanded = line.approved_quantity if line.approved_quantity > ZERO else line.quantity
+        demand = (
+            PurchaseStockDemand.objects.select_for_update()
+            .filter(request_line_id=line.pk, warehouse_id=warehouse_id)
+            .order_by("pk")
+            .first()
+        )
+        if demand is None:
+            PurchaseStockDemand.objects.create(
+                request_line_id=line.pk,
+                warehouse_id=warehouse_id,
+                required_date=line.expected_date or locked.required_date,
+                demanded_quantity=demanded,
+                fulfilled_quantity=ZERO,
+                status=PurchaseStockDemand.Status.PLANNED,
+            )
+        else:
+            demand.demanded_quantity = max(demand.demanded_quantity, demanded, demand.fulfilled_quantity)
+            demand.required_date = line.expected_date or locked.required_date
+            demand.status = _stock_demand_status(demand.demanded_quantity, demand.fulfilled_quantity)
+            demand.save(update_fields=["demanded_quantity", "required_date", "status", "updated_at"])
+    return list(
+        PurchaseStockDemand.objects.filter(request_line__request_id=locked.pk)
+        .select_related("request_line", "warehouse")
+        .order_by("required_date", "pk")
+    )
+
+
+def _fulfill_purchase_stock_demands_for_receipt(
+    receipt_lines,
+    accepted_by_order_line,
+    *,
+    receipt_warehouse_id=None,
+):
+    """Apply posted receipt quantities to their originating PR demands."""
+
+    order_line_ids = [line_id for line_id, quantity in accepted_by_order_line.items() if quantity > ZERO]
+    if not order_line_ids:
+        return
+    provenance = {
+        row["order_line_id"]: row["purchase_request_line_id"]
+        for row in PurchaseOrderLinePricingProvenance.objects.filter(
+            order_line_id__in=order_line_ids,
+            purchase_request_line__isnull=False,
+        ).values("order_line_id", "purchase_request_line_id")
+    }
+    if not provenance:
+        return
+    receipt_warehouse_id = receipt_warehouse_id or receipt_lines[0].receipt.warehouse_id
+    request_line_quantities = defaultdict(Decimal)
+    for order_line_id, quantity in accepted_by_order_line.items():
+        request_line_id = provenance.get(order_line_id)
+        if request_line_id:
+            request_line_quantities[request_line_id] += quantity
+    demands = list(
+        PurchaseStockDemand.objects.select_for_update()
+        .filter(
+            request_line_id__in=request_line_quantities,
+            warehouse_id=receipt_warehouse_id,
+        )
+        .order_by("request_line_id", "pk")
+    )
+    for demand in demands:
+        remaining = max(demand.demanded_quantity - demand.fulfilled_quantity, ZERO)
+        quantity = min(request_line_quantities[demand.request_line_id], remaining)
+        if quantity <= ZERO:
+            continue
+        demand.fulfilled_quantity += quantity
+        demand.status = _stock_demand_status(demand.demanded_quantity, demand.fulfilled_quantity)
+        demand.save(update_fields=["fulfilled_quantity", "status", "updated_at"])
+        request_line_quantities[demand.request_line_id] -= quantity
+
+
 def _require_bounded(rows, *, limit, label):
     if len(rows) > limit:
         raise ValidationError(f"{label} exceeds the operational limit of {limit} rows.")
@@ -1267,6 +1376,8 @@ def purchase_request_before_workflow(*, instance, action, actor):
         line_queryset.exclude(
             line_status__in=[PurchaseRequestLine.Status.REJECTED, PurchaseRequestLine.Status.EXPIRED]
         ).update(line_status=PurchaseRequestLine.Status.CLOSED, updated_at=now)
+    if action == "approve":
+        plan_purchase_stock_demands(instance, actor=actor)
     from modules.construction.procurement import sync_construction_purchase_request_allocations
 
     sync_construction_purchase_request_allocations(instance)
@@ -1403,6 +1514,7 @@ def approve_purchase_request_lines(purchase_request, *, decisions, actor=None, r
     from modules.apphub.workflow_hooks import run_before_workflow_hooks
 
     run_before_workflow_hooks(locked, "stock-check-approve", actor)
+    plan_purchase_stock_demands(locked, actor=actor)
     locked.refresh_from_db(fields=["status", "updated_at"])
     locked._approval_advanced = not outcome.completed
     locked._approval_instance_id = outcome.instance.pk
@@ -8460,6 +8572,7 @@ def transition_purchase_tender(tender, action, actor=None, *, reason=""):
         sources, target = transitions[action]
         if locked.status not in sources:
             raise ValidationError("That Tender action is not available in the current state.")
+        previous_status = locked.status
         if action == "submit" and locked.evaluation_weight_total != 100:
             raise ValidationError("Tender evaluation criteria weights must total exactly 100%.")
         if action == "open-bids":
@@ -8478,6 +8591,10 @@ def transition_purchase_tender(tender, action, actor=None, *, reason=""):
             locked.save(update_fields=["status", "publish_date", "updated_at"])
         else:
             locked.save(update_fields=["status", "updated_at"])
+        if action == "publish" and actor is not None:
+            from .workflow_extensions import purchase_tender_action_audit
+
+            purchase_tender_action_audit(locked, action, actor, previous_status)
         if action == "open-submission" and locked.method == PurchaseTender.Method.PQTE:
             sync_tender_document_completion(locked)
         if action == "evaluate":
@@ -10689,6 +10806,11 @@ def receive_goods_receipt(receipt, actor):
         order_line.updated_at = now
         changed_order_lines.append(order_line)
     PurchaseOrderLine.objects.bulk_update(changed_order_lines, ["received_quantity", "updated_at"])
+    _fulfill_purchase_stock_demands_for_receipt(
+        receipt_lines,
+        accepted_by_order_line,
+        receipt_warehouse_id=locked.warehouse_id,
+    )
 
     from modules.construction.procurement import sync_construction_purchase_order_allocations
 
@@ -10726,6 +10848,77 @@ def cancel_goods_receipt(receipt, actor=None):
     locked.status = GoodsReceipt.Status.CANCELLED
     locked.save(update_fields=["status", "updated_at"])
     return locked
+
+
+@transaction.atomic
+def create_purchase_inventory_transfer_from_receipt(receipt, destination_warehouse, actor=None):
+    """Prepare a transfer for the untransferred accepted quantity of a receipt.
+
+    The helper is deliberately idempotent by quantity: a partial receipt or a
+    retry creates only the remaining transfer lines. Posting still goes
+    through the normal ready → dispatch → complete transfer workflow.
+    """
+
+    del actor
+    locked = (
+        GoodsReceipt.objects.select_for_update()
+        .select_related("warehouse", "order")
+        .get(pk=_pk(receipt))
+    )
+    if locked.status != GoodsReceipt.Status.RECEIVED:
+        raise ValidationError("Inventory transfers can only be prepared from a posted goods receipt.")
+    destination_id = getattr(destination_warehouse, "pk", destination_warehouse)
+    destination = Warehouse.objects.get(pk=destination_id)
+    if destination.company_id != locked.company_id:
+        raise ValidationError("The transfer destination must belong to the receipt company.")
+    if destination.pk == locked.warehouse_id:
+        raise ValidationError("The transfer destination must differ from the receipt warehouse.")
+    receipt_lines = _require_bounded(
+        list(
+            GoodsReceiptLine.objects.select_for_update()
+            .filter(receipt_id=locked.pk, accepted_quantity__gt=ZERO)
+            .select_related("order_line", "order_line__product")
+            .order_by("pk")[: MAX_PURCHASE_DOCUMENT_LINES + 1]
+        ),
+        limit=MAX_PURCHASE_DOCUMENT_LINES,
+        label="Goods receipt transfer",
+    )
+    transfer_lines = []
+    for receipt_line in receipt_lines:
+        moved = (
+            PurchaseInventoryTransferLine.objects.filter(receipt_line_id=receipt_line.pk)
+            .exclude(transfer__status=PurchaseInventoryTransfer.Status.CANCELLED)
+            .aggregate(total=Sum("quantity"))["total"]
+            or ZERO
+        )
+        remaining = receipt_line.accepted_quantity - moved
+        if remaining > ZERO:
+            transfer_lines.append((receipt_line, remaining))
+    if not transfer_lines:
+        raise ValidationError("All accepted receipt quantities have already been transferred.")
+    reference = f"PIT-{locked.number}-{uuid4().hex[:8].upper()}"[:60]
+    transfer = PurchaseInventoryTransfer.objects.create(
+        receipt_id=locked.pk,
+        reference=reference,
+        source_warehouse_id=locked.warehouse_id,
+        destination_warehouse_id=destination.pk,
+        transfer_date=timezone.localdate(),
+        status=PurchaseInventoryTransfer.Status.DRAFT,
+        notes=f"Prepared from goods receipt {locked.number}.",
+    )
+    PurchaseInventoryTransferLine.objects.bulk_create(
+        [
+            PurchaseInventoryTransferLine(
+                transfer_id=transfer.pk,
+                receipt_line_id=receipt_line.pk,
+                product_id=receipt_line.order_line.product_id,
+                quantity=quantity,
+            )
+            for receipt_line, quantity in transfer_lines
+        ]
+    )
+    transfer._created_transfer_line_count = len(transfer_lines)
+    return transfer
 
 
 def _locked_transfer_with_lines(transfer):

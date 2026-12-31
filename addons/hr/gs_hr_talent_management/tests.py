@@ -178,6 +178,8 @@ class TalentManagementFoundationTests(TestCase):
         with self.assertRaisesMessage(ValidationError, "KPI must belong"):
             goal.full_clean()
 
+        self.cycle.status = PerformanceCycle.Status.ACTIVE
+        self.cycle.save(update_fields=["status", "updated_at"])
         review = PerformanceReview.objects.create(
             company=self.company,
             cycle=self.cycle,
@@ -590,7 +592,7 @@ class TalentManagementFoundationTests(TestCase):
         )
         with self.assertRaisesMessage(ValidationError, "requires at least 1"):
             transition_performance_review(review, "complete", self.reviewer)
-        PerformanceFeedbackRequest.objects.create(
+        feedback = PerformanceFeedbackRequest.objects.create(
             review=review,
             reviewer=self.reviewer,
             reviewer_group=PerformanceFeedbackRequest.ReviewerGroup.MANAGER,
@@ -725,6 +727,8 @@ class TalentManagementFoundationTests(TestCase):
         self.assertEqual(result.box_index, 9)
         self.assertEqual(result.box_label, "Box 9")
 
+        self.cycle.status = PerformanceCycle.Status.ACTIVE
+        self.cycle.save(update_fields=["status", "updated_at"])
         transition_performance_cycle(self.cycle, "close", self.owner)
         self.assertEqual(PerformanceCycle.objects.get(pk=self.cycle.pk).status, PerformanceCycle.Status.CLOSED)
 
@@ -755,7 +759,7 @@ class TalentManagementFoundationTests(TestCase):
             transition_calibration_result(result, "finalize", self.owner)
         approval = CalibrationApproval.objects.create(result=result)
         transition_calibration_approval(approval, "submit", self.owner)
-        transition_calibration_approval(approval, "approve", self.reviewer)
+        transition_calibration_approval(approval, "approve", self.reviewer.user)
         transition_calibration_result(result, "finalize", self.owner)
         result.refresh_from_db()
         self.assertEqual(result.state, CalibrationResult.State.FINALIZED)
@@ -776,7 +780,6 @@ class TalentManagementFoundationTests(TestCase):
             cycle=self.cycle,
             employee=self.employee,
             reviewer=self.reviewer,
-            status=PerformanceReview.Status.COMPLETED,
             score=Decimal("4.25"),
         )
         PerformanceReviewCompetency.objects.create(
@@ -785,6 +788,8 @@ class TalentManagementFoundationTests(TestCase):
             level=self.competency_level,
             weight=Decimal("100"),
         )
+        review.status = PerformanceReview.Status.COMPLETED
+        review.save(update_fields=["status", "updated_at"])
         result = CalibrationResult.objects.create(
             framework=framework,
             review=review,
@@ -929,6 +934,7 @@ class TalentManagementFoundationTests(TestCase):
             check_in_date=self.cycle.planned_end_date,
             target_value=Decimal("100"),
             updated_value=Decimal("60"),
+            confidence_level=Decimal("60"),
             state=PerformanceGoalCheckIn.State.SUBMITTED,
         )
         PerformanceReview.objects.create(
@@ -1241,6 +1247,8 @@ class TalentManagementFoundationTests(TestCase):
             {
                 "performance-cycles",
                 "performance-cycle-participants",
+                "performance-cycle-phases",
+                "performance-cycle-phase-reviewers",
                 "performance-kpis",
                 "performance-kpi-scoring-classes",
                 "performance-kpi-templates",
@@ -1257,6 +1265,7 @@ class TalentManagementFoundationTests(TestCase):
                 "performance-goals",
                 "performance-goal-check-ins",
                 "performance-reviews",
+                "performance-review-phases",
                 "performance-review-competencies",
                 "performance-review-kpis",
                 "performance-review-snapshots",

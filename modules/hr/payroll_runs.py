@@ -13,6 +13,7 @@ from django.db.models import Count, Exists, OuterRef, Q, Subquery, Sum
 from django.utils import timezone
 
 from core.models import Attendance, Employee
+from modules.finance.access import ACCOUNTING_MANAGER, ACCOUNTING_SUPER_USER
 from modules.organization.context import access_scope
 
 from .access import FULL_HR_GROUPS, PAYROLL_ADMIN
@@ -52,12 +53,35 @@ def _authorized_run(run, actor):
         raise ValidationError("The payroll run is outside your company scope.")
 
 
+PAYROLL_PAYMENT_OPERATOR_GROUPS = {
+    PAYROLL_ADMIN,
+    ACCOUNTING_MANAGER,
+    ACCOUNTING_SUPER_USER,
+}
+
+
+def _authorized_payroll_payment(run, actor):
+    """Enforce HMX's payment-posting boundary separately from run access."""
+    if actor.is_superuser:
+        return
+    if not actor.groups.filter(name__in=PAYROLL_PAYMENT_OPERATOR_GROUPS).exists():
+        raise ValidationError(
+            "Only Payroll Admins or Accounting Managers can confirm payroll payments."
+        )
+    if run.company_id not in access_scope(actor)[0]:
+        raise ValidationError("The payroll payment is outside your company scope.")
+
+
 def payroll_run_dates(run):
-    if run.period_line_id:
+    period_line_id = getattr(run, "period_line_id", None)
+    if period_line_id:
         if run.period_line.period_id != run.period_id:
             raise ValidationError("Payroll period line must belong to the selected payroll period.")
         return run.period_line.date_start, run.period_line.date_end
-    return run.period.date_start, run.period.date_end
+    period = getattr(run, "period", None)
+    if period is not None:
+        return period.date_start, period.date_end
+    return run.date_start, run.date_end
 
 
 def _cohort(run):
@@ -477,7 +501,7 @@ def process_payroll_preview_batch(run_id, *, batch_size=200, schedule_next=True)
         encashment = encashments.get(employee_id, Decimal("0.00"))
         overtime_amount = overtime.get(employee_id, Decimal("0.00"))
         gross = result["gross"]
-        allowance = gross - basic - encashment - overtime_amount
+        allowance = result["earnings"] - basic
         net = result["net"]
         issue = "; ".join(result["issues"])[:255]
         if issue:
@@ -785,7 +809,7 @@ def process_payroll_generation_batch(run_id, *, batch_size=200, schedule_next=Tr
     for line in lines:
         snapshot = current_snapshots[line.employee_id]
         components = preview_components[line.pk]
-        gross = sum((row.amount for row in components if row.line_group == PayslipLine.LineGroup.EARNING), Decimal("0"))
+        earnings = sum((row.amount for row in components if row.line_group == PayslipLine.LineGroup.EARNING), Decimal("0"))
         deductions = sum((
             row.amount for row in components
             if row.line_group in {PayslipLine.LineGroup.DEDUCTION, PayslipLine.LineGroup.TAX}
@@ -795,6 +819,7 @@ def process_payroll_generation_batch(run_id, *, batch_size=200, schedule_next=Tr
             row.amount for row in components
             if row.line_group == PayslipLine.LineGroup.CONTRIBUTION or row.is_employer_borne
         ), Decimal("0"))
+        gross = earnings + contributions
         employee_snapshot = employee_snapshots[line.employee_id]
         salary_package_id = run.salary_package_id or (
             snapshot.contract.salary_package_id if snapshot.contract_id else None
@@ -821,10 +846,10 @@ def process_payroll_generation_batch(run_id, *, batch_size=200, schedule_next=Tr
             is_final_computation=closes_period,
             flexible_gross_amount=reference_gross_by_employee[line.employee_id],
             basic_salary=line.basic_salary,
-            allowances=gross - line.basic_salary,
+            allowances=earnings - line.basic_salary,
             deductions=deductions,
             employer_contributions=contributions,
-            net_salary=gross - deductions,
+            net_salary=earnings - deductions,
             generated_at=now,
             calculation_trace={"preview_line_id": line.pk, "engine": "payroll_engine_v1"},
             status=Payslip.Status.GENERATED,
@@ -968,9 +993,13 @@ def post_generated_payroll_accrual(record, actor):
         raise ValidationError("The payroll period changed after preview.")
     totals = Payslip.objects.filter(payroll_run=run).order_by().aggregate(
         count=Count("pk"), basic=Sum("basic_salary"), allowances=Sum("allowances"),
-        deductions=Sum("deductions"), net=Sum("net_salary"),
+        contributions=Sum("employer_contributions"), deductions=Sum("deductions"), net=Sum("net_salary"),
     )
-    gross = (totals["basic"] or Decimal("0.00")) + (totals["allowances"] or Decimal("0.00"))
+    gross = (
+        (totals["basic"] or Decimal("0.00"))
+        + (totals["allowances"] or Decimal("0.00"))
+        + (totals["contributions"] or Decimal("0.00"))
+    )
     deductions = totals["deductions"] or Decimal("0.00")
     net = totals["net"] or Decimal("0.00")
     if totals["count"] != run.generated_count or (

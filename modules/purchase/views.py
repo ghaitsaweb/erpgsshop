@@ -12,7 +12,7 @@ from django.urls import reverse
 from django.utils import timezone
 from django.views.decorators.http import require_GET, require_POST
 
-from core.models import PurchaseOrder
+from core.models import Product, PurchaseOrder, Warehouse
 from modules.approval_workflow.services import can_user_act, pending_approval_for
 
 from .access import (
@@ -39,6 +39,7 @@ from .forms import (
 from .models import (
     BlanketOrder,
     BlanketOrderLine,
+    GoodsReceipt,
     PurchaseDocumentAttachment,
     PurchaseQuotation,
     PurchaseOrderTemplate,
@@ -46,6 +47,9 @@ from .models import (
     PurchaseRequest,
     PurchaseRequestLine,
     PurchaseTender,
+    VendorPricelist,
+    VendorPricelistItem,
+    VendorPricelistTier,
 )
 from .rfq_comparison import compare_purchase_quotations, confirm_quotation_from_comparison
 from .purchase_analysis import (
@@ -62,6 +66,7 @@ from .services import (
     create_purchase_request_re_request,
     create_purchase_request_tender,
     create_purchase_tender_rfqs,
+    create_purchase_inventory_transfer_from_receipt,
     duplicate_purchase_order_template,
     auto_route_purchase_orders,
     auto_route_purchase_quotations,
@@ -256,6 +261,158 @@ def purchase_tender_onchange(request):
                 "target_unit_price": str(product.purchase_price),
             }
         }
+    )
+
+
+@login_required
+@require_GET
+def purchase_vendor_pricelist_onchange(request):
+    """Return HMX-style edit-time defaults for vendor price-list child rows.
+
+    Vendor price-list items and tiers are maintained as separate records in
+    GS Shop, so the generic CRUD form needs a small read-only onchange bridge
+    to reproduce the parent/item defaults that HMX fills while editing.
+    """
+
+    entity = request.GET.get("entity", "").strip()
+    if entity not in {"vendor-pricelist-items", "vendor-pricelist-tiers"}:
+        return JsonResponse({"detail": "Unsupported vendor pricelist onchange."}, status=400)
+    if not can_purchase_entity_action(request.user, entity, "change"):
+        return JsonResponse({"detail": "You do not have permission to edit this pricelist row."}, status=403)
+
+    if entity == "vendor-pricelist-items":
+        pricelist_id = request.GET.get("pricelist_id", "").strip()
+        product_id = request.GET.get("product_id", "").strip()
+        if not pricelist_id.isdigit() or not product_id.isdigit():
+            return JsonResponse({"detail": "Pricelist and Product are required."}, status=400)
+        pricelist = get_object_or_404(
+            scope_purchase_queryset(
+                request.user,
+                "vendor-pricelists",
+                VendorPricelist.objects.select_related("vendor").all(),
+            ),
+            pk=int(pricelist_id),
+        )
+        product = get_object_or_404(
+            Product.objects.filter(active=True, company_id=pricelist.company_id),
+            pk=int(product_id),
+        )
+        item = (
+            VendorPricelistItem.objects.filter(pricelist_id=pricelist.pk, product_id=product.pk)
+            .select_related("product")
+            .first()
+        )
+        defaults = {
+            "uom": product.unit,
+            "vendor_product_name": product.name,
+            "unit_price": str(product.purchase_price),
+            "lead_time_days": "1",
+            "active": True,
+        }
+        if item:
+            defaults.update(
+                {
+                    "uom": item.uom or product.unit,
+                    "vendor_uom": item.vendor_uom,
+                    "vendor_product_code": item.vendor_product_code,
+                    "vendor_product_name": item.vendor_product_name or product.name,
+                    "unit_price": str(item.unit_price),
+                    "lead_time_days": str(item.lead_time_days),
+                    "enforce_moq": item.enforce_moq,
+                    "active": item.active,
+                }
+            )
+        return JsonResponse(
+            {
+                "pricelist": {
+                    "id": pricelist.pk,
+                    "vendor_id": pricelist.vendor_id,
+                    "currency": pricelist.currency,
+                },
+                "product": {
+                    "id": product.pk,
+                    "name": product.name,
+                    "sku": product.sku,
+                    "unit": product.unit,
+                    "purchase_price": str(product.purchase_price),
+                },
+                "item": defaults,
+            }
+        )
+
+    item_id = request.GET.get("item_id", "").strip()
+    if not item_id.isdigit():
+        return JsonResponse({"detail": "Pricelist item is required."}, status=400)
+    item = get_object_or_404(
+        scope_purchase_queryset(
+            request.user,
+            "vendor-pricelist-items",
+            VendorPricelistItem.objects.select_related("pricelist", "product").all(),
+        ),
+        pk=int(item_id),
+    )
+    first_tier = item.tiers.order_by("sequence", "pk").first()
+    return JsonResponse(
+        {
+            "item": {
+                "id": item.pk,
+                "pricelist_id": item.pricelist_id,
+                "product_id": item.product_id,
+                "product_name": item.product.name,
+                "uom": item.uom or item.product.unit,
+                "unit_price": str(item.unit_price),
+                "lead_time_days": str(item.lead_time_days),
+            },
+            "tier": {
+                "minimum_quantity": str(first_tier.minimum_quantity) if first_tier else "0",
+                "maximum_quantity": str(first_tier.maximum_quantity) if first_tier else "0",
+                "tier_price": str(first_tier.effective_price) if first_tier else str(item.unit_price),
+                "free_uom": item.uom or item.product.unit,
+            },
+        }
+    )
+
+
+@login_required
+def purchase_receipt_prepare_inventory_transfer(request, pk):
+    """Prepare the next internal transfer from a posted goods receipt."""
+
+    if not can_purchase_entity_action(request.user, "goods-receipts", "change"):
+        raise Http404
+    receipt = get_object_or_404(
+        scope_purchase_queryset(request.user, "goods-receipts", GoodsReceipt.objects.select_related("warehouse").all()),
+        pk=pk,
+    )
+    destinations = Warehouse.objects.filter(
+        company_id=receipt.company_id,
+        active=True,
+    ).exclude(pk=receipt.warehouse_id).order_by("name")
+    if request.method == "POST":
+        destination_id = request.POST.get("destination_warehouse", "").strip()
+        if not destination_id.isdigit():
+            messages.error(request, "Select a destination warehouse.")
+        else:
+            destination = get_object_or_404(destinations, pk=int(destination_id))
+            try:
+                transfer = create_purchase_inventory_transfer_from_receipt(
+                    receipt,
+                    destination,
+                    request.user,
+                )
+            except ValidationError as exc:
+                messages.error(request, "; ".join(exc.messages))
+            else:
+                messages.success(request, f"Inventory transfer {transfer.reference} prepared.")
+                return redirect("entity_edit", entity="purchase-inventory-transfers", pk=transfer.pk)
+    return render(
+        request,
+        "purchase/prepare_inventory_transfer.html",
+        {
+            "title": "Prepare Inventory Transfer",
+            "receipt": receipt,
+            "destinations": destinations,
+            "cancel_url": reverse("entity_edit", args=["goods-receipts", receipt.pk]),
+        },
     )
 
 

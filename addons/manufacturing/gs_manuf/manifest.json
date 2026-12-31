@@ -1,0 +1,15 @@
+{
+  "slug": "gs-manuf",
+  "name": "GS Manufacturing",
+  "category": "Manufacturing Add-ons",
+  "summary": "HMX core_manuf parity for manufacturing execution, planning, scheduling, traceability, and costing.",
+  "icon": "MFG",
+  "version": "1.0.0",
+  "status": "beta",
+  "enabled": true,
+  "sequence": 22,
+  "dependencies": ["manufacturing", "inventory", "accounting", "sales", "quality"],
+  "django_app": "addons.manufacturing.gs_manuf.apps.GSManufacturingConfig",
+  "urlconf": "addons.manufacturing.gs_manuf.urls",
+  "route": "/apps/manufacturing/"
+}

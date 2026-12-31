@@ -25,4 +25,4 @@ USER erp
 EXPOSE 8000
 
 ENTRYPOINT ["/app/entrypoint.sh"]
-CMD ["gunicorn", "erp_gsshop.wsgi:application", "--bind", "0.0.0.0:8000", "--workers", "2", "--threads", "2", "--timeout", "60"]
+CMD ["daphne", "-b", "0.0.0.0", "-p", "8000", "erp_gsshop.asgi:application"]

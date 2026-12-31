@@ -49,7 +49,6 @@ class JobPositionReviewIntegrationTests(TestCase):
             cycle=cycle,
             employee=employee,
             reviewer=reviewer,
-            status=PerformanceReview.Status.COMPLETED,
             score=Decimal("3.75"),
         )
         PerformanceReviewKPI.objects.create(
@@ -61,6 +60,8 @@ class JobPositionReviewIntegrationTests(TestCase):
             weight=Decimal("100"),
             current_value=Decimal("75"),
         )
+        review.status = PerformanceReview.Status.COMPLETED
+        review.save(update_fields=["status", "updated_at"])
         snapshot = PerformanceReviewSnapshot.objects.create(review=review)
 
         transition_performance_review_snapshot(snapshot, "publish", owner)

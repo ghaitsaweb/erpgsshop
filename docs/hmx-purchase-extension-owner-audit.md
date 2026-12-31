@@ -13,12 +13,12 @@ implemented and bounded, not that the source code is identical.
 | `core_purchase_budget` | `modules.purchase.budget`, `ProductBudget`, reservation/commitment ledger, and budget report | ADAPTED / HMX-PARTIAL | PR reservation, PO commitment take-over, cancel/reject release, close-time received-value retention, idempotency, row locking, and movement audit are covered by the focused Budget suite. HMX's full header/monthly-allocation/kernel-currency UI remains adapted rather than 1:1. |
 | `core_construction_purchase` | `modules.construction.procurement` + Purchase lifecycle hooks | ADAPTED / HMX-PARTIAL | Material Demand → PR is idempotent; approved PR reservation, PO take-over, budget blocking, and terminal-state rebuilds are covered by the focused Construction bridge suite. Full HMX construction header/tender/subcontract/UoM/budget-wizard behavior remains unverified. |
 | `core_construction_purchase_inventory` | `modules.construction.procurement` + Purchase receiving lifecycle | ADAPTED / HMX-PARTIAL | PO provenance updates Construction delivered metrics on receipt and clears active exposure on cancellation. Full HMX Stock Demand/Transfer, backorder, and view behavior remains unverified. |
-| `core_manuf_purchase` | No local manufacturing Purchase owner found | NOT VERIFIED | No manufacturing-specific Purchase module is present in this repository. |
-| `intercomp_sale_purchase` | No local intercompany Purchase owner found | NOT VERIFIED | No intercompany sale/Purchase workflow owner is present; this must not be silently inferred from ordinary Purchase. |
+| `core_manuf_purchase` | `addons.manufacturing.gs_manuf_purchase` | ADAPTED | MRP direct-material shortages hand off to one idempotent draft Purchase Request through the generic after-workflow hook; BOM-covered shortages remain Manufacturing-owned. |
+| `intercomp_sale_purchase` | `addons.intercompany.gs_intercomp_sale_purchase` | ADAPTED | Confirmed/closed Sales Orders and approved Purchase Orders expose scoped counterpart handoffs with explicit target company/customer/warehouse selection and SKU mapping; unmapped products fail atomically. |
 | `core_localization_purchase` | `modules.localization`, `modules.finance.localization_packs`, `addons.purchase.gs_localization_purchase` | ADAPTED | Localization hooks stay outside core Purchase; country-specific behavior is opt-in and company-scoped. |
 | `core_purchase_ph` | `addons.purchase.gs_purchase_ph`, `modules.purchase.localized_reports` | ADAPTED | PH Purchase PDF metadata uses Finance `CountryTaxProfile`; focused DB regression remains pending. |
-| `core_purchase_sg` | No Singapore-specific Purchase owner found | NOT VERIFIED | No SG owner is present in this repository. |
-| `core_purchase_mcp` | No MCP-specific Purchase owner found | NOT VERIFIED | No MCP owner is present in this repository. |
+| `core_purchase_sg` | `addons.purchase.gs_purchase_sg` | ADAPTED | Active SG tax profiles enforce SGD (or configured Purchase currency) and registration number before Purchase Order approval. |
+| `core_purchase_mcp` | `addons.purchase.gs_purchase_mcp` | ADAPTED | Company-scoped, bounded Purchase catalog/snapshot endpoints are available read-only; writes remain behind the governed ERP workflow/MCP approval boundary. |
 
 ## Executed cross-cutting tracks
 

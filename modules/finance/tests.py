@@ -13,7 +13,8 @@ from django.utils import timezone
 
 from core.models import Company, Contact, Employee, Invoice, InvoiceLine, Product
 from modules.apphub.models import ERPApp
-from modules.operations.models import Asset
+from addons.assets.gs_assets.models import Asset
+from modules.organization.models import Branch
 
 from .access import scope_accounting_queryset
 from .dashboard import build_accounting_analytics
@@ -697,6 +698,49 @@ class AccountingServiceTests(TestCase):
         parse_job = parse_bank_statement_job(parse_job)
         self.assertEqual(parse_job.row_count, 1)
         self.assertEqual(parse_job.status, BankStatementParseJob.Status.PARSED)
+
+    def test_partitioned_integration_event_posts_one_journal_per_branch(self):
+        branch_a = Branch.objects.get(company=self.company, is_main=True)
+        branch_b = Branch.objects.create(company=self.company, code="BR-2", name="Second Branch")
+        event = AccountingIntegrationEvent.objects.create(
+            company=self.company,
+            source_module="hr",
+            source_model="gsshop_hr.payrollaccountevent",
+            source_id=99,
+            event_type="accrual",
+            reference="PAYROLL-BRANCH-1",
+            amount=Decimal("150.00"),
+            payload={
+                "journal_id": self.general_journal.pk,
+                "lines": [
+                    {"account_id": self.bank.pk, "debit": "150.00", "credit": "0"},
+                    {"account_id": self.revenue.pk, "debit": "0", "credit": "150.00"},
+                ],
+                "partitions": [
+                    {
+                        "branch_id": branch_a.pk,
+                        "lines": [
+                            {"account_id": self.bank.pk, "debit": "100.00", "credit": "0"},
+                            {"account_id": self.revenue.pk, "debit": "0", "credit": "100.00"},
+                        ],
+                    },
+                    {
+                        "branch_id": branch_b.pk,
+                        "lines": [
+                            {"account_id": self.bank.pk, "debit": "50.00", "credit": "0"},
+                            {"account_id": self.revenue.pk, "debit": "0", "credit": "50.00"},
+                        ],
+                    },
+                ],
+            },
+        )
+
+        posted = post_integration_event(event, self.user)
+        self.assertEqual(posted.status, AccountingIntegrationEvent.Status.POSTED)
+        self.assertEqual(len(posted.payload["journal_entry_ids"]), 2)
+        entries = JournalEntry.objects.filter(pk__in=posted.payload["journal_entry_ids"]).order_by("pk")
+        self.assertEqual(list(entries.values_list("branch_id", flat=True)), [branch_a.pk, branch_b.pk])
+        self.assertEqual(list(entries.values_list("total_debit", flat=True)), [Decimal("100.00"), Decimal("50.00")])
 
         run = CompanyAccountingProvisioningRun.objects.create(
             company=self.other_company, country_code="ID", requested_by=self.user

@@ -25,11 +25,13 @@ from .models import (
     RecruitmentInterview,
     RecruitmentInterviewHistory,
     RecruitmentInterviewEvaluation,
+    RecruitmentInterviewPanel,
     RecruitmentOffer,
     RecruitmentOfferLetter,
     RecruitmentOfferLetterAudit,
     RecruitmentScorecardTemplate,
 )
+from .recruitment_pipeline import move_application_to_stage, resolve_action_stage
 
 
 _FORWARD_TRANSITIONS = {
@@ -296,6 +298,10 @@ def render_offer_letter_placeholders(content, context):
 
 
 def _validate_offer_letter_for_submission(letter):
+    template = letter.template
+    document_content = letter.document_content or template.document_content
+    email_subject = letter.email_subject or template.email_subject
+    email_body = letter.email_body or template.email_body
     missing = {
         field: "This field is required before submission."
         for field in (
@@ -305,12 +311,20 @@ def _validate_offer_letter_for_submission(letter):
             "proposed_joining_date",
             "contract_type",
             "offer_expiration_date",
-            "document_content",
-            "email_subject",
-            "email_body",
         )
         if getattr(letter, field) in (None, "", False)
     }
+    missing.update(
+        {
+            field: "This field is required before submission."
+            for field, value in (
+                ("document_content", document_content),
+                ("email_subject", email_subject),
+                ("email_body", email_body),
+            )
+            if value in (None, "", False)
+        }
+    )
     if missing:
         raise ValidationError(missing)
     if letter.offered_salary < 0:
@@ -321,9 +335,9 @@ def _validate_offer_letter_for_submission(letter):
         raise ValidationError("Merged candidates cannot receive an offering letter.")
     context = _offer_letter_context(letter)
     return {
-        "document_content": render_offer_letter_placeholders(letter.document_content, context),
-        "email_subject": render_offer_letter_placeholders(letter.email_subject, context),
-        "email_body": render_offer_letter_placeholders(letter.email_body, context),
+        "document_content": render_offer_letter_placeholders(document_content, context),
+        "email_subject": render_offer_letter_placeholders(email_subject, context),
+        "email_body": render_offer_letter_placeholders(email_body, context),
         "offered_salary": str(letter.offered_salary),
         "currency": letter.currency,
         "pay_frequency": letter.pay_frequency,
@@ -524,6 +538,14 @@ def transition_recruitment_application(application, action, actor, request=None)
     """Move an application through the controlled recruitment pipeline."""
     if not actor or not getattr(actor, "pk", None):
         raise ValidationError("A user is required to transition an application.")
+    if application.pipeline_id:
+        target_stage = resolve_action_stage(application, action)
+        if target_stage is None:
+            raise ValidationError("That recruitment action has no active destination stage in the pipeline.")
+        reason = (request.POST.get("reason", "") if request is not None else "").strip()
+        if action in {"reject", "withdraw"} and not reason:
+            raise ValidationError("A reason is required for this application action.")
+        return move_application_to_stage(application, target_stage, actor, reason=reason, source="manual")[0]
     with transaction.atomic():
         locked = (
             RecruitmentApplication.objects.select_for_update()

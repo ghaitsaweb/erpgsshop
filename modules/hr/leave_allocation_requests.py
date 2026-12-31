@@ -15,14 +15,14 @@ from .models import (
     HRYear,
     ApprovalStatus,
     LeaveBucket,
-    LeaveAllocation,
+    LeaveAllocationRequest,
     LeaveMovement,
     LeaveRequest,
 )
 
 
 def _requested_days(record):
-    if record.request_type == LeaveAllocation.RequestType.BY_OVERTIME:
+    if record.request_type == LeaveAllocationRequest.RequestType.BY_OVERTIME:
         return Decimal("0")
     proxy = SimpleNamespace(
         employee_id=record.employee_id,
@@ -41,7 +41,7 @@ def _requested_days(record):
 def _validate_request(record):
     if not (record.reason or "").strip():
         raise ValidationError({"reason": "Reason is required before submitting."})
-    if record.request_type == LeaveAllocation.RequestType.BY_OVERTIME:
+    if record.request_type == LeaveAllocationRequest.RequestType.BY_OVERTIME:
         return Decimal("0")
     if not record.leave_type_id:
         raise ValidationError({"leave_type": "Leave Type is required for a By Date request."})
@@ -79,7 +79,7 @@ def transition_leave_allocation_request(record, action, actor, *, decision_note=
     """Run a single allocation-request transition with exactly-once ledger credit."""
     Employee.objects.select_for_update().get(pk=record.employee_id)
     request = (
-        LeaveAllocation.objects.select_for_update()
+        LeaveAllocationRequest.objects.select_for_update()
         .select_related("employee", "leave_type")
         .get(pk=record.pk)
     )

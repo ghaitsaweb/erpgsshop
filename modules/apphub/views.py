@@ -39,6 +39,10 @@ from .workspaces import (
     hr_feature_definition,
 )
 from modules.construction.dashboard import build_construction_analytics
+from modules.construction.access import scope_construction_queryset
+from modules.construction.models import ConstructionTimesheetLine
+from modules.construction.timesheet_export import XLSX_MIMETYPE, build_construction_timesheet_xlsx
+from modules.organization.context import scope_queryset as scope_organization_queryset
 from modules.apphub.domain_dashboards import build_inventory_dashboard, build_manufacturing_dashboard
 from modules.finance.dashboard import build_accounting_analytics
 from modules.finance.report_exports import render_analytics_excel, render_analytics_pdf
@@ -255,7 +259,10 @@ def app_workspace(request, slug):
     request.session["active_erp_app"] = slug
     recent_apps = [item for item in request.session.get("recent_erp_apps", []) if item != slug]
     request.session["recent_erp_apps"] = [slug, *recent_apps][:6]
-    if app.enabled:
+    # Accounting keeps its catalog workspace as the stable landing page so
+    # accountants can reach the complete HMX-style menu before opening a
+    # dashboard leaf. Operational apps retain their dashboard-first launch.
+    if app.enabled and slug != "accounting":
         launch_url = application_launch_url(request.user, slug)
         workspace_url = reverse("app_workspace", args=[slug])
         if launch_url != workspace_url:
@@ -464,7 +471,7 @@ def inventory_feature(request, feature):
 
 @login_required
 def manufacturing_feature(request, feature):
-    from modules.operations.models import ManufacturingOrder
+    from addons.manufacturing.gs_manuf.models import ManufacturingOrder
     return _domain_dashboard(
         request, app_slug="manufacturing", feature=feature, builder=build_manufacturing_dashboard,
         permission_entity="manufacturing-orders", permission_model=ManufacturingOrder,
@@ -639,10 +646,54 @@ def construction_feature(request, feature):
     if not app.enabled:
         messages.info(request, "Install Construction to open this feature.")
         return redirect("app_workspace", slug="construction")
-    analytics = build_construction_analytics(feature, request.user)
+    analytics = build_construction_analytics(feature, request.user, request.GET)
     if analytics is None:
         raise Http404("Construction analytics not found.")
-    return render(request, "apphub/hr_analytics.html", {"app": app, "feature": definition, "analytics": analytics})
+    export_url = ""
+    if feature in {"timesheet-analysis", "my-timesheets"}:
+        export_url = reverse("construction_timesheet_export", args=[feature])
+        query_string = request.GET.urlencode()
+        if query_string:
+            export_url = f"{export_url}?{query_string}"
+    return render(
+        request,
+        "apphub/construction_analytics.html",
+        {"app": app, "feature": definition, "analytics": analytics, "export_url": export_url},
+    )
+
+
+@login_required
+def construction_timesheet_export(request, feature):
+    """Stream a scoped HMX-style Construction Timesheet workbook."""
+    if feature not in {"timesheet-analysis", "my-timesheets"}:
+        raise Http404("Construction Timesheet export not found.")
+    app = get_object_or_404(ERPApp, slug="construction", enabled=True)
+    if not can_access_app(request.user, app.slug):
+        return _app_access_denied(request)
+    lines = scope_construction_queryset(
+        request.user,
+        "construction-timesheet-lines",
+        ConstructionTimesheetLine.objects.all(),
+    )
+    lines = scope_organization_queryset(lines)
+    if feature == "my-timesheets" and not request.user.is_superuser:
+        lines = lines.filter(employee__user=request.user)
+    project_id = request.GET.get("project", "").strip()
+    if project_id.isdecimal():
+        lines = lines.filter(timesheet__project_id=int(project_id))
+    try:
+        workbook, filename = build_construction_timesheet_xlsx(
+            lines,
+            request.GET,
+            user=request.user,
+            company_name="Construction",
+        )
+    except ValidationError as exc:
+        return JsonResponse({"detail": "; ".join(exc.messages)}, status=400)
+    response = HttpResponse(workbook, content_type=XLSX_MIMETYPE)
+    response["Content-Disposition"] = f'attachment; filename="{filename}"'
+    response["X-Content-Type-Options"] = "nosniff"
+    return response
 
 
 def _pos_feature(request, feature, app_slug, analytics_builder):

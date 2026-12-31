@@ -1,0 +1,19 @@
+{% extends "base.html" %}
+{% block title %}Sales Intelligence · ERP GSSHOP{% endblock %}
+{% block page_title %}Sales Intelligence{% endblock %}
+{% block content %}
+  <section class="sales-dash-hero"><div><span class="sales-live-badge"><i></i> Sales intelligence</span><h2>{{ feature.title }}</h2><p>Bounded operational analytics for the selected Sales period.</p></div></section>
+  <nav class="base-view-toggle" aria-label="Sales Intelligence reports">
+    {% for slug, label in analytics.panels %}<a class="btn {% if analytics.panel == slug %}btn-primary{% else %}btn-secondary{% endif %}" href="?panel={{ slug }}">{{ label }}</a>{% endfor %}
+  </nav>
+  {% if analytics.filter_error %}<p class="message error">{{ analytics.filter_error }}</p>{% endif %}
+  <section class="sales-kpi-grid">{% for metric in analytics.metrics %}<article class="sales-kpi sales-kpi-indigo"><div><small>{{ metric.label }}</small><strong>{{ metric.value }}</strong></div></article>{% endfor %}</section>
+  <div class="sales-detail-grid">
+    <section class="sales-insight-card"><p class="sales-section-kicker">AI Insights</p><h2>Actionable signals</h2>{% for insight in analytics.insights %}<p>• {{ insight }}</p>{% endfor %}</section>
+    <section class="sales-insight-card"><p class="sales-section-kicker">Quote Pipeline</p><h2>Quotation stages</h2>{% for row in analytics.quote_pipeline %}<p><strong>{{ row.label }}</strong> · {{ row.count }} · {{ row.value_label }}</p>{% empty %}<p>No open quotations.</p>{% endfor %}</section>
+    <section class="sales-insight-card"><p class="sales-section-kicker">Billing Coverage</p><h2>Confirmed revenue</h2><p>Confirmed: <strong>{{ analytics.billing.confirmed }}</strong></p><p>Billed: <strong>{{ analytics.billing.billed }}</strong></p><p>Gap: <strong>{{ analytics.billing.gap }}</strong></p></section>
+    <section class="sales-insight-card"><p class="sales-section-kicker">Top Products</p><h2>Product opportunity</h2>{% for row in analytics.top_products %}<p><strong>{{ row.product__name }}</strong> · {{ row.quantity }} · {{ row.value_label }}</p>{% empty %}<p>No product sales.</p>{% endfor %}</section>
+    <section class="sales-insight-card"><p class="sales-section-kicker">Salesperson Opportunity</p><h2>Revenue by salesperson</h2>{% for row in analytics.salespeople %}<p><strong>{{ row.salesperson_name }}</strong> · {{ row.order_count }} orders · {{ row.value_label }}</p>{% empty %}<p>No salesperson assignment yet.</p>{% endfor %}</section>
+  </div>
+  <div class="sales-detail-grid"><section class="sales-insight-card"><p class="sales-section-kicker">Quote Follow-up</p><h2>Due quotations</h2>{% for row in analytics.follow_up %}<p><a href="{% url 'entity_edit' 'sales' row.pk %}">{{ row.number }}</a> · {{ row.customer }} · {{ row.validity_date }}</p>{% empty %}<p>No quotation follow-up is due.</p>{% endfor %}</section><section class="sales-insight-card"><p class="sales-section-kicker">Blocked Revenue</p><h2>Orders needing billing</h2>{% for row in analytics.blocked_revenue %}<p><a href="{% url 'entity_edit' 'sales' row.pk %}">{{ row.number }}</a> · {{ row.customer }} · {{ row.total }}</p>{% empty %}<p>No blocked revenue found.</p>{% endfor %}</section></div>
+{% endblock %}

@@ -34,6 +34,7 @@ class CashAdvanceDocumentTests(TestCase):
             "request_date": timezone.localdate().isoformat(),
             "purpose": "Travel",
             "settlement_due_date": "",
+            "disbursement_method": "bank",
             "document_lines-TOTAL_FORMS": "1",
             "document_lines-INITIAL_FORMS": "0",
             "document_lines-MIN_NUM_FORMS": "0",

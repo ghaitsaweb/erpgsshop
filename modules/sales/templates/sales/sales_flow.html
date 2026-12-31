@@ -1,0 +1,10 @@
+{% extends "base.html" %}
+{% block title %}Sales Flow · ERP GSSHOP{% endblock %}
+{% block page_title %}Sales Flow{% endblock %}
+{% block content %}
+  <section class="sales-dash-hero"><div><span class="sales-live-badge"><i></i> Guided execution</span><h2>Sales Flow</h2><p>Follow the HMX-style quotation to cash sequence.</p></div><a class="sales-new-order" href="{% url 'entity_create' 'sales' %}">＋ New Sales Order</a></section>
+  <section class="sales-detail-grid" aria-label="Sales flow steps">
+    {% for step in flow %}<article class="sales-insight-card sales-kpi-{{ step.tone }}"><p class="sales-section-kicker">Step {{ forloop.counter }}</p><h2>{{ step.label }}</h2><strong class="sales-kpi-value">{{ step.count }}</strong><p><a class="btn btn-secondary" href="{{ step.url }}">Open</a></p></article>{% endfor %}
+  </section>
+  <section class="sales-insight-card"><p class="sales-section-kicker">Recommended sequence</p><h2>Quotation → Sales Order → Delivery → Invoice</h2><p>Direct Sales can execute Delivery and Invoice from one confirmation action when stock is available.</p></section>
+{% endblock %}

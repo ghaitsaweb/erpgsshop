@@ -117,6 +117,10 @@ def validate_kpi_template_import(company, content):
     lines_by_template = {}
     levels_by_template = {}
     templates_by_code = {template["code"]: template for template in templates}
+    existing = {
+        template.code: template
+        for template in TalentKPITemplate.objects.filter(company=company, code__in=template_codes)
+    }
     for line in lines:
         kpi = kpis[line["kpi_code"].casefold()]
         template = templates_by_code[line["template_code"]]
@@ -149,10 +153,15 @@ def validate_kpi_template_import(company, content):
             raise ValidationError(f"All KPIs in template {template['code']} must use the same KPI level.")
         template["level"] = next(iter(levels))
         active_lines = [line for line in template_lines if line["active"]]
-        if not active_lines or sum((line["weight"] for line in active_lines), Decimal("0")) != Decimal("100.00"):
+        if (
+            not active_lines
+            or (
+                template["code"] not in existing
+                and sum((line["weight"] for line in active_lines), Decimal("0")) != Decimal("100.00")
+            )
+        ):
             raise ValidationError(f"Active line weightage for template {template['code']} must total 100.00.")
 
-    existing = {template.code: template for template in TalentKPITemplate.objects.filter(company=company, code__in=template_codes)}
     return {
         "kind": "kpi-template",
         "company_id": company.pk,

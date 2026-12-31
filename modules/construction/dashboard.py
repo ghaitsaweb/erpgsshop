@@ -1,5 +1,7 @@
 """Bounded, company-scoped analytics for the Construction workspace."""
 
+from datetime import date
+
 from django.db.models import Avg, Count, DecimalField, ExpressionWrapper, F, Sum
 
 from modules.organization.context import scope_queryset as scope_organization_queryset
@@ -18,6 +20,7 @@ from .models import (
     ConstructionRiskRegister,
     ConstructionTimesheetLine,
 )
+from .reporting import build_construction_daily_site_report, build_construction_s_curve
 
 
 ANALYTIC_FEATURES = {
@@ -35,6 +38,7 @@ ANALYTIC_FEATURES = {
     "my-timesheets",
     "qs-job-order-progress-analysis",
     "contract-analysis",
+    "daily-site-reports",
 }
 
 
@@ -51,14 +55,47 @@ def _status_rows(queryset, field="status"):
     return [{"label": row[field] or "Unassigned", "total": row["total"]} for row in rows]
 
 
-def build_construction_analytics(feature_slug, user):
+def _date_param(params, key):
+    if not params:
+        return None
+    value = params.get(key)
+    try:
+        return date.fromisoformat(value) if value else None
+    except (TypeError, ValueError):
+        return None
+
+
+def build_construction_analytics(feature_slug, user, params=None):
     if feature_slug not in ANALYTIC_FEATURES:
         return None
 
     projects = _scoped(user, "construction-projects", ConstructionProject)
+    if feature_slug == "daily-site-reports":
+        report = build_construction_daily_site_report(projects, params)
+        metrics = report["metrics"]
+        return {
+            "construction_view": True,
+            "metrics": [
+                _metric("Activity Days", metrics["activity_days"], "Distinct site days in the selected range"),
+                _metric("Labour Hours", metrics["labour_hours"], "Timesheet hours", "violet"),
+                _metric("P&M Hours", metrics["pm_hours"], "Plant and equipment actual hours"),
+                _metric("Open Issues", metrics["open_issues"], "Open or in-progress site issues", "amber"),
+            ],
+            "date_from": report["date_from"],
+            "date_to": report["date_to"],
+            "site_report": report,
+            "curve": report.get("curve"),
+            "breakdown_title": "Daily Site Report",
+            "breakdown": [],
+            "recent_title": "Projects",
+            "recent": [],
+        }
     if feature_slug in {"project-gantt", "s-curve"}:
         summary = projects.aggregate(count=Count("id"), value=Sum("contract_value"), average=Avg("progress"))
+        selected = projects.filter(pk=params.get("project")).first() if params and params.get("project", "").isdigit() else projects.order_by("code").first()
+        curve = build_construction_s_curve(selected, _date_param(params, "date_from"), _date_param(params, "date_to")) if selected else None
         return {
+            "construction_view": True,
             "metrics": [
                 _metric("Projects", summary["count"], "Within your company access"),
                 _metric("Contract Value", summary["value"], "Visible construction portfolio", "violet"),
@@ -69,6 +106,7 @@ def build_construction_analytics(feature_slug, user):
             "breakdown": _status_rows(projects),
             "recent_title": "Recently updated projects",
             "recent": list(projects.select_related("customer", "company").order_by("-updated_at")[:8]),
+            "curve": curve,
         }
 
     if feature_slug == "boq-commercial-analysis":

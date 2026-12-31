@@ -68,11 +68,17 @@ class Product(TimeStampedModel):
         CONSUMABLE = "consumable", "Consumable"
         SERVICE = "service", "Service"
 
+    class TrackingType(models.TextChoices):
+        NONE = "none", "No Lot / Serial Tracking"
+        LOT = "lot", "Lot Tracking"
+        SERIAL = "serial", "Serial Tracking"
+
     company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="products")
     sku = models.CharField(max_length=40)
     barcode = models.CharField(max_length=255, unique=True, blank=True, null=True)
     name = models.CharField(max_length=160)
     product_type = models.CharField(max_length=16, choices=ProductType.choices, default=ProductType.STOCKABLE)
+    tracking_type = models.CharField(max_length=16, choices=TrackingType.choices, default=TrackingType.NONE)
     unit = models.CharField(max_length=24, default="Unit")
     sale_price = models.DecimalField(max_digits=18, decimal_places=2, default=0)
     purchase_price = models.DecimalField(max_digits=18, decimal_places=2, default=0)
@@ -989,7 +995,7 @@ def recalculate_sale_order_totals(order):
         output_field=models.DecimalField(max_digits=30, decimal_places=8),
     )
     tax = models.ExpressionWrapper(
-        untaxed * models.F("tax_percent") / Decimal("100"),
+        untaxed * models.F("tax_percent") * Decimal("0.01"),
         output_field=models.DecimalField(max_digits=30, decimal_places=8),
     )
     zero = Decimal("0")

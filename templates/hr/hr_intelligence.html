@@ -1,0 +1,42 @@
+{% extends "base.html" %}
+{% block content %}
+<main class="page-shell">
+  <section class="page-heading">
+    <div>
+      <p class="eyebrow">Human Resources · Intelligence</p>
+      <h1>HR Intelligence</h1>
+      <p class="muted">Evidence-linked workforce, attendance, leave, overtime, payroll, contract, and recruitment signals.</p>
+    </div>
+    <form method="get" class="toolbar-form">
+      <label>From <input type="date" name="date_from" value="{{ analytics.date_from|date:'Y-m-d' }}"></label>
+      <label>To <input type="date" name="date_to" value="{{ analytics.date_to|date:'Y-m-d' }}"></label>
+      <button class="btn btn-primary" type="submit">Apply</button>
+    </form>
+  </section>
+
+  <section class="metric-grid">
+    {% for metric in analytics.metrics %}
+      <article class="metric-card {{ metric.tone }}"><span class="metric-dot"></span><p>{{ metric.label }}</p><strong>{{ metric.value }}</strong><small>{{ metric.detail }}</small></article>
+    {% endfor %}
+  </section>
+
+  <section class="panel">
+    <div class="panel-head"><div><p class="eyebrow">Action queue</p><h2>Evidence-linked HR risks</h2></div><span class="badge">{{ analytics.risk_count }} signals</span></div>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Severity</th><th>Signal</th><th>Evidence</th><th>Recommended action</th><th></th></tr></thead>
+      <tbody>
+        {% for item in analytics.risk_items %}
+          <tr><td><span class="status-pill {{ item.severity|lower }}">{{ item.severity }}</span></td><td><strong>{{ item.title }}</strong><br><small>{{ item.explanation }}</small></td><td>{{ item.count }}</td><td>{{ item.action }}</td><td><a class="btn btn-secondary btn-sm" href="{{ item.url }}">Open</a></td></tr>
+        {% empty %}
+          <tr><td colspan="5" class="empty">No active HR risk signals for this period.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table></div>
+  </section>
+
+  <section class="metric-grid">
+    <article class="panel"><div class="panel-head"><h2>Period evidence</h2></div><dl class="detail-list"><dt>Attendance rows</dt><dd>{{ analytics.summary.attendance.total|default:0 }}</dd><dt>Missing check-outs</dt><dd>{{ analytics.summary.attendance.missing_checkout|default:0 }}</dd><dt>Pending leave</dt><dd>{{ analytics.summary.leave.pending|default:0 }}</dd><dt>Pending overtime</dt><dd>{{ analytics.summary.overtime.pending|default:0 }}</dd></dl></article>
+    <article class="panel"><div class="panel-head"><h2>Readiness</h2></div><dl class="detail-list"><dt>Payroll blockers</dt><dd>{{ analytics.summary.payroll.blockers|default:0 }}</dd><dt>Payroll net</dt><dd>{{ analytics.summary.payroll.net|default:"0.00" }}</dd><dt>Contracts expiring in 30 days</dt><dd>{{ analytics.summary.contracts.expiring_30_days|default:0 }}</dd><dt>Recruitment over SLA</dt><dd>{{ analytics.summary.recruitment.overdue|default:0 }}</dd></dl></article>
+  </section>
+</main>
+{% endblock %}

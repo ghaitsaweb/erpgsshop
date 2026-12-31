@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+{% load static %}
+{% block title %}Mobile Assets · ERP GSSHOP{% endblock %}
+{% block page_title %}Mobile Assets{% endblock %}
+{% block body_class %}asset-mobile-body{% endblock %}
+{% block extra_css %}<link rel="stylesheet" href="{% static 'gs_assets/asset.css' %}">{% endblock %}
+{% block content %}
+<main class="gs-asset-mobile" data-summary-url="{{ summary_url }}" data-assets-url="{{ assets_url }}" data-lookup-url="{{ lookup_url }}" data-control-summary-url="{{ control_summary_url }}" data-control-queue-url="{{ control_queue_url }}">
+  <header class="gs-asset-mobile__hero"><span class="gs-asset-eyebrow">GS Assets · Mobile operator shell</span><h1>Asset on the move</h1><p>Scan an identifier, review custody, and open operational queues from a phone-sized workspace.</p><div class="gs-asset-mobile__links"><a href="{{ dashboard_url }}">Dashboard</a><a href="{{ barcode_url }}">Barcodes</a></div></header>
+  <section class="gs-asset-mobile__scan"><form data-asset-lookup><label for="asset-mobile-search">Scan / search asset</label><div><input id="asset-mobile-search" name="q" type="search" autocomplete="off" placeholder="Code, serial, RFID, QR token"><button type="submit">Find</button></div></form><p data-mobile-message role="status"></p></section>
+  <section class="gs-asset-mobile__metrics" data-mobile-metrics><article><span>Total</span><strong>—</strong></article><article><span>Operational</span><strong>—</strong></article><article><span>Custody</span><strong>—</strong></article><article><span>Open control</span><strong>—</strong></article></section>
+  <section class="gs-asset-mobile__results"><div class="gs-asset-mobile__section-head"><h2>Assets</h2><button type="button" data-refresh-assets>Refresh</button></div><div data-mobile-assets class="gs-asset-mobile__cards"><p class="gs-asset-empty">Loading assets…</p></div></section>
+  <section class="gs-asset-mobile__results"><div class="gs-asset-mobile__section-head"><h2>Control queue</h2><span data-control-status>Loading…</span></div><div data-mobile-queue class="gs-asset-mobile__cards"><p class="gs-asset-empty">Loading control documents…</p></div></section>
+</main>
+<script src="{% static 'gs_assets/asset-mobile.js' %}" defer></script>
+{% endblock %}

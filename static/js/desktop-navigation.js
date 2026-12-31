@@ -23,7 +23,9 @@
     moreMenu.open = false;
     if (!desktopViewport.matches || !primaryMenus.length) return;
 
-    const availableWidth = navigation.clientWidth;
+    // Keep a hard visual buffer before the company/user actions. A menu that
+    // reaches this buffer belongs in More, never underneath the right zone.
+    const availableWidth = Math.max(0, Math.floor(navigation.getBoundingClientRect().width) - 20);
     const moreWidth = moreMenu.querySelector(':scope > summary')?.getBoundingClientRect().width || 72;
     const totalWidth = primaryMenus.reduce((total, menu) => total + menu.getBoundingClientRect().width, 0);
     if (totalWidth <= availableWidth) return;
@@ -34,7 +36,7 @@
       const menuWidth = menu.getBoundingClientRect().width;
       if (usedWidth + menuWidth + moreWidth > availableWidth) {
         menu.hidden = true;
-        overflowMenus[index].hidden = false;
+        if (overflowMenus[index]) overflowMenus[index].hidden = false;
         hasOverflow = true;
       } else {
         usedWidth += menuWidth;
@@ -96,4 +98,23 @@
   });
 
   syncOverflowMenu();
+  window.requestAnimationFrame(syncOverflowMenu);
+  document.fonts?.ready?.then(syncOverflowMenu);
+
+  const resizeObserver = window.ResizeObserver ? new ResizeObserver(() => syncOverflowMenu()) : null;
+  resizeObserver?.observe(navigation);
+
+  const userMenus = [...document.querySelectorAll('[data-user-menu]')];
+  document.addEventListener('click', (event) => {
+    userMenus.forEach((menu) => {
+      if (!menu.contains(event.target)) menu.open = false;
+    });
+  });
+  document.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape') return;
+    const openMenu = userMenus.find((menu) => menu.open);
+    if (!openMenu) return;
+    openMenu.open = false;
+    openMenu.querySelector(':scope > summary')?.focus();
+  });
 })();

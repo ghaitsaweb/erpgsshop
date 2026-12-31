@@ -14,6 +14,7 @@ def register_inventory_approval_adapters():
         "gsshop_inventory.inventorytransfer",
         "gsshop_inventory.inventorylandedcost",
         "gsshop_inventory.inventoryrouteexecution",
+        "gsshop_inventory.inventorypickingbatch",
     ):
         register_approval_adapter(
             model_label,

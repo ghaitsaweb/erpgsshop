@@ -1,0 +1,41 @@
+{% extends "base.html" %}
+{% block title %}Picking Scanner Queue · ERP GSSHOP{% endblock %}
+{% block page_title %}Picking Scanner Queue{% endblock %}
+{% block content %}
+<section class="panel" style="max-width:1100px;margin:auto">
+  <div class="panel-head">
+    <div><p class="eyebrow">Warehouse execution · HMX-style work queue</p><h2>Open Pickings</h2></div>
+  </div>
+  <form method="get" class="stacked-form" style="display:flex;gap:.5rem;align-items:end;flex-wrap:wrap">
+    <label for="picking-search">Reference, destination, or warehouse</label>
+    <input id="picking-search" class="form-control" name="q" value="{{ search }}" autofocus autocomplete="off">
+    <button class="btn btn-primary" type="submit">Search</button>
+  </form>
+  <form method="post" class="stacked-form" style="display:flex;gap:.5rem;align-items:end;flex-wrap:wrap;margin-top:.75rem">
+    {% csrf_token %}
+    <label for="picking-reference">Scan or enter Picking reference</label>
+    <input id="picking-reference" class="form-control" name="reference" value="{{ search }}" autocomplete="off" required>
+    <button class="btn btn-secondary" type="submit">Open Picking</button>
+  </form>
+  {% if error %}<p class="form-error" role="alert">{{ error }}</p>{% endif %}
+  <div class="table-wrap" style="margin-top:1rem">
+    <table>
+      <thead><tr><th>Reference</th><th>Scheduled</th><th>Warehouse</th><th>Destination</th><th>Status</th><th>Action</th></tr></thead>
+      <tbody>
+      {% for picking in pickings %}
+        <tr>
+          <td><strong>{{ picking.reference }}</strong></td>
+          <td>{{ picking.scheduled_date }}</td>
+          <td>{{ picking.warehouse.name }}</td>
+          <td>{{ picking.destination_name|default:"—" }}</td>
+          <td>{{ picking.get_status_display }}</td>
+          <td><a class="btn btn-secondary" href="{% url 'inventory_picking_scanner' picking.pk %}">Scan</a></td>
+        </tr>
+      {% empty %}
+        <tr><td colspan="6">No open Pickings available for scanning.</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+{% endblock %}

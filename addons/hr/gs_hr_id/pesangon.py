@@ -3,7 +3,7 @@ from datetime import date
 from decimal import Decimal, ROUND_HALF_UP
 
 from django.core.exceptions import ValidationError
-from django.db import transaction
+from django.db import connection, transaction
 from django.db.models import Q, Sum
 from django.utils import timezone
 
@@ -734,16 +734,21 @@ def calculate_pesangon_batch(*, company, employee_ids, actor):
             + ", ".join(blocked_names)
         )
 
-    contracts = list(
-        EmploymentContract.objects.filter(
-            employee_id__in=selected_ids,
-            company=locked_company,
-        ).filter(
-            Q(status=EmploymentContract.Status.EXPIRED) | Q(end_date__isnull=False)
-        ).select_related("pesangon_package").order_by(
-            "employee_id", "-end_date", "-pk"
-        ).distinct("employee_id")
+    contracts_query = EmploymentContract.objects.filter(
+        employee_id__in=selected_ids,
+        company=locked_company,
+    ).filter(
+        Q(status=EmploymentContract.Status.EXPIRED) | Q(end_date__isnull=False)
+    ).select_related("pesangon_package").order_by(
+        "employee_id", "-end_date", "-pk"
     )
+    if connection.vendor == "postgresql":
+        contracts = list(contracts_query.distinct("employee_id"))
+    else:
+        latest_contract_by_employee = {}
+        for contract in contracts_query.iterator():
+            latest_contract_by_employee.setdefault(contract.employee_id, contract)
+        contracts = list(latest_contract_by_employee.values())
     contract_by_employee = {contract.employee_id: contract for contract in contracts}
     dated_contracts = [contract for contract in contracts if contract.end_date is not None]
     package_ids = {

@@ -3,6 +3,7 @@ from decimal import Decimal, InvalidOperation
 from xml.etree import ElementTree as ET
 
 from django.core.exceptions import ValidationError
+from django.db import connection
 
 from modules.hr.models import Payslip
 
@@ -178,8 +179,19 @@ def _payslips_by_employee(*, employees, company, period, month_line, report_type
         "employee",
         "job_position",
         "indonesia_tax_snapshot",
-    ).order_by("employee_id", "-period_end", "-pk").distinct("employee_id")
-    return {row.employee_id: row for row in rows[:MAX_CORETAX_EMPLOYEES]}
+    ).order_by("employee_id", "-period_end", "-pk")
+    if connection.vendor == "postgresql":
+        rows = rows.distinct("employee_id")
+        return {row.employee_id: row for row in rows[:MAX_CORETAX_EMPLOYEES]}
+
+    latest_by_employee = {}
+    for row in rows.iterator():
+        if row.employee_id in latest_by_employee:
+            continue
+        if len(latest_by_employee) >= MAX_CORETAX_EMPLOYEES:
+            break
+        latest_by_employee[row.employee_id] = row
+    return latest_by_employee
 
 
 def _bpa1_sources(*, employees, company, year):
@@ -200,11 +212,22 @@ def _bpa1_sources(*, employees, company, year):
         "employee",
         "job_position",
         "indonesia_tax_snapshot",
-    ).order_by("employee_id", "-period_end", "-pk").distinct("employee_id")
-    return summary_by_employee, {
-        row.employee_id: row
-        for row in source_payslips[:MAX_CORETAX_EMPLOYEES]
-    }
+    ).order_by("employee_id", "-period_end", "-pk")
+    if connection.vendor == "postgresql":
+        source_payslips = source_payslips.distinct("employee_id")
+        payslips_by_employee = {
+            row.employee_id: row
+            for row in source_payslips[:MAX_CORETAX_EMPLOYEES]
+        }
+    else:
+        payslips_by_employee = {}
+        for row in source_payslips.iterator():
+            if row.employee_id in payslips_by_employee:
+                continue
+            if len(payslips_by_employee) >= MAX_CORETAX_EMPLOYEES:
+                break
+            payslips_by_employee[row.employee_id] = row
+    return summary_by_employee, payslips_by_employee
 
 
 def _position(employee, payslip):

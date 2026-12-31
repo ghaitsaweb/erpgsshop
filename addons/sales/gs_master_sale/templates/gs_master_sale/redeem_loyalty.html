@@ -1,0 +1,11 @@
+{% extends "base.html" %}
+{% block title %}{{ title }} · ERP GSSHOP{% endblock %}
+{% block page_title %}{{ title }}{% endblock %}
+{% block content %}
+  <section class="document-paper">
+    <h2>{{ title }}</h2>
+    <p>{{ account.customer }} · {{ account.program }} · {{ account.points_balance }} points</p>
+    {% if form.non_field_errors %}<div class="message error">{{ form.non_field_errors }}</div>{% endif %}
+    <form method="post">{% csrf_token %}{{ form.as_p }}<a class="btn btn-secondary" href="{{ back_url }}">Cancel</a><button class="btn btn-primary" type="submit">Redeem</button></form>
+  </section>
+{% endblock %}

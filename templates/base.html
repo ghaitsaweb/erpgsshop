@@ -201,10 +201,39 @@
             </span>
             <i>⌄</i>
           </button>
-          <div class="user-chip">
-            <span class="avatar">{{ request.user.username|slice:":1"|upper }}</span>
-            <span><strong>{{ request.user.get_full_name|default:request.user.username }}</strong><small>{{ request.user.username }}{% if request.user.is_superuser %} · System Admin{% else %} · ERP Operator{% endif %}</small></span>
-          </div>
+          <details class="user-menu" data-user-menu>
+            <summary class="user-chip" aria-label="Open user menu" title="User menu">
+              <span class="avatar">{{ request.user.username|slice:":1"|upper }}</span>
+              <span><strong>{{ request.user.get_full_name|default:request.user.username }}</strong><small>{{ request.user.username }}{% if request.user.is_superuser %} · System Admin{% else %} · ERP Operator{% endif %}</small></span>
+              <i class="user-menu-chevron" aria-hidden="true">⌄</i>
+            </summary>
+            <div class="user-menu-popover" role="menu" aria-label="User actions">
+              <div class="user-menu-heading">
+                <span class="avatar">{{ request.user.username|slice:":1"|upper }}</span>
+                <span><strong>{{ request.user.get_full_name|default:request.user.username }}</strong><small>{{ request.user.username }}</small></span>
+              </div>
+              {% if can_use_developer_mode %}
+                <form method="post" action="{% url 'developer_mode' %}">
+                  {% csrf_token %}
+                  <input type="hidden" name="enabled" value="{% if developer_mode %}0{% else %}1{% endif %}">
+                  <input type="hidden" name="next" value="{{ request.get_full_path }}">
+                  <button class="user-menu-action" type="submit" role="menuitem">
+                    <span class="user-menu-action-icon">⌁</span>
+                    <span><strong>Developer Mode</strong><small>{% if developer_mode %}Technical tools are active{% else %}Open technical tools{% endif %}</small></span>
+                    <em>{% if developer_mode %}ON{% else %}OFF{% endif %}</em>
+                  </button>
+                </form>
+              {% endif %}
+              <div class="user-menu-divider"></div>
+              <form method="post" action="{% url 'logout' %}">
+                {% csrf_token %}
+                <button class="user-menu-action user-menu-action--logout" type="submit" role="menuitem">
+                  <span class="user-menu-action-icon">↗</span>
+                  <span><strong>Logout</strong><small>Sign out from ERP GSSHOP</small></span>
+                </button>
+              </form>
+            </div>
+          </details>
         </div>
       </header>
 

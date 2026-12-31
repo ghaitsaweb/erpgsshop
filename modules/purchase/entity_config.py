@@ -902,6 +902,15 @@ def _build_config(entity, model):
             ("date_end", "Expiry Date"),
             ("status", "Status"),
         ]
+    if entity in {"vendor-pricelist-items", "vendor-pricelist-tiers"}:
+        config["extra_js_assets"] = ["purchase/js/vendor_pricelist_onchange.js"]
+    if entity == "purchase-stock-demands":
+        config["form_fields"] = [
+            "request_line",
+            "warehouse",
+            "required_date",
+            "demanded_quantity",
+        ]
     if entity == "vendor-pricelist-amendments":
         config["form_fields"] = [
             field

@@ -2,11 +2,17 @@ from datetime import date
 
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Group
+from django.contrib.contenttypes.models import ContentType
 from django.core.exceptions import ValidationError
 from django.test import TestCase
 
 from core.models import Company
-from modules.approval_workflow.models import ApprovalInstance
+from modules.approval_workflow.models import (
+    ApprovalInstance,
+    ApprovalRule,
+    ApprovalWorkflow,
+    ApprovalWorkflowPerimeter,
+)
 from modules.approval_workflow.services import execute_registered_approval_action, pending_approval_for
 from modules.organization.models import UserOrganizationAccess
 
@@ -22,6 +28,35 @@ class ManpowerPlanApprovalTests(TestCase):
         self.company = Company.objects.create(code="MPP", name="Manpower Plan Company")
         access = UserOrganizationAccess.objects.create(user=self.approver)
         access.companies.add(self.company)
+        workflow = ApprovalWorkflow.objects.create(
+            content_type=ContentType.objects.get_for_model(ManpowerPlan),
+            description="Manpower plans require HR approval.",
+            status_field="status",
+            primary_perimeter=["company"],
+            active=True,
+        )
+        perimeter = ApprovalWorkflowPerimeter.objects.create(
+            workflow=workflow,
+            name="Manpower Plan",
+            perimeter_type=ApprovalWorkflowPerimeter.PerimeterType.PRIMARY,
+            field_names=["company"],
+        )
+        ApprovalRule.objects.create(
+            workflow=workflow,
+            perimeter=perimeter,
+            name="Manpower Plan Test Approval",
+            description="Test approval rule for manpower plans.",
+            state=ApprovalRule.State.ASSOCIATED,
+            approval_levels=[
+                {
+                    "name": "HR review",
+                    "group_names": ["HR Manager"],
+                    "minimum_approvals": 1,
+                }
+            ],
+            use_relational_conditions=False,
+            use_relational_levels=False,
+        )
         self.year = HRYear.objects.create(
             company=self.company,
             name="2027",

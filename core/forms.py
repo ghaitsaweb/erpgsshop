@@ -116,7 +116,7 @@ class ContactForm(StyledModelForm):
 class ProductForm(StyledModelForm):
     class Meta:
         model = Product
-        fields = ["company", "sku", "barcode", "name", "product_type", "unit", "sale_price", "purchase_price", "reorder_level", "active"]
+        fields = ["company", "sku", "barcode", "name", "product_type", "tracking_type", "unit", "sale_price", "purchase_price", "reorder_level", "active"]
 
 
 class WarehouseForm(StyledModelForm):

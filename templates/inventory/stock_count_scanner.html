@@ -2,18 +2,22 @@
 {% block content %}
 <section class="panel" style="max-width:860px;margin:auto">
   <div class="panel-head">
-    <div><p class="eyebrow">Physical count</p><h2>Barcode Scanner · {{ stock_count.name }}</h2></div>
+    <div><p class="eyebrow">Warehouse execution · GS Shop mobile flow</p><h2>Scan Stock Count · {{ stock_count.name }}</h2></div>
     <span class="status-pill">{{ stock_count.get_status_display }}</span>
   </div>
-  <p>Scan a stockable product barcode to add or increment its counting line. Scanning is available only while the Stock Count is In Progress.</p>
+  <div class="document-statusbar" aria-label="Stock Count scan flow" style="margin:1rem 0">
+    {% for label, active in scan_steps %}<span class="document-statusbar__step{% if active %} current{% endif %}"><span class="document-statusbar__marker">{{ forloop.counter }}</span><span class="document-statusbar__step-copy">{{ label }}</span></span>{% endfor %}
+  </div>
+  <p>Scan a stockable product barcode to add or increment its counting line. The scan remains company-scoped and follows the normal GS Shop Confirm → Scan → Review → Validate flow.</p>
   {% if error %}<p class="form-error">{{ error }}</p>{% endif %}
   {% if stock_count.status == "in_progress" %}
   <form method="post" class="stacked-form" data-stock-count-scanner-form>
     {% csrf_token %}
     <label for="stock-count-barcode">Product barcode</label>
-    <div style="display:flex;gap:.5rem">
+    <div style="display:grid;grid-template-columns:minmax(0,1fr) 110px auto auto;gap:.5rem;align-items:end">
       <input id="stock-count-barcode" class="form-control" name="barcode" autofocus autocomplete="off" inputmode="numeric" required data-stock-count-barcode>
-      <input class="form-control" name="qty" value="1" type="number" min="0.001" step="0.001" style="max-width:140px" aria-label="Quantity">
+      <input class="form-control" name="qty" value="1" type="number" min="0.001" step="0.001" aria-label="Quantity">
+      <button class="btn btn-secondary" type="button" data-stock-count-camera>Camera</button>
       <button class="btn btn-primary" type="submit">Add scan</button>
     </div>
   </form>
@@ -34,4 +38,27 @@
     </table>
   </div>
 </section>
+{% endblock %}
+{% block extra_js %}
+<script>
+(() => {
+  const button = document.querySelector('[data-stock-count-camera]');
+  const input = document.querySelector('[data-stock-count-barcode]');
+  if (!button || !input) return;
+  button.addEventListener('click', async () => {
+    if (!('BarcodeDetector' in window) || !navigator.mediaDevices?.getUserMedia) { input.focus(); return; }
+    const stream = await navigator.mediaDevices.getUserMedia({video: {facingMode: 'environment'}}).catch(() => null);
+    if (!stream) return;
+    const video = document.createElement('video');
+    video.srcObject = stream; video.setAttribute('playsinline', ''); await video.play();
+    const detector = new BarcodeDetector();
+    const scan = async () => {
+      const codes = await detector.detect(video).catch(() => []);
+      if (codes[0]?.rawValue) { input.value = codes[0].rawValue; stream.getTracks().forEach(track => track.stop()); input.form.submit(); return; }
+      requestAnimationFrame(scan);
+    };
+    scan();
+  });
+})();
+</script>
 {% endblock %}

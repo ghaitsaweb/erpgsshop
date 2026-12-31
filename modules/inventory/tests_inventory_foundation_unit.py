@@ -24,6 +24,7 @@ class InventoryFoundationUnitTests(SimpleTestCase):
         ]
 
         self.assertEqual(entities.count("inventory-stock-balances"), 1)
+        self.assertEqual(entities.count("inventory-scanner-profiles"), 1)
         self.assertEqual(entities.count("inventory-locations"), 1)
         self.assertEqual(entities.count("inventory-lots"), 1)
         self.assertEqual(entities.count("inventory-reorder-rules"), 1)
@@ -43,6 +44,7 @@ class InventoryFoundationUnitTests(SimpleTestCase):
         self.assertEqual(
             set(ENTITY_CONFIG),
             {
+                "inventory-scanner-profiles",
                 "inventory-locations",
                 "inventory-lots",
                 "inventory-movement-details",
@@ -66,6 +68,7 @@ class InventoryFoundationUnitTests(SimpleTestCase):
                 "inventory-transfers",
                 "inventory-transfer-lines",
                 "inventory-cost-layers",
+                "inventory-stock-finance-ledger",
                 "inventory-landed-costs",
                 "inventory-landed-cost-lines",
                 "inventory-landed-cost-allocations",
@@ -78,7 +81,17 @@ class InventoryFoundationUnitTests(SimpleTestCase):
         self.assertFalse(ENTITY_CONFIG["inventory-stock-balances"]["editable"])
         self.assertFalse(ENTITY_CONFIG["inventory-replenishment"]["editable"])
         workflow = ENTITY_CONFIG["inventory-stock-counts"]["workflow"]
-        self.assertEqual(set(workflow), {"confirm", "complete", "validate", "cancel"})
+        self.assertEqual(
+            set(workflow),
+            {
+                "confirm",
+                "complete",
+                "validate",
+                "approve_accounting",
+                "reverse_accounting",
+                "cancel",
+            },
+        )
         self.assertTrue(all(callable(item["handler"]) for item in workflow.values()))
         reservation_workflow = ENTITY_CONFIG["inventory-reservations"]["workflow"]
         self.assertEqual(

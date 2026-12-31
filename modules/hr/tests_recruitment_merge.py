@@ -22,7 +22,8 @@ class RecruitmentCandidateMergeTests(TestCase):
             username="candidate-merger",
             password="test-password-123",
         )
-        self.user.groups.add(Group.objects.create(name="HR Manager"))
+        group, _created = Group.objects.get_or_create(name="HR Manager")
+        self.user.groups.add(group)
         self.company = Company.objects.create(code="MRG", name="Merge Company")
         department = Department.objects.create(company=self.company, code="OPS", name="Operations")
         self.position = JobPosition.objects.create(

@@ -18,6 +18,7 @@ from .models import (
     AIHashyInteractionSignalOutbox,
     AIWorkEpisode,
     AIWorkEpisodeEvent,
+    AIWorkEpisodeInteractionSignal,
     AIWorkProfileRefreshRun,
     AIWorkProfileRefreshSetting,
     AIWorkProfileSignal,
@@ -113,11 +114,25 @@ def record_assistant_turn(*, session, request_message, response_message):
         payload=safe_payload,
         occurred_at=now,
     )
-    AIHashyInteractionSignalOutbox.objects.create(
+    interaction_signal = AIHashyInteractionSignalOutbox.objects.create(
         company=session.company,
         actor=session.user,
         session=session,
         event_type=event_type,
+        payload=safe_payload,
+    )
+    AIWorkEpisodeInteractionSignal.objects.create(
+        episode=episode,
+        interaction_signal=interaction_signal,
+        event_id=interaction_signal.event_id,
+        actor_user_key=str(session.user_id),
+        model_key="assistant_chat",
+        record_scope_token=f"assistant-message:{request_message.pk}",
+        workflow_scope="assistant_chat",
+        semantic_bucket="assistant_chat",
+        semantic_confidence=1.0 if completed else 0.0,
+        evidence_strength="high" if completed else "low",
+        occurred_at=now,
         payload=safe_payload,
     )
     return episode

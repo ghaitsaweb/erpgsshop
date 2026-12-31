@@ -1,0 +1,1 @@
+"""Singapore-specific Purchase ownership."""

@@ -163,6 +163,18 @@ CONSTRUCTION_ENTITY_CONFIG = {
         ["cost_sheet", "boq_item", "product", "description", "quantity", "unit_cost", "actual_quantity", "actual_cost"],
         ["cost_sheet", "cost_sheet__project", "boq_item", "product"],
     ),
+    "construction-cost-sheet-attachments": _entry(
+        construction_models.ConstructionCostSheetAttachment,
+        "Cost Sheet Attachments",
+        "Cost Sheet Attachment",
+        [("name", "File"), ("cost_sheet", "Cost Sheet"), ("cost_sheet_item", "WBS Item"), ("cost_sheet_resource", "Resource"), ("file_size", "Size"), ("uploaded_at", "Uploaded At")],
+        ["name", "cost_sheet__number", "cost_sheet_item__description", "cost_sheet_resource__description"],
+        ["cost_sheet", "cost_sheet_item", "cost_sheet_resource", "name", "file", "mime_type", "uploaded_by", "uploaded_at"],
+        ["cost_sheet", "cost_sheet_item", "cost_sheet_resource", "uploaded_by"],
+        editable=False,
+        creatable=False,
+        deletable=False,
+    ),
     "construction-budget-changes": _entry(
         construction_models.ConstructionBudgetChangeRequest,
         "Budget Change Requests",
@@ -179,7 +191,7 @@ CONSTRUCTION_ENTITY_CONFIG = {
         "Budget Change Line",
         [("request", "Request"), ("description", "Description"), ("previous_amount", "Previous"), ("proposed_amount", "Proposed"), ("variance", "Variance")],
         ["request__number", "description", "cost_sheet_item__description"],
-        ["request", "cost_sheet_item", "description", "previous_amount", "proposed_amount"],
+        ["request", "cost_sheet_item", "description", "previous_amount", "proposed_amount", "pm_type", "current_effective_days", "current_planned_manpower", "current_labour_hours_per_day", "new_effective_days", "new_planned_manpower", "new_labour_hours_per_day", "current_planning_captured"],
         ["request", "request__project", "cost_sheet_item"],
     ),
     "construction-job-orders": _entry(
@@ -200,7 +212,7 @@ CONSTRUCTION_ENTITY_CONFIG = {
         "Progress Log",
         [("job_order", "Job Order"), ("log_date", "Date"), ("progress", "Progress %"), ("completed_quantity", "Completed Qty"), ("recorded_by", "Recorded By")],
         ["job_order__number", "job_order__title", "notes", "weather", "recorded_by__username"],
-        ["job_order", "log_date", "progress", "completed_quantity", "weather", "notes", "recorded_by"],
+        ["job_order", "log_date", "entry_mode", "input_percentage", "progress", "completed_quantity", "weather", "notes", "recorded_by"],
         ["job_order", "job_order__project", "recorded_by"],
     ),
     "construction-task-workers": _entry(
@@ -383,7 +395,7 @@ CONSTRUCTION_ENTITY_CONFIG.update(
             construction_models.ConstructionBOQTemplateCostLine, "BOQ Template Resources", "BOQ Template Resource",
             [("template_item", "Template Item"), ("cost_category", "Category"), ("description", "Resource"), ("quantity", "Qty"), ("unit_rate", "Rate"), ("amount", "Amount")],
             ["template_item__template__code", "template_item__description", "description", "product__name"],
-            ["template_item", "sequence", "input_type", "cost_category", "product", "job_position", "vendor", "work_package", "description", "ownership", "quantity", "unit", "unit_rate", "notes"],
+            ["template_item", "sequence", "input_type", "cost_category", "product", "job_position", "vendor", "work_package", "description", "ownership", "pm_type", "shift_master", "effective_days", "planned_manpower", "labour_hours_per_day", "quantity", "unit", "unit_rate", "notes"],
             ["template_item", "template_item__template", "product", "job_position", "vendor", "work_package"],
         ),
         "construction-contract-dp-lines": _entry(
@@ -397,14 +409,14 @@ CONSTRUCTION_ENTITY_CONFIG.update(
             construction_models.ConstructionBOQCostLine, "BOQ Resource Costs", "BOQ Resource Cost",
             [("boq_item", "BOQ Item"), ("cost_category", "Category"), ("description", "Resource"), ("quantity", "Qty"), ("unit_rate", "Rate"), ("amount", "Amount")],
             ["boq_item__boq__number", "boq_item__description", "description", "product__name"],
-            ["boq_item", "sequence", "input_type", "cost_category", "product", "job_position", "vendor", "work_package", "description", "ownership", "quantity", "unit", "unit_rate", "markup_type", "markup_value", "discount_type", "discount_value", "tax_percent", "notes"],
+            ["boq_item", "sequence", "input_type", "cost_category", "product", "job_position", "vendor", "work_package", "description", "ownership", "pm_type", "shift_master", "effective_days", "planned_manpower", "labour_hours_per_day", "quantity", "unit", "unit_rate", "markup_type", "markup_value", "discount_type", "discount_value", "tax_percent", "notes"],
             ["boq_item", "boq_item__boq", "product", "job_position", "vendor", "work_package"],
         ),
         "construction-cost-sheet-resources": _entry(
             construction_models.ConstructionCostSheetResource, "Cost Sheet Resources", "Cost Sheet Resource",
             [("cost_sheet_item", "Cost Sheet Item"), ("cost_category", "Category"), ("description", "Resource"), ("quantity", "Qty"), ("unit_rate", "Rate"), ("revised_cost", "Revised Cost")],
             ["cost_sheet_item__cost_sheet__number", "cost_sheet_item__description", "description", "product__name"],
-            ["cost_sheet_item", "boq_resource", "sequence", "cost_category", "input_type", "product", "job_position", "vendor", "work_package", "description", "unit", "quantity", "unit_rate", "budget_cost_adjustment", "revised_cost", "ownership", "reserved_quantity", "delivered_quantity", "utilised_quantity", "utilised_budget", "onsite_stock_quantity", "notes"],
+            ["cost_sheet_item", "boq_resource", "upa_attachment", "upa_line_ref", "sequence", "cost_category", "input_type", "product", "job_position", "vendor", "work_package", "description", "unit", "pm_type", "shift_master", "effective_days", "planned_manpower", "labour_hours_per_day", "quantity", "unit_rate", "budget_cost_adjustment", "revised_cost", "ownership", "reserved_quantity", "delivered_quantity", "utilised_quantity", "utilised_budget", "onsite_stock_quantity", "notes"],
             ["cost_sheet_item", "cost_sheet_item__cost_sheet", "boq_resource", "product", "job_position", "vendor", "work_package"],
         ),
         "construction-equipment-facilities": _entry(
@@ -542,12 +554,100 @@ CONSTRUCTION_ENTITY_CONFIG["construction-progressive-claims"]["form_fields"] = [
 CONSTRUCTION_ENTITY_CONFIG["construction-account-settings"]["form_fields"] = ["project", "revenue_account", "owner_down_payment_account", "owner_claim_request_account", "retention_account", "owner_penalty_receivable_account", "cost_account", "subcontract_cost_account", "subcontract_down_payment_account", "subcontract_claim_request_account", "subcontract_retention_payable_account", "subcontract_penalty_account", "work_in_progress_account", "alternative_cip_account", "active"]
 CONSTRUCTION_ENTITY_CONFIG["construction-boq-template-items"]["form_fields"] = ["template", "sequence", "parent_item", "code", "name", "description", "level", "is_leaf_node", "is_direct_amount", "direct_amount_info", "product_group", "product", "unit", "quantity", "unit_cost"]
 CONSTRUCTION_ENTITY_CONFIG["construction-boq-items"]["form_fields"] = ["boq", "sequence", "parent_item", "wbs_code", "level", "is_leaf_node", "is_direct_amount", "direct_amount_info", "work_package", "product_group", "product", "description", "unit", "quantity", "unit_price", "budget_cost", "actual_quantity", "physical_progress", "procurement_method", "commercial_markup_type", "commercial_markup_value", "commercial_discount_type", "commercial_discount_value", "commercial_tax_percent"]
-CONSTRUCTION_ENTITY_CONFIG["construction-cost-sheet-items"]["form_fields"] = ["cost_sheet", "boq_item", "parent_item", "sequence", "wbs_code", "level", "is_leaf_node", "is_cost_sheet_only", "is_direct_amount", "product", "description", "quantity", "unit_cost", "actual_quantity", "actual_cost", "revenue_adjustment", "budget_cost_adjustment", "quantity_adjustment", "unit_rate_adjustment", "utilised_budget", "planned_start", "planned_end"]
+CONSTRUCTION_ENTITY_CONFIG["construction-cost-sheet-items"]["form_fields"] = ["cost_sheet", "boq_item", "parent_item", "sequence", "wbs_code", "level", "is_leaf_node", "is_cost_sheet_only", "is_direct_amount", "product", "description", "quantity", "unit_cost", "actual_quantity", "actual_cost", "revenue_adjustment", "budget_cost_adjustment", "quantity_adjustment", "unit_rate_adjustment", "utilised_budget", "planned_start", "planned_end", "upa_pick", "upa_pick_coefficient"]
 CONSTRUCTION_ENTITY_CONFIG["construction-budget-changes"]["form_fields"] = ["project", "cost_sheet", "number", "request_date", "title", "reason", "current_total_cost", "requested_by", "approver"]
 CONSTRUCTION_ENTITY_CONFIG["construction-budget-change-lines"]["form_fields"] = ["request", "sequence", "line_type", "change_type", "cost_sheet_item", "cost_sheet_resource", "description", "previous_amount", "proposed_amount", "current_quantity", "revised_quantity", "current_unit_rate", "revised_unit_rate", "new_wbs_code", "new_wbs_name", "new_description", "new_plan_start", "new_plan_end", "cost_category", "product", "job_position", "vendor", "work_package", "zeroed"]
-CONSTRUCTION_ENTITY_CONFIG["construction-job-orders"]["form_fields"] = ["project", "source_type", "cost_sheet", "cost_sheet_item", "cost_sheet_resource", "boq_item", "work_package", "number", "title", "execution_type", "subcontractor", "subcontract_unit_rate", "responsible", "planned_start", "planned_end", "actual_start", "actual_end", "planned_quantity", "allocated_quantity", "completed_quantity", "unit", "progress", "is_billable", "commercial_progress_eligible", "notes"]
+CONSTRUCTION_ENTITY_CONFIG["construction-job-orders"]["form_fields"] = ["project", "source_type", "cost_sheet", "cost_sheet_item", "cost_sheet_resource", "boq_item", "work_package", "number", "title", "execution_type", "subcontractor", "subcontract_unit_rate", "responsible", "planned_start", "planned_end", "actual_start", "actual_end", "planned_quantity", "allocated_quantity", "completed_quantity", "unit", "progress_entry_mode", "progress", "is_billable", "commercial_progress_eligible", "notes"]
 CONSTRUCTION_ENTITY_CONFIG["construction-quantity-survey-lines"]["form_fields"] = ["survey", "sequence", "boq_item", "previous_quantity", "measured_quantity", "accepted_quantity", "contract_quantity", "unit_rate", "location", "remarks"]
 CONSTRUCTION_ENTITY_CONFIG["construction-claim-lines"]["form_fields"] = ["claim", "sequence", "boq_item", "quantity_survey_line", "job_orders", "previous_quantity", "current_quantity", "certified_quantity", "contract_quantity", "unit_price", "source"]
+
+
+CONSTRUCTION_ENTITY_CONFIG.update(
+    {
+        "construction-labour-cost-rates": _entry(
+            construction_models.ConstructionLabourCostRate,
+            "Labour Cost Rates",
+            "Labour Cost Rate",
+            [("name", "Rate No"), ("project", "Project"), ("job_order", "Job Order"), ("employee", "Worker"), ("original_rate", "Original Rate"), ("current_rate", "Current Rate"), ("total_est_cost", "Estimated Cost"), ("rate_source", "Source"), ("active", "Active")],
+            ["name", "project__code", "job_order__number", "employee__name", "rate_source"],
+            ["project", "job_order", "worker_assignation", "employee", "job_position", "name", "assigned_hours", "original_rate", "current_rate", "effective_date", "adjustment_reason", "rate_source", "active", "notes"],
+            ["project", "job_order", "worker_assignation", "employee", "job_position"],
+            admin_detail=True,
+        ),
+        "construction-labour-cost-rate-history": _entry(
+            construction_models.ConstructionLabourCostRateHistory,
+            "Labour Cost Rate History",
+            "Labour Cost Rate History",
+            [("labour_cost_rate", "Rate"), ("previous_rate", "Previous"), ("new_rate", "New"), ("effective_date", "Effective Date"), ("reason", "Reason")],
+            ["labour_cost_rate__name", "reason"],
+            ["labour_cost_rate", "previous_rate", "new_rate", "effective_date", "reason"],
+            ["labour_cost_rate"],
+            editable=False,
+            creatable=False,
+            deletable=False,
+        ),
+        "construction-upas": _entry(
+            construction_models.ConstructionUPA,
+            "Unit Price Analyses",
+            "Unit Price Analysis",
+            [("name", "Name"), ("company", "Company"), ("work_qty", "Work Qty"), ("work_uom", "UoM"), ("amount", "Amount"), ("status", "Status")],
+            ["name", "description", "company__name"],
+            ["company", "name", "description", "work_qty", "work_uom"],
+            ["company"],
+            workflow={
+                "activate": {"label": "Activate", "from": ["draft"], "to": "active", "primary": True, "service_controls_state": True},
+                "archive": {"label": "Archive", "from": ["active"], "to": "archived", "service_controls_state": True},
+            },
+            admin_detail=True,
+            workflow_locked_statuses={"active", "archived"},
+        ),
+        "construction-upa-lines": _entry(
+            construction_models.ConstructionUPALine,
+            "UPA Resource Lines",
+            "UPA Resource Line",
+            [("upa", "UPA"), ("sequence", "Sequence"), ("cost_category", "Category"), ("description", "Resource"), ("quantity", "Qty"), ("unit_rate", "Rate"), ("amount", "Amount")],
+            ["upa__name", "description", "product__name"],
+            ["upa", "sequence", "cost_category", "input_type", "product", "job_position", "vendor", "work_package", "description", "ownership", "pm_type", "shift_master", "effective_days", "planned_manpower", "labour_hours_per_day", "quantity", "unit", "unit_rate", "notes"],
+            ["upa", "product", "job_position", "vendor"],
+        ),
+        "construction-quantity-survey-source-reviews": _entry(
+            construction_models.ConstructionQuantitySurveyJOSourceReview,
+            "Quantity Survey Source Reviews",
+            "Quantity Survey Source Review",
+            [("source", "JO Source"), ("sequence", "Revision"), ("decision", "Decision"), ("available_quantity", "Available"), ("approved_quantity", "Approved"), ("rejected_quantity", "Rejected"), ("reviewer", "Reviewer"), ("reviewed_at", "Reviewed At")],
+            ["source__survey_line__survey__number", "source__progress_log__job_order__number", "reason"],
+            ["source", "sequence", "decision", "available_quantity", "approved_quantity", "rejected_quantity", "reason", "reviewer", "reviewed_at", "evidence"],
+            ["source", "reviewer"],
+            editable=False,
+            creatable=False,
+            deletable=False,
+        ),
+        "construction-quantity-survey-source-evidence": _entry(
+            construction_models.ConstructionQuantitySurveyJOSourceEvidence,
+            "Quantity Survey Review Evidence",
+            "Quantity Survey Review Evidence",
+            [("source", "JO Source"), ("name", "File"), ("file_size", "Size"), ("mime_type", "Type"), ("uploaded_by", "Uploaded By"), ("uploaded_at", "Uploaded At")],
+            ["source__survey_line__survey__number", "source__progress_log__job_order__number", "name"],
+            ["source", "name", "image", "file_size", "mime_type", "uploaded_by", "uploaded_at", "is_draft_active"],
+            ["source", "uploaded_by"],
+            editable=False,
+            creatable=False,
+            deletable=False,
+        ),
+        "construction-upa-attachments": _entry(
+            construction_models.ConstructionUPAAttachment,
+            "UPA Cost Sheet Attachments",
+            "UPA Cost Sheet Attachment",
+            [("upa", "UPA"), ("cost_sheet_item", "Cost Sheet Item"), ("snapshot_name", "Snapshot"), ("upa_coefficient", "Coefficient"), ("subtotal", "Subtotal")],
+            ["upa__name", "snapshot_name", "cost_sheet_item__description", "cost_sheet_item__cost_sheet__number"],
+            ["upa", "cost_sheet_item", "initial_coefficient", "upa_coefficient", "snapshot_name", "snapshot_work_qty", "snapshot_work_uom", "snapshot_work_uom_ratio", "snapshot_wbs_qty", "snapshot_wbs_uom", "snapshot_wbs_uom_ratio", "snapshot_converted_qty", "snapshot_amount", "snapshot_lines", "subtotal"],
+            ["upa", "cost_sheet_item", "company"],
+            editable=False,
+            creatable=False,
+            deletable=False,
+        ),
+    }
+)
 
 
 ENTITY_MODELS = {slug: config["model"] for slug, config in CONSTRUCTION_ENTITY_CONFIG.items()}

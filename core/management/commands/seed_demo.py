@@ -24,6 +24,8 @@ from core.models import (
     Warehouse,
 )
 from addons.ai.erpshop_ai_coworker.models import AIAgent, AIWorkspace
+from addons.assets.gs_assets.models import Asset
+from addons.manufacturing.gs_manuf.models import BillOfMaterial, BillOfMaterialLine, ManufacturingOrder
 from modules.crm.models import Lead, Opportunity
 from modules.education.models import Course, Enrollment, LibraryBook, School, Student
 from modules.finance.models import Account, Budget
@@ -39,11 +41,7 @@ from modules.hr.models import (
     TrainingTrainer,
 )
 from modules.operations.models import (
-    Asset,
-    BillOfMaterial,
-    BillOfMaterialLine,
     ConstructionProject,
-    ManufacturingOrder,
     Project,
     QualityInspection,
 )

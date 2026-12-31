@@ -1,0 +1,11 @@
+<div class="sales-accounting-card">
+  <p class="eyebrow">HMX-style Direct Sale</p>
+  <h3>Fulfillment status</h3>
+  <p>
+    Warehouse: <strong>{{ object.direct_sale.warehouse }}</strong>
+    · Status: <strong>{{ object.direct_sale.get_status_display }}</strong>
+  </p>
+  {% if object.direct_sale.picking %}<p>Delivery: <strong>{{ object.direct_sale.picking.reference }}</strong> · {{ object.direct_sale.picking.get_status_display }}</p>{% endif %}
+  {% if object.direct_sale.invoice %}<p>Invoice: <strong>{{ object.direct_sale.invoice.number }}</strong> · {{ object.direct_sale.invoice.get_status_display }}</p>{% endif %}
+  {% if object.direct_sale.failure_message %}<p class="message error">{{ object.direct_sale.failure_message }}</p>{% endif %}
+</div>

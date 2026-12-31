@@ -1,0 +1,6 @@
+<div class="sales-accounting-card">
+  <p class="eyebrow">Sales Team Management</p>
+  <h3>Salesperson assignments</h3>
+  {% for assignment in object.sales_assignments.all %}<p><strong>{{ assignment.salesperson }}</strong> · {{ assignment.role }} · {{ assignment.weightage }}%</p>{% empty %}<p>No salesperson has been assigned to this Sales Order.</p>{% endfor %}
+  <a class="btn btn-secondary" href="{% url 'gs_sales_assignments' object.pk %}">Manage Sales Team</a>
+</div>

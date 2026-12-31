@@ -7,7 +7,8 @@ from django.db.models.functions import Coalesce
 from django.urls import reverse
 
 from core.models import Product, StockMove, Warehouse
-from modules.operations.models import BillOfMaterial, ManufacturingOrder, QualityInspection
+from addons.manufacturing.gs_manuf.models import BillOfMaterial, ManufacturingOrder
+from modules.operations.models import QualityInspection
 from modules.organization.context import get_current_context, scope_queryset
 from modules.organization.dashboard import (
     branch_links,

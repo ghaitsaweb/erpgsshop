@@ -14,7 +14,7 @@ from pathlib import Path
 
 from django.contrib.postgres.search import SearchQuery, SearchVector
 from django.core.exceptions import ValidationError
-from django.db import IntegrityError, transaction
+from django.db import IntegrityError, connection, transaction
 from django.db.models import Q, Subquery
 from django.http import JsonResponse
 from django.utils import timezone
@@ -609,13 +609,20 @@ def documents(request):
             if search:
                 terms = query_terms(search)
                 if terms:
-                    search_query = SearchQuery(" | ".join(terms), config="simple", search_type="raw")
-                    matching_documents = (
-                        AIKnowledgeChunk.objects.filter(company_id=request.knowledge_company_id)
-                        .annotate(search_vector=SearchVector("content", config="simple"))
-                        .filter(search_vector=search_query)
-                        .values("document_id")
+                    matching_documents = AIKnowledgeChunk.objects.filter(
+                        company_id=request.knowledge_company_id
                     )
+                    if connection.vendor == "postgresql":
+                        search_query = SearchQuery(" | ".join(terms), config="simple", search_type="raw")
+                        matching_documents = matching_documents.annotate(
+                            search_vector=SearchVector("content", config="simple")
+                        ).filter(search_vector=search_query)
+                    else:
+                        content_query = Q()
+                        for term in terms:
+                            content_query |= Q(content__icontains=term)
+                        matching_documents = matching_documents.filter(content_query)
+                    matching_documents = matching_documents.values("document_id")
                     queryset = queryset.filter(
                         Q(title__iexact=search) | Q(pk__in=Subquery(matching_documents))
                     )

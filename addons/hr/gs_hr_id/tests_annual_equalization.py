@@ -75,23 +75,22 @@ class IndonesiaAnnualEqualizationTests(TestCase):
         self.final_period = self._period(12)
         IndonesiaPayrollTaxSetting.objects.create(company=self.company, active=True)
         self.ptkp = TaxPTKP.objects.create(name="TK/0 ANNUAL", amount=Decimal("54000000"))
-        IndonesiaTaxBracket.objects.bulk_create(
-            [
-                IndonesiaTaxBracket(
-                    sequence=sequence,
-                    income_start=Decimal(income_start),
-                    income_end=Decimal(income_end) if income_end is not None else None,
-                    tax_rate=Decimal(tax_rate),
-                    tax_penalty_rate=Decimal(tax_penalty_rate),
-                )
-                for sequence, (
-                    income_start,
-                    income_end,
-                    tax_rate,
-                    tax_penalty_rate,
-                ) in enumerate(PROGRESSIVE_BRACKETS, start=1)
-            ]
-        )
+        for sequence, (
+            income_start,
+            income_end,
+            tax_rate,
+            tax_penalty_rate,
+        ) in enumerate(PROGRESSIVE_BRACKETS, start=1):
+            IndonesiaTaxBracket.objects.update_or_create(
+                sequence=sequence,
+                defaults={
+                    "income_start": Decimal(income_start),
+                    "income_end": Decimal(income_end) if income_end is not None else None,
+                    "tax_rate": Decimal(tax_rate),
+                    "tax_penalty_rate": Decimal(tax_penalty_rate),
+                    "active": True,
+                },
+            )
         self.basic_component = self._component(
             "BASIC_ANNUAL",
             component_type=SalaryComponent.ComponentType.EARNING,

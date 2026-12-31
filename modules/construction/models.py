@@ -1,3 +1,5 @@
+from contextlib import contextmanager
+import contextvars
 from decimal import Decimal
 
 from django.conf import settings
@@ -6,10 +8,11 @@ from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
 from django.utils import timezone
 
+from addons.assets.gs_assets.models import Asset
 from core.models import Company, Contact, Employee, Invoice, Product, PurchaseOrder, PurchaseOrderLine, StockMove, TimeStampedModel, Warehouse
 from modules.finance.models import Account, JournalEntry
-from modules.hr.models import JobPosition
-from modules.operations.models import Asset, ConstructionProject, WorkPackage
+from modules.hr.models import JobPosition, Shift
+from modules.operations.models import ConstructionProject, WorkPackage
 from modules.purchase.models import PurchaseRequest, PurchaseRequestLine
 
 
@@ -21,10 +24,128 @@ class ApprovalStatus(models.TextChoices):
     CANCELLED = "cancelled", "Cancelled"
 
 
+# HMX Construction uses a dedicated lifecycle for Cost Sheets rather than the
+# generic approval lifecycle.  Keep the legacy approval values readable so
+# existing GS Shop records remain safe to open and migrate gradually.
+COST_SHEET_STATUS_CHOICES = (
+    ("draft", "Draft"),
+    ("in_progress", "In Progress"),
+    ("completed", "Completed"),
+    ("submitted", "Submitted"),
+    ("approved", "Approved"),
+    ("rejected", "Rejected"),
+    ("cancelled", "Cancelled"),
+)
+
+
+CONSTRUCTION_APPROVAL_STATUS_CHOICES = tuple(ApprovalStatus.choices) + (
+    ("validated", "Validated"),
+    ("confirmed", "Confirmed"),
+)
+
+PM_TYPE_CHOICES = (
+    ("asset", "Asset"),
+    ("equipment", "Equipment"),
+)
+
+
+def validate_construction_line_contract(line):
+    """Validate the shared HMX Detailed/Lump Sum resource-line contract."""
+    mode = getattr(line, "input_type", None)
+    if mode not in {"detailed", "lump_sum"}:
+        return
+    errors = {}
+    category = getattr(line, "cost_category", None)
+    if mode == "lump_sum":
+        if not (getattr(line, "description", "") or "").strip():
+            errors["description"] = "Description is required for lump-sum resources."
+    else:
+        if (getattr(line, "quantity", Decimal("0")) or Decimal("0")) <= 0:
+            errors["quantity"] = "Quantity must be greater than zero for detailed resources."
+        if (getattr(line, "unit_rate", Decimal("0")) or Decimal("0")) < 0:
+            errors["unit_rate"] = "Unit rate cannot be negative."
+        if category == "labour":
+            if not getattr(line, "job_position_id", None):
+                errors["job_position"] = "Job Position is required for Labour resources."
+            days = int(getattr(line, "effective_days", 0) or 0)
+            manpower = int(getattr(line, "planned_manpower", 0) or 0)
+            hours = Decimal(getattr(line, "labour_hours_per_day", 0) or 0)
+            if days <= 0:
+                errors["effective_days"] = "Effective Days must be greater than zero for Labour resources."
+            if manpower < 1:
+                errors["planned_manpower"] = "Planned Manpower must be at least one for Labour resources."
+            if hours <= 0:
+                errors["labour_hours_per_day"] = "Labour Hours per Day must be greater than zero for Labour resources."
+            if hours > 24:
+                errors["labour_hours_per_day"] = "Labour Hours per Day cannot exceed 24."
+        if category == "material" and not getattr(line, "product_id", None):
+            errors["product"] = "Product is required for Material resources."
+        if category in {"subcontract", "subcon"} and not getattr(line, "work_package_id", None):
+            errors["work_package"] = "Work Package is required for Subcontract resources."
+        if category in {"equipment", "pm"} and not getattr(line, "pm_type", None):
+            errors["pm_type"] = "P&M Type is required for equipment resources."
+    if errors:
+        raise ValidationError(errors)
+
+
+_CONSTRUCTION_QS_SOURCE_REVIEW_WRITE = contextvars.ContextVar(
+    "construction_qs_source_review_write",
+    default=False,
+)
+_CONSTRUCTION_UPA_LIFECYCLE_WRITE = contextvars.ContextVar(
+    "construction_upa_lifecycle_write",
+    default=False,
+)
+_CONSTRUCTION_UPA_GENERATOR_WRITE = contextvars.ContextVar(
+    "construction_upa_generator_write",
+    default=False,
+)
+
+
+@contextmanager
+def construction_qs_source_review_write_scope():
+    token = _CONSTRUCTION_QS_SOURCE_REVIEW_WRITE.set(True)
+    try:
+        yield
+    finally:
+        _CONSTRUCTION_QS_SOURCE_REVIEW_WRITE.reset(token)
+
+
+def in_construction_qs_source_review_write_scope():
+    return _CONSTRUCTION_QS_SOURCE_REVIEW_WRITE.get()
+
+
+@contextmanager
+def construction_upa_lifecycle_write_scope():
+    token = _CONSTRUCTION_UPA_LIFECYCLE_WRITE.set(True)
+    try:
+        yield
+    finally:
+        _CONSTRUCTION_UPA_LIFECYCLE_WRITE.reset(token)
+
+
+def in_construction_upa_lifecycle_write_scope():
+    return _CONSTRUCTION_UPA_LIFECYCLE_WRITE.get()
+
+
+@contextmanager
+def construction_upa_generator_write_scope():
+    token = _CONSTRUCTION_UPA_GENERATOR_WRITE.set(True)
+    try:
+        yield
+    finally:
+        _CONSTRUCTION_UPA_GENERATOR_WRITE.reset(token)
+
+
+def in_construction_upa_generator_write_scope():
+    return _CONSTRUCTION_UPA_GENERATOR_WRITE.get()
+
+
 class ExecutionStatus(models.TextChoices):
     DRAFT = "draft", "Draft"
     PLANNED = "planned", "Planned"
     IN_PROGRESS = "in_progress", "In Progress"
+    COMPLETE = "complete", "Complete"
     DONE = "done", "Done"
     ON_HOLD = "on_hold", "On Hold"
     CANCELLED = "cancelled", "Cancelled"
@@ -179,6 +300,9 @@ class ConstructionContractMilestone(TimeStampedModel):
 class ConstructionBOQ(TimeStampedModel):
     class Status(models.TextChoices):
         DRAFT = "draft", "Draft"
+        IN_PROGRESS = "in_progress", "In Progress"
+        COMPLETE = "complete", "Complete"
+        SUPERSEDED = "superseded", "Superseded"
         REVIEW = "review", "Under Review"
         APPROVED = "approved", "Approved"
         REVISED = "revised", "Revised"
@@ -301,7 +425,7 @@ class ConstructionCostSheet(TimeStampedModel):
     procurement_validation_level = models.CharField(max_length=16, choices=(("none", "None"), ("warning", "Warning"), ("block", "Block")), default="warning")
     procurement_warning_threshold = models.DecimalField(max_digits=7, decimal_places=2, default=80)
     procurement_block_threshold = models.DecimalField(max_digits=7, decimal_places=2, default=100)
-    status = models.CharField(max_length=16, choices=ApprovalStatus.choices, default=ApprovalStatus.DRAFT)
+    status = models.CharField(max_length=16, choices=COST_SHEET_STATUS_CHOICES, default=ApprovalStatus.DRAFT)
 
     class Meta:
         ordering = ["-sheet_date", "number"]
@@ -340,6 +464,8 @@ class ConstructionCostSheetItem(TimeStampedModel):
     utilised_budget = models.DecimalField(max_digits=18, decimal_places=2, default=0)
     planned_start = models.DateField(blank=True, null=True)
     planned_end = models.DateField(blank=True, null=True)
+    upa_pick = models.ForeignKey("ConstructionUPA", on_delete=models.SET_NULL, blank=True, null=True, related_name="picked_cost_sheet_items")
+    upa_pick_coefficient = models.DecimalField(max_digits=24, decimal_places=6, blank=True, null=True)
     execution_progress = models.DecimalField(max_digits=7, decimal_places=2, default=0)
     procurement_quantity_compatible = models.BooleanField(default=True)
     procurement_reserved_quantity = models.DecimalField(max_digits=18, decimal_places=3, default=0, editable=False)
@@ -355,6 +481,18 @@ class ConstructionCostSheetItem(TimeStampedModel):
     @property
     def planned_amount(self):
         return self.quantity * self.unit_cost
+
+    def clean(self):
+        errors = {}
+        if self.upa_pick_id:
+            if not self.is_leaf_node:
+                errors["upa_pick"] = "UPA can only be attached to a leaf Cost Sheet item."
+            if self.cost_sheet_id and self.upa_pick.company_id != self.cost_sheet.project.company_id:
+                errors["upa_pick"] = "UPA and Cost Sheet must belong to the same company."
+        if self.upa_pick_coefficient is not None and self.upa_pick_coefficient <= 0:
+            errors["upa_pick_coefficient"] = "UPA coefficient must be greater than zero."
+        if errors:
+            raise ValidationError(errors)
 
     def __str__(self):
         return f"{self.cost_sheet.number} · {self.description}"
@@ -409,6 +547,14 @@ class ConstructionBudgetChangeLine(TimeStampedModel):
     job_position = models.ForeignKey(JobPosition, on_delete=models.PROTECT, blank=True, null=True, related_name="construction_budget_change_lines")
     vendor = models.ForeignKey(Contact, on_delete=models.PROTECT, blank=True, null=True, related_name="construction_budget_change_lines")
     work_package = models.ForeignKey(WorkPackage, on_delete=models.PROTECT, blank=True, null=True, related_name="construction_budget_change_lines")
+    pm_type = models.CharField(max_length=20, choices=PM_TYPE_CHOICES, blank=True, null=True)
+    current_effective_days = models.PositiveIntegerField(default=0)
+    current_planned_manpower = models.PositiveIntegerField(default=1)
+    current_labour_hours_per_day = models.DecimalField(max_digits=5, decimal_places=2, default=0)
+    new_effective_days = models.PositiveIntegerField(default=0)
+    new_planned_manpower = models.PositiveIntegerField(default=1)
+    new_labour_hours_per_day = models.DecimalField(max_digits=5, decimal_places=2, default=0)
+    current_planning_captured = models.BooleanField(default=False)
     zeroed = models.BooleanField(default=False)
 
     class Meta:
@@ -446,6 +592,7 @@ class ConstructionJobOrder(TimeStampedModel):
     completed_quantity = models.DecimalField(max_digits=18, decimal_places=3, default=0)
     allocated_quantity = models.DecimalField(max_digits=18, decimal_places=3, default=0)
     unit = models.CharField(max_length=24, default="Unit")
+    progress_entry_mode = models.CharField(max_length=16, choices=(("quantity", "Quantity"), ("percentage", "Percentage")), default="quantity")
     progress = models.DecimalField(max_digits=5, decimal_places=2, default=0, validators=[MaxValueValidator(100)])
     status = models.CharField(max_length=16, choices=ExecutionStatus.choices, default=ExecutionStatus.DRAFT)
     notes = models.TextField(blank=True)
@@ -466,9 +613,47 @@ class ConstructionJobOrder(TimeStampedModel):
         return self.number
 
 
+class ConstructionGenerateJobOrderReceipt(TimeStampedModel):
+    """Immutable batch receipt for Cost Sheet -> Job Order generation."""
+
+    batch_key = models.CharField(max_length=255, unique=True)
+    payload_digest = models.CharField(max_length=64)
+    company = models.ForeignKey(
+        Company,
+        on_delete=models.PROTECT,
+        related_name="construction_job_order_generation_receipts_by_company",
+    )
+    cost_sheet = models.ForeignKey(
+        ConstructionCostSheet,
+        on_delete=models.PROTECT,
+        related_name="job_order_generation_receipts",
+    )
+    project = models.ForeignKey(
+        ConstructionProject,
+        on_delete=models.PROTECT,
+        related_name="job_order_generation_receipts",
+    )
+    actor = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="construction_job_order_generation_receipts",
+    )
+    created_job_order_ids = models.JSONField(default=list, blank=True)
+
+    class Meta:
+        ordering = ["-created_at", "id"]
+
+    def __str__(self):
+        return self.batch_key
+
+
 class ConstructionProgressLog(TimeStampedModel):
     job_order = models.ForeignKey(ConstructionJobOrder, on_delete=models.CASCADE, related_name="progress_logs")
     log_date = models.DateField(default=timezone.localdate)
+    entry_mode = models.CharField(max_length=16, choices=(("quantity", "Quantity"), ("percentage", "Percentage")), default="quantity")
+    input_percentage = models.DecimalField(max_digits=5, decimal_places=2, blank=True, null=True, validators=[MaxValueValidator(100)])
     progress = models.DecimalField(max_digits=5, decimal_places=2, validators=[MaxValueValidator(100)])
     completed_quantity = models.DecimalField(max_digits=18, decimal_places=3, default=0)
     cumulative_quantity = models.DecimalField(max_digits=18, decimal_places=3, default=0)
@@ -513,7 +698,7 @@ class ConstructionQuantitySurvey(TimeStampedModel):
     responsible_user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, blank=True, null=True, related_name="responsible_quantity_surveys")
     currency = models.CharField(max_length=3, default="IDR")
     surveyor = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="construction_quantity_surveys")
-    status = models.CharField(max_length=16, choices=ApprovalStatus.choices, default=ApprovalStatus.DRAFT)
+    status = models.CharField(max_length=16, choices=CONSTRUCTION_APPROVAL_STATUS_CHOICES, default=ApprovalStatus.DRAFT)
     notes = models.TextField(blank=True)
 
     class Meta:
@@ -564,7 +749,7 @@ class ConstructionResourceActualization(TimeStampedModel):
     actualized_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, blank=True, null=True, related_name="construction_actualizations")
     number = models.CharField(max_length=40)
     actualization_date = models.DateField(default=timezone.localdate)
-    status = models.CharField(max_length=16, choices=ApprovalStatus.choices, default=ApprovalStatus.DRAFT)
+    status = models.CharField(max_length=16, choices=CONSTRUCTION_APPROVAL_STATUS_CHOICES, default=ApprovalStatus.DRAFT)
     notes = models.TextField(blank=True)
     budget_cost = models.DecimalField(max_digits=18, decimal_places=2, default=0)
     total_actual_amount = models.DecimalField(max_digits=18, decimal_places=2, default=0)
@@ -671,6 +856,8 @@ class ConstructionProgressiveClaim(TimeStampedModel):
     class Status(models.TextChoices):
         DRAFT = "draft", "Draft"
         SUBMITTED = "submitted", "Submitted"
+        APPROVED = "approved", "Approved"
+        CONFIRMED = "confirmed", "Confirmed"
         CERTIFIED = "certified", "Certified"
         INVOICED = "invoiced", "Invoiced"
         PAID = "paid", "Paid"
@@ -919,6 +1106,10 @@ class ConstructionMaterialDemandLine(TimeStampedModel):
         if self.cost_sheet_resource_id:
             if self.cost_sheet_resource.product_id and self.cost_sheet_resource.product_id != self.product_id:
                 raise ValidationError({"cost_sheet_resource": "Resource product must match the demand product."})
+            resource_unit = (self.cost_sheet_resource.unit or "").strip().casefold()
+            product_unit = (self.product.unit or "").strip().casefold() if self.product_id else ""
+            if resource_unit and product_unit and resource_unit != product_unit and resource_unit != "unit" and product_unit != "unit":
+                raise ValidationError({"cost_sheet_resource": "Cost resource unit must match the product unit."})
             if self.demand_id and self.cost_sheet_resource.cost_sheet_item.cost_sheet.project_id != self.demand.project_id:
                 raise ValidationError({"cost_sheet_resource": "Resource must belong to the demand project."})
         if self.allocated_quantity > self.requested_quantity:
@@ -989,7 +1180,7 @@ class ConstructionBOQTemplateCostLine(TimeStampedModel):
 
     template_item = models.ForeignKey(ConstructionBOQTemplateItem, on_delete=models.CASCADE, related_name="cost_lines")
     sequence = models.PositiveIntegerField(default=10)
-    input_type = models.CharField(max_length=16, choices=(("product", "Product"), ("manual", "Manual")), default="product")
+    input_type = models.CharField(max_length=16, choices=(("detailed", "Detailed"), ("lump_sum", "Lump Sum"), ("product", "Product"), ("manual", "Manual")), default="product")
     cost_category = models.CharField(max_length=16, choices=CostCategory.choices, default=CostCategory.MATERIAL)
     product = models.ForeignKey(Product, on_delete=models.PROTECT, blank=True, null=True, related_name="construction_template_cost_lines")
     job_position = models.ForeignKey(JobPosition, on_delete=models.PROTECT, blank=True, null=True, related_name="construction_template_cost_lines")
@@ -997,6 +1188,11 @@ class ConstructionBOQTemplateCostLine(TimeStampedModel):
     work_package = models.ForeignKey(WorkPackage, on_delete=models.PROTECT, blank=True, null=True, related_name="construction_template_cost_lines")
     description = models.CharField(max_length=240)
     ownership = models.CharField(max_length=16, choices=(("owned", "Owned"), ("rented", "Rented"), ("subcontract", "Subcontract")), default="owned")
+    pm_type = models.CharField(max_length=20, choices=PM_TYPE_CHOICES, blank=True, null=True)
+    shift_master = models.ForeignKey(Shift, on_delete=models.PROTECT, blank=True, null=True, related_name="construction_template_cost_lines")
+    effective_days = models.PositiveIntegerField(default=0)
+    planned_manpower = models.PositiveIntegerField(default=1)
+    labour_hours_per_day = models.DecimalField(max_digits=5, decimal_places=2, default=0)
     quantity = models.DecimalField(max_digits=18, decimal_places=3, default=1)
     unit = models.CharField(max_length=24, default="Unit")
     unit_rate = models.DecimalField(max_digits=18, decimal_places=2, default=0)
@@ -1012,6 +1208,7 @@ class ConstructionBOQTemplateCostLine(TimeStampedModel):
     def clean(self):
         if self.input_type == "product" and not self.product_id:
             raise ValidationError({"product": "Product is required for a product resource."})
+        validate_construction_line_contract(self)
 
     def __str__(self):
         return f"{self.template_item} · {self.description}"
@@ -1040,7 +1237,7 @@ class ConstructionContractDPLine(TimeStampedModel):
 class ConstructionBOQCostLine(TimeStampedModel):
     boq_item = models.ForeignKey(ConstructionBOQItem, on_delete=models.CASCADE, related_name="cost_lines")
     sequence = models.PositiveIntegerField(default=10)
-    input_type = models.CharField(max_length=16, choices=(("product", "Product"), ("manual", "Manual")), default="product")
+    input_type = models.CharField(max_length=16, choices=(("detailed", "Detailed"), ("lump_sum", "Lump Sum"), ("product", "Product"), ("manual", "Manual")), default="product")
     cost_category = models.CharField(max_length=16, choices=ConstructionBOQTemplateCostLine.CostCategory.choices, default="material")
     product = models.ForeignKey(Product, on_delete=models.PROTECT, blank=True, null=True, related_name="construction_boq_cost_lines")
     job_position = models.ForeignKey(JobPosition, on_delete=models.PROTECT, blank=True, null=True, related_name="construction_boq_cost_lines")
@@ -1048,6 +1245,11 @@ class ConstructionBOQCostLine(TimeStampedModel):
     work_package = models.ForeignKey(WorkPackage, on_delete=models.PROTECT, blank=True, null=True, related_name="construction_boq_cost_lines")
     description = models.CharField(max_length=240)
     ownership = models.CharField(max_length=16, choices=(("owned", "Owned"), ("rented", "Rented"), ("subcontract", "Subcontract")), default="owned")
+    pm_type = models.CharField(max_length=20, choices=PM_TYPE_CHOICES, blank=True, null=True)
+    shift_master = models.ForeignKey(Shift, on_delete=models.PROTECT, blank=True, null=True, related_name="construction_boq_cost_lines")
+    effective_days = models.PositiveIntegerField(default=0)
+    planned_manpower = models.PositiveIntegerField(default=1)
+    labour_hours_per_day = models.DecimalField(max_digits=5, decimal_places=2, default=0)
     quantity = models.DecimalField(max_digits=18, decimal_places=3, default=1)
     unit = models.CharField(max_length=24, default="Unit")
     unit_rate = models.DecimalField(max_digits=18, decimal_places=2, default=0)
@@ -1066,6 +1268,7 @@ class ConstructionBOQCostLine(TimeStampedModel):
     def clean(self):
         if self.input_type == "product" and not self.product_id:
             raise ValidationError({"product": "Product is required for a product resource."})
+        validate_construction_line_contract(self)
 
     def __str__(self):
         return f"{self.boq_item} · {self.description}"
@@ -1074,15 +1277,22 @@ class ConstructionBOQCostLine(TimeStampedModel):
 class ConstructionCostSheetResource(TimeStampedModel):
     cost_sheet_item = models.ForeignKey(ConstructionCostSheetItem, on_delete=models.CASCADE, related_name="resources")
     boq_resource = models.ForeignKey(ConstructionBOQCostLine, on_delete=models.SET_NULL, blank=True, null=True, related_name="cost_sheet_resources")
+    upa_attachment = models.ForeignKey("ConstructionUPAAttachment", on_delete=models.SET_NULL, blank=True, null=True, related_name="generated_resources")
+    upa_line_ref = models.ForeignKey("ConstructionUPALine", on_delete=models.SET_NULL, blank=True, null=True, related_name="generated_cost_sheet_resources")
     sequence = models.PositiveIntegerField(default=10)
     cost_category = models.CharField(max_length=16, choices=ConstructionBOQTemplateCostLine.CostCategory.choices, default="material")
-    input_type = models.CharField(max_length=16, choices=(("product", "Product"), ("manual", "Manual")), default="product")
+    input_type = models.CharField(max_length=16, choices=(("detailed", "Detailed"), ("lump_sum", "Lump Sum"), ("product", "Product"), ("manual", "Manual")), default="product")
     product = models.ForeignKey(Product, on_delete=models.PROTECT, blank=True, null=True, related_name="construction_cost_sheet_resources")
     job_position = models.ForeignKey(JobPosition, on_delete=models.PROTECT, blank=True, null=True, related_name="construction_cost_sheet_resources")
     vendor = models.ForeignKey(Contact, on_delete=models.PROTECT, blank=True, null=True, related_name="construction_cost_sheet_resources")
     work_package = models.ForeignKey(WorkPackage, on_delete=models.PROTECT, blank=True, null=True, related_name="construction_cost_sheet_resources")
     description = models.CharField(max_length=240)
     unit = models.CharField(max_length=24, default="Unit")
+    pm_type = models.CharField(max_length=20, choices=PM_TYPE_CHOICES, blank=True, null=True)
+    shift_master = models.ForeignKey(Shift, on_delete=models.PROTECT, blank=True, null=True, related_name="construction_cost_sheet_resources")
+    effective_days = models.PositiveIntegerField(default=0)
+    planned_manpower = models.PositiveIntegerField(default=1)
+    labour_hours_per_day = models.DecimalField(max_digits=5, decimal_places=2, default=0)
     quantity = models.DecimalField(max_digits=18, decimal_places=3, default=1)
     unit_rate = models.DecimalField(max_digits=18, decimal_places=2, default=0)
     budget_cost_adjustment = models.DecimalField(max_digits=18, decimal_places=2, default=0)
@@ -1111,6 +1321,16 @@ class ConstructionCostSheetResource(TimeStampedModel):
     def total_cost(self):
         return self.quantity * self.unit_rate
 
+    def save(self, *args, **kwargs):
+        if self.upa_attachment_id and not in_construction_upa_generator_write_scope():
+            raise ValidationError("Generated UPA resource lines are read-only. Change the UPA coefficient on the Cost Sheet item.")
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        if self.upa_attachment_id and not in_construction_upa_generator_write_scope():
+            raise ValidationError("Generated UPA resource lines can only be removed through the Cost Sheet UPA workflow.")
+        return super().delete(*args, **kwargs)
+
     @property
     def balance_quantity(self):
         return self.quantity - self.reserved_quantity - self.utilised_quantity
@@ -1120,6 +1340,7 @@ class ConstructionCostSheetResource(TimeStampedModel):
             raise ValidationError({"delivered_quantity": "Delivered quantity cannot exceed reserved quantity."})
         if self.input_type == "product" and not self.product_id:
             raise ValidationError({"product": "Product is required for a product resource."})
+        validate_construction_line_contract(self)
 
     def __str__(self):
         return f"{self.cost_sheet_item} · {self.description}"
@@ -1148,6 +1369,72 @@ class ConstructionEquipmentFacility(TimeStampedModel):
         return f"{self.job_order.number} · {self.asset}"
 
 
+class ConstructionCostSheetAttachment(TimeStampedModel):
+    """Cost Sheet scope attachment with the HMX 5 MB / Draft-only policy."""
+
+    MAX_FILE_SIZE = 5 * 1024 * 1024
+
+    cost_sheet = models.ForeignKey(ConstructionCostSheet, on_delete=models.CASCADE, related_name="attachments", blank=True, null=True)
+    cost_sheet_item = models.ForeignKey(ConstructionCostSheetItem, on_delete=models.CASCADE, related_name="cost_sheet_attachments", blank=True, null=True)
+    cost_sheet_resource = models.ForeignKey(ConstructionCostSheetResource, on_delete=models.CASCADE, related_name="cost_sheet_attachments", blank=True, null=True)
+    name = models.CharField(max_length=255)
+    file = models.FileField(upload_to="construction/cost-sheet-attachments/")
+    file_size = models.PositiveIntegerField(default=0)
+    mime_type = models.CharField(max_length=120, blank=True)
+    uploaded_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, blank=True, null=True, related_name="construction_cost_sheet_attachments")
+    uploaded_at = models.DateTimeField(default=timezone.now)
+
+    def owner_cost_sheet(self):
+        if self.cost_sheet_id:
+            return self.cost_sheet
+        if self.cost_sheet_item_id:
+            return self.cost_sheet_item.cost_sheet
+        if self.cost_sheet_resource_id:
+            return self.cost_sheet_resource.cost_sheet_item.cost_sheet
+        return None
+
+    def clean(self):
+        nested_targets = sum(bool(value) for value in (self.cost_sheet_item_id, self.cost_sheet_resource_id))
+        if not self.cost_sheet_id and nested_targets == 0:
+            raise ValidationError("A Cost Sheet attachment must target a Cost Sheet, WBS item, or resource line.")
+        if nested_targets > 1:
+            raise ValidationError("A Cost Sheet attachment cannot target both a WBS item and a resource line.")
+        owner = self.owner_cost_sheet()
+        if owner and owner.status != "draft":
+            raise ValidationError("Cost Sheet attachments can only be added, changed, or deleted while the Cost Sheet is Draft.")
+        if owner and self.cost_sheet_id and owner.pk != self.cost_sheet_id:
+            raise ValidationError("Attachment owner is inconsistent with the Cost Sheet.")
+        if owner and self.cost_sheet_item_id and self.cost_sheet_item.cost_sheet_id != owner.pk:
+            raise ValidationError("WBS item must belong to the attachment Cost Sheet.")
+        if owner and self.cost_sheet_resource_id and self.cost_sheet_resource.cost_sheet_item.cost_sheet_id != owner.pk:
+            raise ValidationError("Resource must belong to the attachment Cost Sheet.")
+        if self.file and getattr(self.file, "size", 0) > self.MAX_FILE_SIZE:
+            raise ValidationError("Cost Sheet attachment file size must not exceed 5 MB.")
+
+    def save(self, *args, **kwargs):
+        if self.pk:
+            previous = type(self).objects.get(pk=self.pk)
+            if (
+                previous.cost_sheet_id != self.cost_sheet_id
+                or previous.cost_sheet_item_id != self.cost_sheet_item_id
+                or previous.cost_sheet_resource_id != self.cost_sheet_resource_id
+            ):
+                raise ValidationError("Cost Sheet attachments cannot be moved to another record.")
+        self.full_clean()
+        if self.file:
+            self.file_size = getattr(self.file, "size", 0) or self.file_size
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        owner = self.owner_cost_sheet()
+        if owner and owner.status != "draft":
+            raise ValidationError("Cost Sheet attachments can only be added, changed, or deleted while the Cost Sheet is Draft.")
+        return super().delete(*args, **kwargs)
+
+    def __str__(self):
+        return self.name
+
+
 class ConstructionQuantitySurveyJOSource(TimeStampedModel):
     survey_line = models.ForeignKey(ConstructionQuantitySurveyLine, on_delete=models.CASCADE, related_name="job_order_sources")
     progress_log = models.ForeignKey(ConstructionProgressLog, on_delete=models.PROTECT, related_name="quantity_survey_sources")
@@ -1167,8 +1454,111 @@ class ConstructionQuantitySurveyJOSource(TimeStampedModel):
         if self.approved_quantity > self.available_quantity:
             raise ValidationError({"approved_quantity": "Approved quantity exceeds available progress quantity."})
 
+    def save(self, *args, **kwargs):
+        if not in_construction_qs_source_review_write_scope():
+            protected_fields = {"approved_quantity", "previous_approved_quantity"}
+            update_fields = kwargs.get("update_fields")
+            is_protected_write = update_fields is None or protected_fields.intersection(update_fields)
+            if self.pk and is_protected_write:
+                previous = type(self).objects.only(*protected_fields).get(pk=self.pk)
+                if any(getattr(previous, field) != getattr(self, field) for field in protected_fields):
+                    raise ValidationError("JO Source review fields can only be changed through the Review Quantity workflow.")
+            elif not self.pk and any(getattr(self, field) for field in protected_fields):
+                raise ValidationError("JO Source review fields can only be set through the Review Quantity workflow.")
+        return super().save(*args, **kwargs)
+
     def __str__(self):
         return f"{self.survey_line} · {self.progress_log}"
+
+
+class ConstructionQuantitySurveyJOSourceEvidence(TimeStampedModel):
+    source = models.ForeignKey(
+        ConstructionQuantitySurveyJOSource,
+        on_delete=models.PROTECT,
+        related_name="review_evidence",
+    )
+    name = models.CharField(max_length=255)
+    image = models.ImageField(upload_to="construction/qs-review-evidence/", blank=True, null=True)
+    file_size = models.PositiveIntegerField(default=0)
+    mime_type = models.CharField(max_length=64, blank=True)
+    uploaded_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="construction_qs_review_evidence",
+    )
+    uploaded_at = models.DateTimeField(blank=True, null=True)
+    is_draft_active = models.BooleanField(default=False)
+
+    class Meta:
+        ordering = ["source", "id"]
+
+    def save(self, *args, **kwargs):
+        if not in_construction_qs_source_review_write_scope():
+            raise ValidationError("JO Source review evidence can only be changed through the Review Quantity workflow.")
+        if self.pk:
+            raise ValidationError("Quantity Survey source evidence is append-only.")
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise ValidationError("Quantity Survey source evidence is append-only.")
+
+    def __str__(self):
+        return f"{self.source} · {self.name}"
+
+
+class ConstructionQuantitySurveyJOSourceReview(TimeStampedModel):
+    class Decision(models.TextChoices):
+        APPROVED = "approved", "Approved"
+        REJECTED = "rejected", "Rejected"
+
+    source = models.ForeignKey(
+        ConstructionQuantitySurveyJOSource,
+        on_delete=models.PROTECT,
+        related_name="review_revisions",
+    )
+    sequence = models.PositiveIntegerField(default=1)
+    decision = models.CharField(max_length=20, choices=Decision.choices)
+    available_quantity = models.DecimalField(max_digits=18, decimal_places=3, default=0)
+    approved_quantity = models.DecimalField(max_digits=18, decimal_places=3, default=0)
+    rejected_quantity = models.DecimalField(max_digits=18, decimal_places=3, default=0)
+    reason = models.TextField(blank=True)
+    reviewer = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="construction_qs_source_reviews",
+    )
+    reviewed_at = models.DateTimeField(blank=True, null=True)
+    evidence = models.ManyToManyField(
+        ConstructionQuantitySurveyJOSourceEvidence,
+        blank=True,
+        related_name="review_revisions",
+    )
+
+    class Meta:
+        ordering = ["source", "-sequence"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["source", "sequence"],
+                name="unique_construction_qs_source_review_sequence",
+            )
+        ]
+
+    def save(self, *args, **kwargs):
+        if not in_construction_qs_source_review_write_scope():
+            raise ValidationError("JO Source reviews can only be created through the Review Quantity workflow.")
+        if self.pk:
+            raise ValidationError("Quantity Survey source reviews are append-only.")
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise ValidationError("Quantity Survey source reviews are append-only.")
+
+    def __str__(self):
+        return f"{self.source} · Review {self.sequence}"
 
 
 class ConstructionProgressiveClaimCumulative(TimeStampedModel):
@@ -1476,6 +1866,11 @@ class ConstructionInventoryTransferLine(TimeStampedModel):
     def clean(self):
         if self.product_id and self.transfer_id and self.product.company_id != self.transfer.project.company_id:
             raise ValidationError({"product": "Product and project must belong to the same company."})
+        if self.cost_sheet_resource_id and self.product_id:
+            resource_unit = (self.cost_sheet_resource.unit or "").strip().casefold()
+            product_unit = (self.product.unit or "").strip().casefold()
+            if resource_unit and product_unit and resource_unit != product_unit and resource_unit != "unit" and product_unit != "unit":
+                raise ValidationError({"quantity": "Transfer quantity unit must match the product and cost resource unit."})
 
     def __str__(self):
         return f"{self.transfer.number} · {self.product}"
@@ -1549,3 +1944,291 @@ class ConstructionAccountingPosting(TimeStampedModel):
 
     def __str__(self):
         return f"{self.reference} · {self.get_posting_type_display()}"
+
+
+class ConstructionLabourCostRate(TimeStampedModel):
+    """Frozen labour-rate snapshot created from a Construction Task Worker.
+
+    HMX keeps the original rate immutable and permits controlled overrides only
+    while the Job Order is still executable.  The local model stores the same
+    snapshot explicitly so reporting does not change when master rates change.
+    """
+
+    class RateSource(models.TextChoices):
+        COST_SHEET = "cost_sheet", "Cost Sheet"
+        MANUAL = "manual", "Manual"
+        OVERRIDE = "override", "Override"
+        LOCKED = "locked", "Locked"
+        ARCHIVED = "archived", "Archived"
+
+    worker_assignation = models.OneToOneField(
+        ConstructionTaskWorker,
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="labour_cost_rate",
+    )
+    job_order = models.ForeignKey(
+        ConstructionJobOrder,
+        on_delete=models.PROTECT,
+        related_name="labour_cost_rates",
+    )
+    project = models.ForeignKey(
+        ConstructionProject,
+        on_delete=models.PROTECT,
+        related_name="labour_cost_rates",
+    )
+    employee = models.ForeignKey(
+        Employee,
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="construction_labour_cost_rates",
+    )
+    job_position = models.ForeignKey(
+        JobPosition,
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="construction_labour_cost_rates",
+    )
+    name = models.CharField(max_length=64)
+    assigned_hours = models.DecimalField(max_digits=10, decimal_places=2, default=0)
+    original_rate = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+    current_rate = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+    total_est_cost = models.DecimalField(max_digits=18, decimal_places=2, default=0, editable=False)
+    effective_date = models.DateField(blank=True, null=True)
+    adjustment_reason = models.TextField(blank=True)
+    rate_source = models.CharField(max_length=20, choices=RateSource.choices, default=RateSource.MANUAL)
+    active = models.BooleanField(default=True)
+    notes = models.TextField(blank=True)
+
+    class Meta:
+        ordering = ["-created_at", "name"]
+        constraints = [
+            models.UniqueConstraint(fields=["project", "name"], name="unique_construction_labour_cost_rate_name"),
+        ]
+
+    def save(self, *args, **kwargs):
+        previous = None
+        if self.pk:
+            previous = type(self).objects.get(pk=self.pk)
+            if (
+                previous.worker_assignation_id != self.worker_assignation_id
+                or previous.job_order_id != self.job_order_id
+                or previous.employee_id != self.employee_id
+                or previous.original_rate != self.original_rate
+            ):
+                raise ValidationError(
+                    "Worker assignation, Job Order, Worker, and Original Rate are immutable snapshot fields."
+                )
+            if previous.current_rate != self.current_rate:
+                if not self.active or self.rate_source in {
+                    self.RateSource.LOCKED,
+                    self.RateSource.ARCHIVED,
+                }:
+                    raise ValidationError("An inactive, locked, or archived Labour Cost Rate cannot be overridden.")
+                if self.job_order.status not in {"draft", "in_progress"}:
+                    raise ValidationError("Current Rate cannot be changed after the Job Order is complete or cancelled.")
+                if not self.effective_date or not self.adjustment_reason:
+                    raise ValidationError("Effective Date and Adjustment Reason are required for a rate override.")
+                self.rate_source = self.RateSource.OVERRIDE
+        self.total_est_cost = (self.assigned_hours or Decimal("0")) * (self.current_rate or Decimal("0"))
+        super().save(*args, **kwargs)
+        if previous and previous.current_rate != self.current_rate:
+            ConstructionLabourCostRateHistory.objects.create(
+                labour_cost_rate=self,
+                previous_rate=previous.current_rate,
+                new_rate=self.current_rate,
+                effective_date=self.effective_date,
+                reason=self.adjustment_reason,
+            )
+
+    def clean(self):
+        errors = {}
+        if self.job_order_id and self.project_id and self.job_order.project_id != self.project_id:
+            errors["job_order"] = "Job Order must belong to the selected project."
+        if self.worker_assignation_id and self.worker_assignation.job_order_id != self.job_order_id:
+            errors["worker_assignation"] = "Worker assignation must belong to the selected Job Order."
+        if self.employee_id and self.worker_assignation_id and self.worker_assignation.employee_id != self.employee_id:
+            errors["employee"] = "Worker must match the worker assignation."
+        if errors:
+            raise ValidationError(errors)
+
+    def __str__(self):
+        return self.name
+
+
+class ConstructionLabourCostRateHistory(TimeStampedModel):
+    labour_cost_rate = models.ForeignKey(
+        ConstructionLabourCostRate,
+        on_delete=models.CASCADE,
+        related_name="history",
+    )
+    previous_rate = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+    new_rate = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+    effective_date = models.DateField(default=timezone.localdate)
+    reason = models.TextField()
+
+    class Meta:
+        ordering = ["-effective_date", "-id"]
+
+    def __str__(self):
+        return f"{self.labour_cost_rate.name} · {self.effective_date}"
+
+
+class ConstructionUPA(TimeStampedModel):
+    class Status(models.TextChoices):
+        DRAFT = "draft", "Draft"
+        ACTIVE = "active", "Active"
+        ARCHIVED = "archived", "Archived"
+
+    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="construction_upas")
+    name = models.CharField(max_length=180)
+    description = models.TextField(blank=True)
+    work_qty = models.DecimalField(max_digits=18, decimal_places=8, default=1, validators=[MinValueValidator(Decimal("0.00000001"))])
+    work_uom = models.CharField(max_length=24, default="Unit")
+    amount = models.DecimalField(max_digits=18, decimal_places=2, default=0, editable=False)
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.DRAFT)
+
+    class Meta:
+        ordering = ["name"]
+        constraints = [
+            models.UniqueConstraint(fields=["company", "name"], name="unique_construction_upa_name"),
+        ]
+
+    def save(self, *args, **kwargs):
+        if self.pk and not in_construction_upa_lifecycle_write_scope():
+            previous = type(self).objects.only("status").get(pk=self.pk)
+            if previous.status != self.Status.DRAFT:
+                raise ValidationError(
+                    "Active and Archived Unit Price Analyses are read-only. Duplicate as Draft to revise the recipe."
+                )
+        if self.pk:
+            self.amount = sum((line.amount for line in self.lines.all()), Decimal("0"))
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return self.name
+
+
+class ConstructionUPALine(TimeStampedModel):
+    upa = models.ForeignKey(ConstructionUPA, on_delete=models.CASCADE, related_name="lines")
+    sequence = models.PositiveIntegerField(default=10)
+    cost_category = models.CharField(
+        max_length=16,
+        choices=ConstructionBOQTemplateCostLine.CostCategory.choices,
+        default=ConstructionBOQTemplateCostLine.CostCategory.MATERIAL,
+    )
+    input_type = models.CharField(max_length=16, choices=(("detailed", "Detailed"), ("lump_sum", "Lump Sum"), ("product", "Product"), ("manual", "Manual")), default="product")
+    product = models.ForeignKey(Product, on_delete=models.PROTECT, blank=True, null=True, related_name="construction_upa_lines")
+    job_position = models.ForeignKey(JobPosition, on_delete=models.PROTECT, blank=True, null=True, related_name="construction_upa_lines")
+    vendor = models.ForeignKey(Contact, on_delete=models.PROTECT, blank=True, null=True, related_name="construction_upa_lines")
+    work_package = models.ForeignKey(WorkPackage, on_delete=models.PROTECT, blank=True, null=True, related_name="construction_upa_lines")
+    description = models.CharField(max_length=240)
+    ownership = models.CharField(max_length=16, choices=(("owned", "Owned"), ("rented", "Rented"), ("subcontract", "Subcontract")), default="owned")
+    pm_type = models.CharField(max_length=20, choices=PM_TYPE_CHOICES, blank=True, null=True)
+    shift_master = models.ForeignKey(Shift, on_delete=models.PROTECT, blank=True, null=True, related_name="construction_upa_lines")
+    effective_days = models.PositiveIntegerField(default=0)
+    planned_manpower = models.PositiveIntegerField(default=1)
+    labour_hours_per_day = models.DecimalField(max_digits=5, decimal_places=2, default=0)
+    quantity = models.DecimalField(max_digits=18, decimal_places=3, default=1)
+    unit = models.CharField(max_length=24, default="Unit")
+    unit_rate = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+    amount = models.DecimalField(max_digits=18, decimal_places=2, default=0, editable=False)
+    notes = models.TextField(blank=True)
+
+    class Meta:
+        ordering = ["upa", "sequence", "id"]
+
+    def save(self, *args, **kwargs):
+        if not in_construction_upa_lifecycle_write_scope():
+            if self.upa_id and ConstructionUPA.objects.filter(pk=self.upa_id).exclude(status=ConstructionUPA.Status.DRAFT).exists():
+                raise ValidationError(
+                    "Resource lines of Active and Archived Unit Price Analyses are read-only. Duplicate as Draft to revise the recipe."
+                )
+        self.amount = (self.quantity or Decimal("0")) * (self.unit_rate or Decimal("0"))
+        super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        if not in_construction_upa_lifecycle_write_scope():
+            if self.upa_id and ConstructionUPA.objects.filter(pk=self.upa_id).exclude(status=ConstructionUPA.Status.DRAFT).exists():
+                raise ValidationError("Only Draft Unit Price Analysis resource lines can be deleted.")
+        return super().delete(*args, **kwargs)
+
+    def clean(self):
+        if self.input_type == "product" and not self.product_id:
+            raise ValidationError({"product": "Product is required for a product UPA resource."})
+        if self.work_package_id and self.upa_id and self.work_package.construction_project.company_id != self.upa.company_id:
+            raise ValidationError({"work_package": "Work Package must belong to the UPA company."})
+        validate_construction_line_contract(self)
+
+    def __str__(self):
+        return f"{self.upa.name} · {self.description}"
+
+
+class ConstructionUPAAttachment(TimeStampedModel):
+    """Immutable UPA-to-Cost-Sheet scope link and source snapshot."""
+
+    upa = models.ForeignKey(ConstructionUPA, on_delete=models.PROTECT, related_name="attachments")
+    cost_sheet_item = models.ForeignKey(ConstructionCostSheetItem, on_delete=models.CASCADE, related_name="upa_attachments")
+    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="construction_upa_attachments")
+    initial_coefficient = models.DecimalField(max_digits=24, decimal_places=6)
+    upa_coefficient = models.DecimalField(max_digits=24, decimal_places=6)
+    snapshot_name = models.CharField(max_length=180)
+    snapshot_work_qty = models.DecimalField(max_digits=18, decimal_places=8)
+    snapshot_work_uom = models.CharField(max_length=24)
+    snapshot_work_uom_ratio = models.DecimalField(max_digits=12, decimal_places=6, default=1)
+    snapshot_wbs_qty = models.DecimalField(max_digits=18, decimal_places=8, default=0)
+    snapshot_wbs_uom = models.CharField(max_length=24, blank=True)
+    snapshot_wbs_uom_ratio = models.DecimalField(max_digits=12, decimal_places=6, default=1)
+    snapshot_converted_qty = models.DecimalField(max_digits=24, decimal_places=6, default=0)
+    snapshot_amount = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+    snapshot_lines = models.JSONField(default=list, blank=True)
+    subtotal = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+
+    class Meta:
+        ordering = ["cost_sheet_item", "id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["upa", "cost_sheet_item"],
+                name="unique_construction_upa_cost_sheet_item",
+            ),
+        ]
+
+    def save(self, *args, **kwargs):
+        if self.pk and not in_construction_upa_generator_write_scope():
+            previous = type(self).objects.only(
+                "upa", "cost_sheet_item", "company", "initial_coefficient", "upa_coefficient",
+                "snapshot_name", "snapshot_work_qty", "snapshot_work_uom", "snapshot_wbs_qty",
+                "snapshot_work_uom_ratio", "snapshot_wbs_uom", "snapshot_wbs_uom_ratio",
+                "snapshot_converted_qty", "snapshot_amount", "snapshot_lines", "subtotal",
+            ).get(pk=self.pk)
+            protected_fields = (
+                "upa_id", "cost_sheet_item_id", "company_id", "initial_coefficient", "snapshot_name",
+                "snapshot_work_qty", "snapshot_work_uom", "snapshot_wbs_qty", "snapshot_wbs_uom",
+                "snapshot_work_uom_ratio", "snapshot_wbs_uom_ratio", "snapshot_converted_qty",
+                "snapshot_amount", "snapshot_lines", "subtotal", "upa_coefficient",
+            )
+            if any(getattr(previous, field) != getattr(self, field) for field in protected_fields):
+                raise ValidationError("Only the UPA coefficient can be changed on a Cost Sheet UPA link.")
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        if not in_construction_upa_generator_write_scope():
+            raise ValidationError("UPA links can only be detached through the Cost Sheet UPA workflow.")
+        return super().delete(*args, **kwargs)
+
+    def clean(self):
+        errors = {}
+        if self.cost_sheet_item_id and self.company_id and self.cost_sheet_item.cost_sheet.project.company_id != self.company_id:
+            errors["company"] = "UPA attachment company must match the Cost Sheet company."
+        if self.upa_id and self.company_id and self.upa.company_id != self.company_id:
+            errors["company"] = "UPA and Cost Sheet must belong to the same company."
+        if self.upa_coefficient <= 0:
+            errors["upa_coefficient"] = "UPA coefficient must be greater than zero."
+        if errors:
+            raise ValidationError(errors)
+
+    def __str__(self):
+        return f"{self.snapshot_name} · {self.cost_sheet_item}"

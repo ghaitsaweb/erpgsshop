@@ -68,7 +68,7 @@ def payroll_run_detail_context(request, run):
         "payroll_previews": previews[:100],
         "payroll_previews_has_more": len(previews) > 100,
         "payroll_payslip_summary": run.generated_payslips.order_by().aggregate(
-            count=Count("pk"), gross=Sum("basic_salary") + Sum("allowances"),
+            count=Count("pk"), gross=Sum("basic_salary") + Sum("allowances") + Sum("employer_contributions"),
             deductions=Sum("deductions"), net=Sum("net_salary"),
         ),
         "payroll_flexible_lines": list(

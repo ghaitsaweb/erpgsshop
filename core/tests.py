@@ -342,7 +342,7 @@ class ERPIntegrityTests(TestCase):
             if "entity" in item
         }
 
-        self.assertEqual(len(expected_entities), 90)
+        self.assertEqual(len(expected_entities), 93)
         self.assertTrue(expected_entities.issubset(ENTITY_CONFIG))
         self.assertTrue(expected_entities.issubset(navigation_entities))
         self.assertTrue(

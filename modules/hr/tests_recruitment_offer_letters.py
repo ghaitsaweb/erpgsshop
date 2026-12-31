@@ -29,7 +29,8 @@ class RecruitmentOfferLetterTests(TestCase):
             last_name="Manager",
             password="test-password-123",
         )
-        self.user.groups.add(Group.objects.create(name="HR Manager"))
+        group, _created = Group.objects.get_or_create(name="HR Manager")
+        self.user.groups.add(group)
         self.company = Company.objects.create(code="OFR", name="Offer Company")
         department = Department.objects.create(company=self.company, code="OPS", name="Operations")
         position = JobPosition.objects.create(
@@ -83,7 +84,7 @@ class RecruitmentOfferLetterTests(TestCase):
         self.letter.refresh_from_db()
         self.assertEqual(self.letter.status, RecruitmentOfferLetter.Status.FINALIZED)
         self.assertIn("Offer Company", self.letter.finalized_html_snapshot)
-        self.assertIn("Offer Manager", self.letter.finalized_email_subject)
+        self.assertEqual(self.letter.finalized_email_subject, "Offer for Offer Candidate")
         self.assertEqual(RecruitmentOfferLetterAudit.objects.count(), 3)
 
     def test_unknown_placeholder_blocks_submission_without_status_change(self):

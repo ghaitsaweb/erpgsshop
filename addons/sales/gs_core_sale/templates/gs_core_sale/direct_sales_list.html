@@ -1,0 +1,30 @@
+{% extends "base.html" %}
+{% block title %}Direct Sales · ERP GSSHOP{% endblock %}
+{% block page_title %}Direct Sales{% endblock %}
+{% block content %}
+  <div class="toolbar list-toolbar">
+    <form method="get" class="search-form">
+      <input class="form-control" type="search" name="q" value="{{ query }}" placeholder="Search Direct Sales…">
+      <button class="btn btn-secondary" type="submit">Search</button>
+    </form>
+    {% if can_add %}<a class="btn btn-primary" href="{% url 'entity_create' 'direct-sales' %}">New Direct Sale</a>{% endif %}
+  </div>
+  <div class="table-card">
+    <table class="data-table">
+      <thead><tr><th>Document</th><th>Customer</th><th>Warehouse</th><th>Status</th><th>Total</th><th></th></tr></thead>
+      <tbody>
+        {% for row in page.object_list %}
+          <tr>
+            <td><a href="{% url 'entity_edit' 'sales' row.sale_order_id %}"><strong>{{ row.sale_order.number }}</strong></a><br><small>{{ row.created_at|date:"Y-m-d H:i" }}</small></td>
+            <td>{{ row.sale_order.customer }}</td>
+            <td>{{ row.warehouse }}</td>
+            <td><span class="document-state status-{{ row.status }}">{{ row.get_status_display }}</span>{% if row.failure_message %}<br><small>{{ row.failure_message }}</small>{% endif %}</td>
+            <td>{{ row.sale_order.total }}</td>
+            <td>{% if can_change and row.status == 'draft' or can_change and row.status == 'failed' %}<form method="post" action="{% url 'gs_direct_sale_confirm' row.pk %}">{% csrf_token %}<button class="btn btn-secondary" type="submit">Confirm &amp; Fulfill</button></form>{% endif %}</td>
+          </tr>
+        {% empty %}<tr><td colspan="6">No Direct Sales found.</td></tr>{% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% if page.paginator.num_pages > 1 %}<nav class="pagination">{% if page.has_previous %}<a href="?q={{ query|urlencode }}&page={{ page.previous_page_number }}">Previous</a>{% endif %}<span>Page {{ page.number }} of {{ page.paginator.num_pages }}</span>{% if page.has_next %}<a href="?q={{ query|urlencode }}&page={{ page.next_page_number }}">Next</a>{% endif %}</nav>{% endif %}
+{% endblock %}

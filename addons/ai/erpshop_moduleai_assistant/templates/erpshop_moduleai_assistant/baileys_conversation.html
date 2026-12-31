@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+{% block title %}{{ conversation }} · WhatsApp Sales AI{% endblock %}
+{% block page_title %}Baileys Conversation{% endblock %}
+{% block content %}
+<section class="page-shell"><div class="page-header"><div><p class="eyebrow">WhatsApp Sales</p><h1>{{ conversation.chat_display_name|default:conversation.name|default:conversation.chat_ref }}</h1><p>{{ conversation.chat_phone_number }} · {{ conversation.get_customer_validation_status_display }} · {{ conversation.get_digest_status_display }}</p></div><a class="btn btn-secondary" href="{% url 'erpshop_moduleai_assistant:baileys_home' %}">Back</a></div>
+  <div class="card" style="padding:1rem"><h2>Transcript</h2>{% for message in messages %}<article style="padding:.75rem 0;border-bottom:1px solid #e5e7eb"><small>{{ message.message_timestamp|date:"d M Y H:i" }} · {{ message.get_direction_display }} · {{ message.get_message_type_display }}</small><div>{{ message.text|default:message.caption|linebreaksbr }}</div>{% if message.media_url %}<a href="{{ message.media_url }}" rel="noreferrer">Media</a>{% endif %}</article>{% empty %}<p>No messages.</p>{% endfor %}</div>
+  {% if conversation.latest_digest %}<div class="card" style="margin-top:1rem;padding:1rem"><h2>Latest digest</h2><p><strong>Summary:</strong> {{ conversation.latest_digest.summary }}</p><p><strong>Intent:</strong> {{ conversation.latest_digest.customer_intent }}</p><p><strong>Buying signals:</strong> {{ conversation.latest_digest.buying_signals }}</p><p><strong>Objections:</strong> {{ conversation.latest_digest.objections }}</p><p><strong>Recommended follow-up:</strong> {{ conversation.latest_digest.recommended_follow_up }}</p><p><strong>Next action:</strong> {{ conversation.latest_digest.next_action }}</p></div>{% endif %}
+</section>
+{% endblock %}

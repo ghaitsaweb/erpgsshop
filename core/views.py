@@ -71,7 +71,7 @@ from .models import (
     Warehouse,
 )
 from addons.ai.erpshop_ai_coworker.models import AIAgent, AIConversation, AIMessage, AITask, AIWorkspace
-from modules.apphub.workflow_hooks import run_before_workflow_hooks
+from modules.apphub.workflow_hooks import run_after_workflow_hooks, run_before_workflow_hooks
 from modules.crm.models import Lead, Opportunity
 from modules.construction.access import (
     can_construction_entity_action,
@@ -87,7 +87,32 @@ from modules.construction.entity_config import (
     CONTRACT_WORKFLOW,
     EXECUTION_WORKFLOW,
 )
-from modules.construction.services import handle_document_action as handle_construction_document_action
+from modules.construction.services import (
+    activate_construction_project,
+    activate_construction_upa,
+    approve_resource_actualization_action,
+    archive_construction_upa,
+    cancel_construction_project,
+    complete_construction_project,
+    construction_cost_sheet_context,
+    construction_material_demand_context,
+    confirm_resource_actualization_action,
+    confirm_job_order_action,
+    handle_document_action as handle_construction_document_action,
+    hold_construction_project,
+    resume_construction_project,
+    record_job_order_progress_action,
+    save_construction_contract_dp_schedule,
+    save_cost_sheet_items_with_upa,
+    save_construction_cost_sheet_attachments,
+    submit_resource_actualization_action,
+    complete_job_order_action,
+    force_complete_job_order_action,
+    generate_job_orders_action,
+    create_construction_inventory_transfer_backorder_action,
+    create_construction_inventory_transfer_from_demand_action,
+    validate_resource_actualization_action,
+)
 from modules.construction.services import handle_document_save as handle_construction_document_save
 from modules.education.models import BookLoan, Course, Enrollment, Lesson, LibraryBook, School, Student
 from modules.finance.access import (
@@ -176,7 +201,7 @@ from modules.hr.models import (
     WorkSchedule,
 )
 from modules.hr.cash_advances import save_cash_advance_lines, validate_cash_advance_lines
-from modules.hr.payroll_transactions import transition_employee_loan_disbursement
+from modules.hr.payroll_transactions import transition_employee_loan_workflow
 from .sales import (
     MAX_SALES_ORDER_LINES,
     can_sale_workflow_action,
@@ -199,12 +224,8 @@ from modules.hr.forms import (
 )
 from modules.localization.models import DocumentSequence, LocalizationPack, PayrollParameter, TaxRule
 from modules.operations.models import (
-    Asset,
-    BillOfMaterial,
-    BillOfMaterialLine,
     ConstructionProject,
     MaintenanceRequest,
-    ManufacturingOrder,
     Project,
     ProjectTask,
     QualityInspection,
@@ -308,14 +329,14 @@ TRAINING_WORKFLOW = {
 }
 
 LOAN_REQUEST_WORKFLOW = {
-    "submit": {"label": "Submit", "from": ["draft"], "to": "waiting", "primary": True},
-    "confirm": {"label": "Approve", "from": ["waiting"], "to": "confirmed", "primary": True},
-    "refuse": {"label": "Refuse", "from": ["waiting"], "to": "refused"},
-    "disburse": {"label": "Disburse by Bank / Cash", "from": ["confirmed"], "to": "disbursed", "primary": True, "handler": transition_employee_loan_disbursement},
-    "schedule-payroll": {"label": "Schedule in Payroll", "from": ["confirmed"], "to": "confirmed", "primary": True, "handler": transition_employee_loan_disbursement},
-    "activate": {"label": "Activate", "from": ["disbursed"], "to": "active", "primary": True},
-    "settle": {"label": "Settle", "from": ["active"], "to": "settled", "primary": True},
-    "cancel": {"label": "Cancel", "from": ["draft", "waiting", "confirmed"], "to": "cancelled"},
+    "submit": {"label": "Submit", "from": ["draft"], "to": "waiting", "primary": True, "handler": transition_employee_loan_workflow},
+    "confirm": {"label": "Approve", "from": ["waiting"], "to": "confirmed", "primary": True, "handler": transition_employee_loan_workflow},
+    "refuse": {"label": "Refuse", "from": ["waiting"], "to": "refused", "handler": transition_employee_loan_workflow},
+    "disburse": {"label": "Disburse by Bank / Cash", "from": ["confirmed"], "to": "disbursed", "primary": True, "handler": transition_employee_loan_workflow},
+    "schedule-payroll": {"label": "Schedule in Payroll", "from": ["confirmed"], "to": "confirmed", "primary": True, "handler": transition_employee_loan_workflow},
+    "activate": {"label": "Activate", "from": ["disbursed"], "to": "active", "primary": True, "handler": transition_employee_loan_workflow},
+    "settle": {"label": "Settle", "from": ["active"], "to": "settled", "primary": True, "handler": transition_employee_loan_workflow},
+    "cancel": {"label": "Cancel", "from": ["draft", "waiting", "confirmed"], "to": "cancelled", "handler": transition_employee_loan_workflow},
 }
 
 LIVE_TRACKING_WORKFLOW = {
@@ -361,7 +382,7 @@ ENTITY_CONFIG = {
         "form": ProductForm,
         "title": "Products",
         "singular": "Product",
-        "columns": [("sku", "SKU"), ("name", "Product"), ("product_type", "Type"), ("sale_price", "Sale Price"), ("current_stock", "Stock")],
+        "columns": [("sku", "SKU"), ("name", "Product"), ("product_type", "Type"), ("tracking_type", "Tracking"), ("sale_price", "Sale Price"), ("current_stock", "Stock")],
         "search": ["sku", "name"],
     },
     "warehouses": {
@@ -567,10 +588,10 @@ ENTITY_CONFIG = {
         "model": TravelRequest,
         "title": "Travel Requests",
         "singular": "Travel Request",
-        "columns": [("number", "Number"), ("employee", "Employee"), ("destination", "Destination"), ("date_start", "Start"), ("estimated_amount", "Estimated Amount"), ("status", "Status")],
+        "columns": [("number", "Number"), ("employee", "Employee"), ("destination", "Destination"), ("date_start", "Start"), ("estimated_amount", "Estimated Amount"), ("workflow_state", "Lifecycle"), ("status", "Status")],
         "search": ["number", "employee__employee_id", "employee__name", "destination", "purpose"],
-        "form_fields": ["employee", "number", "destination", "date_start", "date_end", "purpose", "estimated_amount", "approver"],
-        "select_related": ["employee", "approver"],
+        "form_fields": ["employee", "number", "destination", "date_start", "date_end", "purpose", "estimated_amount", "expected_use_date", "expected_settlement_date", "travel_package", "need_cash_advance", "need_expense", "approver"],
+        "select_related": ["employee", "approver", "travel_package", "cash_advance", "expense_claim"],
         "workflow": APPROVAL_WORKFLOW,
     },
     "training-programs": {
@@ -586,7 +607,7 @@ ENTITY_CONFIG = {
         "model": CashAdvance,
         "title": "Cash Advances",
         "singular": "Cash Advance",
-        "columns": [("number", "Number"), ("employee", "Employee"), ("request_date", "Request Date"), ("amount", "Amount"), ("disbursement_method", "Disbursement"), ("payroll_state", "Payroll State"), ("status", "Status")],
+        "columns": [("number", "Number"), ("employee", "Employee"), ("request_date", "Request Date"), ("amount", "Amount"), ("disbursed_amount", "Disbursed"), ("returned_amount", "Returned"), ("workflow_state", "Lifecycle"), ("disbursement_method", "Disbursement"), ("payroll_state", "Payroll State"), ("status", "Status")],
         "search": ["number", "employee__employee_id", "employee__name", "purpose"],
         "form": CashAdvanceForm,
         "form_fields": ["employee", "number", "request_date", "purpose", "settlement_due_date", "disbursement_method", "payroll_period", "payroll_period_line"],
@@ -794,26 +815,6 @@ ENTITY_CONFIG = {
         "form_fields": ["company", "lead", "customer", "name", "stage", "probability", "value", "expected_close", "owner"],
         "select_related": ["company", "lead", "customer", "owner"],
     },
-    # Manufacturing, projects, assets, and construction
-    "boms": {
-        "model": BillOfMaterial,
-        "title": "Bills of Material",
-        "singular": "Bill of Material",
-        "columns": [("code", "Code"), ("product", "Output Product"), ("output_quantity", "Output Qty"), ("company", "Company"), ("active", "Active")],
-        "search": ["code", "product__sku", "product__name"],
-        "form_fields": ["company", "code", "product", "output_quantity", "active", "notes"],
-        "select_related": ["company", "product"],
-        "admin_detail": True,
-    },
-    "manufacturing-orders": {
-        "model": ManufacturingOrder,
-        "title": "Manufacturing Orders",
-        "singular": "Manufacturing Order",
-        "columns": [("number", "Number"), ("bom", "BOM"), ("quantity", "Quantity"), ("warehouse", "Warehouse"), ("planned_start", "Planned Start"), ("status", "Status")],
-        "search": ["number", "bom__code", "bom__product__name"],
-        "form_fields": ["company", "number", "bom", "quantity", "warehouse", "planned_start", "planned_end", "status", "responsible"],
-        "select_related": ["company", "bom", "bom__product", "warehouse", "responsible"],
-    },
     "quality-inspections": {
         "model": QualityInspection,
         "title": "Quality Inspections",
@@ -841,15 +842,6 @@ ENTITY_CONFIG = {
         "search": ["title", "project__code", "project__name", "assignee__username"],
         "form_fields": ["project", "title", "assignee", "due_date", "status", "progress", "description"],
         "select_related": ["project", "assignee"],
-    },
-    "assets": {
-        "model": Asset,
-        "title": "Assets",
-        "singular": "Asset",
-        "columns": [("code", "Code"), ("name", "Asset"), ("company", "Company"), ("assigned_employee", "Assigned To"), ("location", "Location"), ("status", "Status")],
-        "search": ["code", "name", "assigned_employee__name", "location"],
-        "form_fields": ["company", "code", "name", "product", "purchase_date", "acquisition_value", "assigned_employee", "location", "status"],
-        "select_related": ["company", "product", "assigned_employee"],
     },
     "maintenance": {
         "model": MaintenanceRequest,
@@ -1221,7 +1213,7 @@ DOCUMENT_CONFIG = {
     "cash-advances": {
         "line_model": CashAdvanceLine,
         "line_relation": "lines",
-        "header_fields": ["employee", "number", "request_date", "purpose", "settlement_due_date"],
+        "header_fields": ["employee", "number", "request_date", "purpose", "expected_use_date", "settlement_due_date"],
         "line_fields": ["sequence", "product", "quantity", "request_amount"],
         "line_title": "Advance Request Lines",
         "line_select_related": ("product",),
@@ -1269,6 +1261,7 @@ DOCUMENT_CONFIG = {
                 "to": SaleOrder.Status.TO_APPROVE,
                 "primary": True,
                 "service_controls_state": True,
+                "approval_action": "submit",
             },
             "approve": {
                 "label": "Approve",
@@ -1276,6 +1269,7 @@ DOCUMENT_CONFIG = {
                 "to": SaleOrder.Status.SALE,
                 "primary": True,
                 "service_controls_state": True,
+                "approval_action": "approve",
             },
             "reject": {
                 "label": "Reject",
@@ -1283,6 +1277,7 @@ DOCUMENT_CONFIG = {
                 "to": SaleOrder.Status.REJECTED,
                 "reason_label": "Rejection reason",
                 "service_controls_state": True,
+                "approval_action": "reject",
             },
             "invoice": {
                 "label": "Create Invoice",
@@ -1468,16 +1463,6 @@ DOCUMENT_CONFIG = {
             "reverse": {"label": "Reverse", "from": [JournalEntry.Status.POSTED], "to": JournalEntry.Status.REVERSED},
         },
     },
-    "boms": {
-        "line_model": BillOfMaterialLine,
-        "line_relation": "components",
-        "header_fields": ["company", "code", "product", "output_quantity", "active", "notes"],
-        "line_fields": ["component", "quantity", "warehouse"],
-        "line_title": "Components",
-        "total_fields": [],
-        "editable_statuses": None,
-        "actions": {},
-    },
     "pos-orders": {
         "line_model": POSOrderLine,
         "line_relation": "lines",
@@ -1515,10 +1500,11 @@ DOCUMENT_CONFIG = {
         "total_fields": [("Contract Value", "contract_value"), ("Progress", "progress")],
         "editable_statuses": [ConstructionProject.Status.TENDER, ConstructionProject.Status.ACTIVE],
         "actions": {
-            "activate": {"label": "Start Project", "from": [ConstructionProject.Status.TENDER], "to": ConstructionProject.Status.ACTIVE, "primary": True},
-            "complete": {"label": "Complete", "from": [ConstructionProject.Status.ACTIVE], "to": ConstructionProject.Status.COMPLETED, "primary": True},
-            "hold": {"label": "Put On Hold", "from": [ConstructionProject.Status.ACTIVE], "to": ConstructionProject.Status.ON_HOLD},
-            "resume": {"label": "Resume", "from": [ConstructionProject.Status.ON_HOLD], "to": ConstructionProject.Status.ACTIVE},
+            "activate": {"label": "Start Project", "from": [ConstructionProject.Status.TENDER], "to": ConstructionProject.Status.ACTIVE, "primary": True, "handler": activate_construction_project},
+            "complete": {"label": "Complete", "from": [ConstructionProject.Status.ACTIVE], "to": ConstructionProject.Status.COMPLETED, "primary": True, "handler": complete_construction_project},
+            "hold": {"label": "Put On Hold", "from": [ConstructionProject.Status.ACTIVE], "to": ConstructionProject.Status.ON_HOLD, "handler": hold_construction_project},
+            "resume": {"label": "Resume", "from": [ConstructionProject.Status.ON_HOLD], "to": ConstructionProject.Status.ACTIVE, "handler": resume_construction_project},
+            "cancel": {"label": "Cancel", "from": [ConstructionProject.Status.TENDER, ConstructionProject.Status.ACTIVE, ConstructionProject.Status.ON_HOLD], "to": ConstructionProject.Status.CANCELLED, "handler": cancel_construction_project},
         },
     },
     "courses": {
@@ -1767,7 +1753,7 @@ DOCUMENT_CONFIG.update(
             "line_model": construction_models.ConstructionBOQTemplateCostLine,
             "line_relation": "cost_lines",
             "header_fields": CONSTRUCTION_ENTITY_CONFIG["construction-boq-template-items"]["form_fields"],
-            "line_fields": ["sequence", "input_type", "cost_category", "product", "job_position", "vendor", "work_package", "description", "ownership", "quantity", "unit", "unit_rate", "notes"],
+            "line_fields": ["sequence", "input_type", "cost_category", "product", "job_position", "vendor", "work_package", "description", "ownership", "pm_type", "shift_master", "effective_days", "planned_manpower", "labour_hours_per_day", "quantity", "unit", "unit_rate", "notes"],
             "line_title": "Template Resource Lines",
             "total_fields": [], "editable_statuses": None, "actions": {},
         },
@@ -1778,7 +1764,7 @@ DOCUMENT_CONFIG.update(
             "line_fields": ["sequence", "invoice", "invoice_date", "portion_percent", "invoice_amount", "payment_status"],
             "line_title": "Down Payment Schedule",
             "line_sections": [
-                {"line_model": construction_models.ConstructionContractDPLine, "line_relation": "down_payment_lines", "line_title": "Down Payment Schedule", "line_fields": ["sequence", "invoice", "invoice_date", "portion_percent", "invoice_amount", "payment_status"], "line_select_related": ("invoice",)},
+                {"line_model": construction_models.ConstructionContractDPLine, "line_relation": "down_payment_lines", "line_title": "Down Payment Schedule", "line_fields": ["sequence", "invoice", "invoice_date", "portion_percent", "invoice_amount", "payment_status"], "line_select_related": ("invoice",), "line_saver_with_actor": save_construction_contract_dp_schedule},
                 {"line_model": construction_models.ConstructionContractMilestone, "line_relation": "milestones", "line_title": "Contract Milestones", "line_fields": ["sequence", "name", "description", "due_date", "percentage", "amount", "based_on_work_item", "linked_boq_items", "status", "achieved", "achieved_date"]},
             ],
             "total_fields": [("Contract Value", "contract_value"), ("Down Payment", "down_payment_amount")],
@@ -1797,7 +1783,7 @@ DOCUMENT_CONFIG.update(
             "line_model": construction_models.ConstructionBOQCostLine,
             "line_relation": "cost_lines",
             "header_fields": CONSTRUCTION_ENTITY_CONFIG["construction-boq-items"]["form_fields"],
-            "line_fields": ["sequence", "input_type", "cost_category", "product", "job_position", "vendor", "work_package", "description", "ownership", "quantity", "unit", "unit_rate", "markup_type", "markup_value", "discount_type", "discount_value", "tax_percent", "notes"],
+            "line_fields": ["sequence", "input_type", "cost_category", "product", "job_position", "vendor", "work_package", "description", "ownership", "pm_type", "shift_master", "effective_days", "planned_manpower", "labour_hours_per_day", "quantity", "unit", "unit_rate", "markup_type", "markup_value", "discount_type", "discount_value", "tax_percent", "notes"],
             "line_title": "Resource Cost Lines",
             "total_fields": [("Sales Amount", "sales_amount"), ("Budget Amount", "budget_amount")],
             "editable_statuses": None, "actions": {},
@@ -1806,16 +1792,21 @@ DOCUMENT_CONFIG.update(
             "line_model": construction_models.ConstructionCostSheetItem,
             "line_relation": "items",
             "header_fields": CONSTRUCTION_ENTITY_CONFIG["construction-cost-sheets"]["form_fields"],
-            "line_fields": ["sequence", "boq_item", "parent_item", "wbs_code", "level", "is_leaf_node", "is_cost_sheet_only", "description", "product", "quantity", "unit_cost", "revenue_adjustment", "budget_cost_adjustment", "quantity_adjustment", "unit_rate_adjustment", "utilised_budget", "planned_start", "planned_end"],
+            "line_fields": ["sequence", "boq_item", "parent_item", "wbs_code", "level", "is_leaf_node", "is_cost_sheet_only", "description", "product", "quantity", "unit_cost", "revenue_adjustment", "budget_cost_adjustment", "quantity_adjustment", "unit_rate_adjustment", "utilised_budget", "planned_start", "planned_end", "upa_pick", "upa_pick_coefficient"],
             "line_title": "Cost Sheet WBS Lines",
+            "line_sections": [
+                {"line_model": construction_models.ConstructionCostSheetItem, "line_relation": "items", "line_title": "Cost Sheet WBS Lines", "line_fields": ["sequence", "boq_item", "parent_item", "wbs_code", "level", "is_leaf_node", "is_cost_sheet_only", "description", "product", "quantity", "unit_cost", "revenue_adjustment", "budget_cost_adjustment", "quantity_adjustment", "unit_rate_adjustment", "utilised_budget", "planned_start", "planned_end", "upa_pick", "upa_pick_coefficient"], "line_saver_with_actor": save_cost_sheet_items_with_upa},
+                {"line_model": construction_models.ConstructionCostSheetAttachment, "line_relation": "attachments", "line_title": "Cost Sheet Attachments", "line_fields": ["cost_sheet_item", "cost_sheet_resource", "name", "file", "mime_type"], "line_saver_with_actor": save_construction_cost_sheet_attachments},
+            ],
             "total_fields": [("Revised Revenue", "revised_revenue"), ("Revised Cost", "revised_cost"), ("Utilised", "utilised_amount"), ("Estimated Margin", "estimated_margin")],
-            "editable_statuses": ["draft", "submitted", "rejected"], "actions": APPROVAL_WORKFLOW,
+            "editable_statuses": ["draft"], "actions": APPROVAL_WORKFLOW.copy(),
+            "context_builder": construction_cost_sheet_context,
         },
         "construction-cost-sheet-items": {
             "line_model": construction_models.ConstructionCostSheetResource,
             "line_relation": "resources",
             "header_fields": CONSTRUCTION_ENTITY_CONFIG["construction-cost-sheet-items"]["form_fields"],
-            "line_fields": ["sequence", "boq_resource", "cost_category", "input_type", "product", "job_position", "vendor", "work_package", "description", "unit", "quantity", "unit_rate", "budget_cost_adjustment", "revised_cost", "ownership", "reserved_quantity", "delivered_quantity", "utilised_quantity", "utilised_budget", "onsite_stock_quantity", "notes"],
+            "line_fields": ["sequence", "boq_resource", "upa_attachment", "upa_line_ref", "cost_category", "input_type", "product", "job_position", "vendor", "work_package", "description", "unit", "pm_type", "shift_master", "effective_days", "planned_manpower", "labour_hours_per_day", "quantity", "unit_rate", "budget_cost_adjustment", "revised_cost", "ownership", "reserved_quantity", "delivered_quantity", "utilised_quantity", "utilised_budget", "onsite_stock_quantity", "notes"],
             "line_title": "Cost Resources",
             "total_fields": [("Planned Amount", "planned_amount")], "editable_statuses": None, "actions": {},
         },
@@ -1823,10 +1814,10 @@ DOCUMENT_CONFIG.update(
             "line_model": construction_models.ConstructionBudgetChangeLine,
             "line_relation": "lines",
             "header_fields": CONSTRUCTION_ENTITY_CONFIG["construction-budget-changes"]["form_fields"],
-            "line_fields": ["sequence", "line_type", "change_type", "cost_sheet_item", "cost_sheet_resource", "description", "previous_amount", "proposed_amount", "current_quantity", "revised_quantity", "current_unit_rate", "revised_unit_rate", "new_wbs_code", "new_wbs_name", "new_description", "new_plan_start", "new_plan_end", "cost_category", "product", "job_position", "vendor", "work_package", "zeroed"],
+            "line_fields": ["sequence", "line_type", "change_type", "cost_sheet_item", "cost_sheet_resource", "description", "previous_amount", "proposed_amount", "current_quantity", "revised_quantity", "current_unit_rate", "revised_unit_rate", "pm_type", "current_effective_days", "current_planned_manpower", "current_labour_hours_per_day", "new_effective_days", "new_planned_manpower", "new_labour_hours_per_day", "current_planning_captured", "new_wbs_code", "new_wbs_name", "new_description", "new_plan_start", "new_plan_end", "cost_category", "product", "job_position", "vendor", "work_package", "zeroed"],
             "line_title": "Budget Change Lines",
             "total_fields": [("Increase", "total_increase"), ("Decrease", "total_decrease"), ("Net Impact", "amount"), ("Revised Cost", "revised_total_cost")],
-            "editable_statuses": ["draft", "rejected"], "actions": APPROVAL_WORKFLOW,
+            "editable_statuses": ["draft", "rejected"], "actions": APPROVAL_WORKFLOW.copy(),
         },
         "construction-job-orders": {
             "line_model": construction_models.ConstructionProgressLog,
@@ -1848,7 +1839,7 @@ DOCUMENT_CONFIG.update(
             "header_fields": CONSTRUCTION_ENTITY_CONFIG["construction-quantity-surveys"]["form_fields"],
             "line_fields": ["sequence", "boq_item", "previous_quantity", "measured_quantity", "accepted_quantity", "contract_quantity", "unit_rate", "location", "remarks"],
             "line_title": "Quantity Survey Lines", "total_fields": [],
-            "editable_statuses": ["draft", "rejected"], "actions": APPROVAL_WORKFLOW,
+            "editable_statuses": ["draft", "rejected"], "actions": APPROVAL_WORKFLOW.copy(),
         },
         "construction-quantity-survey-lines": {
             "line_model": construction_models.ConstructionQuantitySurveyJOSource,
@@ -1865,7 +1856,7 @@ DOCUMENT_CONFIG.update(
             "line_fields": ["sequence", "cost_sheet_resource", "job_order", "resource_type", "product", "employee", "asset", "description", "quantity", "unit_cost", "revised_quantity_snapshot", "revised_cost_snapshot", "remaining_quantity", "remaining_budget", "source_warehouse", "reference_document", "remarks"],
             "line_title": "Actualized Resources",
             "total_fields": [("Budget", "budget_cost"), ("Actual", "total_actual_amount"), ("Variance", "variance_amount")],
-            "editable_statuses": ["draft", "rejected"], "actions": APPROVAL_WORKFLOW,
+            "editable_statuses": ["draft", "rejected"], "actions": APPROVAL_WORKFLOW.copy(),
         },
         "construction-timesheets": {
             "line_model": construction_models.ConstructionTimesheetLine,
@@ -1873,7 +1864,7 @@ DOCUMENT_CONFIG.update(
             "header_fields": CONSTRUCTION_ENTITY_CONFIG["construction-timesheets"]["form_fields"],
             "line_fields": ["employee", "job_order", "work_date", "hours", "description"],
             "line_title": "Construction Time Logs", "total_fields": [],
-            "editable_statuses": ["draft", "rejected"], "actions": APPROVAL_WORKFLOW,
+            "editable_statuses": ["draft", "rejected"], "actions": APPROVAL_WORKFLOW.copy(),
         },
         "construction-progressive-claims": {
             "line_model": construction_models.ConstructionProgressiveClaimLine,
@@ -1892,9 +1883,9 @@ DOCUMENT_CONFIG.update(
             "line_model": construction_models.ConstructionMaterialDemandLine,
             "line_relation": "lines",
             "header_fields": CONSTRUCTION_ENTITY_CONFIG["construction-material-demands"]["form_fields"],
-            "line_fields": ["product", "description", "requested_quantity", "allocated_quantity", "delivered_quantity"],
+            "line_fields": ["product", "cost_sheet_resource", "description", "requested_quantity", "allocated_quantity", "delivered_quantity"],
             "line_title": "Material Demand Lines", "total_fields": [],
-            "editable_statuses": ["draft", "rejected"], "actions": APPROVAL_WORKFLOW,
+            "editable_statuses": ["draft", "rejected"], "actions": APPROVAL_WORKFLOW.copy(),
         },
         "construction-account-settings": {
             "line_model": construction_models.ConstructionProjectAccountSettingsLine,
@@ -1934,6 +1925,35 @@ DOCUMENT_CONFIG.update(
     }
 )
 
+DOCUMENT_CONFIG["construction-upas"] = {
+    "line_model": construction_models.ConstructionUPALine,
+    "line_relation": "lines",
+    "header_fields": CONSTRUCTION_ENTITY_CONFIG["construction-upas"]["form_fields"],
+    "line_fields": ["sequence", "cost_category", "input_type", "product", "job_position", "vendor", "work_package", "description", "ownership", "pm_type", "shift_master", "effective_days", "planned_manpower", "labour_hours_per_day", "quantity", "unit", "unit_rate", "notes"],
+    "line_title": "UPA Resource Lines",
+    "has_pdf": False,
+    "total_fields": [("Amount", "amount")],
+    "editable_statuses": ["draft"],
+    "actions": {
+        "activate": {"label": "Activate", "from": ["draft"], "to": "active", "primary": True, "service_controls_state": True},
+        "archive": {"label": "Archive", "from": ["active"], "to": "archived", "service_controls_state": True},
+        "duplicate": {"label": "Duplicate as Draft", "from": ["active", "archived"], "to": "draft", "primary": True, "service_controls_state": True, "redirect_to_result": True},
+    },
+}
+DOCUMENT_CONFIG["construction-labour-cost-rates"] = {
+    "line_model": construction_models.ConstructionLabourCostRateHistory,
+    "line_relation": "history",
+    "header_fields": CONSTRUCTION_ENTITY_CONFIG["construction-labour-cost-rates"]["form_fields"],
+    "line_fields": ["previous_rate", "new_rate", "effective_date", "reason"],
+    "line_title": "Rate Adjustment History",
+    "has_pdf": False,
+    "total_fields": [("Estimated Cost", "total_est_cost")],
+    "editable_statuses": ["draft"],
+    "actions": {
+        "archive": {"label": "Archive", "from": ["cost_sheet", "manual", "override", "locked"], "to": "archived", "primary": True},
+    },
+    "workflow_field": "rate_source",
+}
 DOCUMENT_CONFIG["construction-contracts"]["actions"]["create-dp-invoices"] = {
     "label": "Create DP Invoices", "from": ["draft"], "to": "draft", "preserve_status": True,
 }
@@ -1946,12 +1966,231 @@ DOCUMENT_CONFIG["construction-contracts"]["actions"]["release-retention-2"] = {
 DOCUMENT_CONFIG["construction-boqs"]["actions"]["recompute"] = {
     "label": "Recompute Commercials", "from": ["draft", "review", "revised"], "to": "draft", "preserve_status": True,
 }
+DOCUMENT_CONFIG["construction-boqs"]["actions"].update(
+    {
+        # HMX names these transitions action_in_progress/action_complete.
+        # The legacy review/approve actions remain available for old records.
+        "in-progress": {
+            "label": "Move to In Progress",
+            "from": ["draft", "revised"],
+            "to": "in_progress",
+            "primary": True,
+            "service_controls_state": True,
+        },
+        "complete": {
+            "label": "Complete BOQ",
+            "from": ["in_progress", "review"],
+            "to": "complete",
+            "primary": True,
+            "service_controls_state": True,
+        },
+        "amend": {
+            "label": "Create BOQ Amendment",
+            "from": ["in_progress", "complete", "review", "approved", "revised"],
+            "to": "draft",
+            "primary": True,
+            "service_controls_state": True,
+            "redirect_to_result": True,
+        },
+    }
+)
 DOCUMENT_CONFIG["construction-cost-sheets"]["actions"].update(
     {
         "load-boq": {"label": "Load BOQ", "from": ["draft"], "to": "draft", "primary": True, "preserve_status": True},
         "recompute": {"label": "Recompute", "from": ["draft", "rejected"], "to": "draft", "preserve_status": True},
+        # HMX Cost Sheet lifecycle: draft -> in_progress -> completed.
+        "in-progress": {
+            "label": "Move to In Progress",
+            "from": ["draft"],
+            "to": "in_progress",
+            "primary": True,
+            "service_controls_state": True,
+        },
+        "complete": {
+            "label": "Complete Cost Sheet",
+            "from": ["in_progress"],
+            "to": "completed",
+            "primary": True,
+            "service_controls_state": True,
+        },
+        "generate-job-orders": {
+            "label": "Generate Job Orders",
+            "from": ["in_progress"],
+            "to": "in_progress",
+            "primary": True,
+            "preserve_status": True,
+            "handler": generate_job_orders_action,
+            "request_list_fields": {
+                "selected_item_ids": "selected_item_ids",
+                "quantity_rows": "job_order_row",
+            },
+            "generate_job_order_dialog": True,
+        },
     }
 )
+DOCUMENT_CONFIG["construction-job-orders"]["actions"].update(
+    {
+        # HMX uses action_confirm rather than the local planning-only alias.
+        "confirm": {
+            "label": "Confirm Job Order",
+            "from": ["draft"],
+            "to": "in_progress",
+            "primary": True,
+            "handler": confirm_job_order_action,
+            "request_fields": {"actual_start_date": "actual_start_date"},
+            "start_date_dialog": True,
+        },
+        "complete": {
+            "label": "Complete Job Order",
+            "from": ["in_progress"],
+            "to": "complete",
+            "primary": True,
+            "handler": complete_job_order_action,
+            "request_fields": {"actual_end_date": "actual_end_date", "completion_note": "completion_note"},
+            "completion_dialog": True,
+        },
+        "force-complete": {
+            "label": "Force Complete Job Order",
+            "from": ["in_progress"],
+            "to": "complete",
+            "handler": force_complete_job_order_action,
+            "request_fields": {"actual_end_date": "actual_end_date", "completion_note": "completion_note"},
+            "completion_dialog": True,
+        },
+        "cancel": {
+            "label": "Cancel Job Order",
+            "from": ["draft", "planned", "in_progress", "on_hold"],
+            "to": "cancelled",
+            "service_controls_state": True,
+        },
+        "log-progress": {
+            "label": "Log Progress",
+            "from": ["planned", "in_progress"],
+            "to": "in_progress",
+            "handler": record_job_order_progress_action,
+            "request_fields": {
+                "entry_mode": "entry_mode",
+                "value": "value",
+                "log_date": "log_date",
+                "weather": "weather",
+                "notes": "progress_notes",
+            },
+            "request_file_fields": {"evidence": "evidence"},
+            "progress_dialog": True,
+            "primary": True,
+        },
+    }
+)
+DOCUMENT_CONFIG["construction-quantity-surveys"]["actions"].update(
+    {
+        "confirm": {
+            "label": "Confirm Quantity Survey",
+            "from": ["draft", "submitted"],
+            "to": "confirmed",
+            "primary": True,
+            "service_controls_state": True,
+        },
+        "cancel": {
+            "label": "Cancel Quantity Survey",
+            "from": ["draft", "submitted"],
+            "to": "cancelled",
+            "service_controls_state": True,
+        },
+    }
+)
+DOCUMENT_CONFIG["construction-resource-actualizations"]["actions"].update(
+    {
+        "approve": {
+            "label": "Approve Actualization",
+            "from": ["submitted"],
+            "to": "approved",
+            "primary": True,
+            "handler": approve_resource_actualization_action,
+            "request_fields": {"acknowledgement": "acknowledge_incomplete", "comments": "warning_comments"},
+            "acknowledgement_label": "I acknowledge the projected overutilization and want to continue.",
+        },
+        "validate": {
+            "label": "Validate",
+            "from": ["draft"],
+            "to": "validated",
+            "primary": True,
+            "handler": validate_resource_actualization_action,
+            "request_fields": {"acknowledgement": "acknowledge_incomplete", "comments": "warning_comments"},
+            "acknowledgement_label": "I acknowledge the projected overutilization and want to continue.",
+        },
+        "back-to-edit": {
+            "label": "Back to Edit",
+            "from": ["validated"],
+            "to": "draft",
+            "service_controls_state": True,
+        },
+        "confirm": {
+            "label": "Confirm Actualization",
+            "from": ["validated"],
+            "to": "confirmed",
+            "primary": True,
+            "handler": confirm_resource_actualization_action,
+            "request_fields": {"acknowledgement": "acknowledge_incomplete", "comments": "warning_comments"},
+            "acknowledgement_label": "I acknowledge the projected overutilization and want to continue.",
+        },
+        "submit": {
+            "label": "Submit for Approval",
+            "from": ["validated"],
+            "to": "submitted",
+            "primary": True,
+            "handler": submit_resource_actualization_action,
+            "request_fields": {"acknowledgement": "acknowledge_incomplete", "comments": "warning_comments"},
+            "acknowledgement_label": "I acknowledge the projected overutilization and want to continue.",
+        },
+    }
+)
+DOCUMENT_CONFIG["construction-budget-changes"]["actions"]["confirm"] = {
+    "label": "Confirm Budget Change",
+    "from": ["draft"],
+    "to": "confirmed",
+    "primary": True,
+    "service_controls_state": True,
+}
+DOCUMENT_CONFIG["construction-progressive-claims"]["actions"].update(
+    {
+        # HMX approval is approved -> confirmed; certified is retained as a
+        # legacy GS Shop status for already-issued claims.
+        "approve": {
+            "label": "Approve Claim",
+            "from": ["submitted"],
+            "to": "approved",
+            "primary": True,
+            "service_controls_state": True,
+        },
+        "confirm": {
+            "label": "Confirm Claim",
+            "from": ["approved"],
+            "to": "confirmed",
+            "primary": True,
+            "service_controls_state": True,
+        },
+        "invoice": {
+            "label": "Create Invoice",
+            "from": ["confirmed", "certified"],
+            "to": "invoiced",
+            "primary": True,
+            "service_controls_state": True,
+        },
+        "cancel": {
+            "label": "Cancel Claim",
+            "from": ["draft", "submitted", "approved", "confirmed", "certified"],
+            "to": "cancelled",
+            "service_controls_state": True,
+        },
+    }
+)
+DOCUMENT_CONFIG["construction-contracts"]["actions"]["close"] = {
+    "label": "Close Contract",
+    "from": ["active"],
+    "to": "completed",
+    "primary": True,
+    "service_controls_state": True,
+}
 DOCUMENT_CONFIG["construction-quantity-surveys"]["actions"]["refresh"] = {
     "label": "Refresh from Job Orders", "from": ["draft", "rejected"], "to": "draft", "preserve_status": True,
 }
@@ -1960,6 +2199,19 @@ DOCUMENT_CONFIG["construction-progressive-claims"]["actions"]["recompute"] = {
 }
 DOCUMENT_CONFIG["construction-material-demands"]["actions"]["create-purchase-request"] = {
     "label": "Create Purchase Request", "from": ["approved"], "to": "approved", "primary": True, "preserve_status": True,
+}
+DOCUMENT_CONFIG["construction-material-demands"]["actions"]["create-transfer"] = {
+    "label": "Prepare Site Transfer", "from": ["approved"], "to": "approved", "primary": True,
+    "preserve_status": True,
+    "handler": create_construction_inventory_transfer_from_demand_action,
+    "request_fields": {"source_warehouse_id": "source_warehouse_id"},
+    "source_warehouse_dialog": True,
+}
+DOCUMENT_CONFIG["construction-material-demands"]["context_builder"] = construction_material_demand_context
+DOCUMENT_CONFIG["construction-inventory-transfers"]["actions"]["create-backorder"] = {
+    "label": "Prepare Backorder", "from": ["done"], "to": "done", "preserve_status": True,
+    "primary": True,
+    "handler": create_construction_inventory_transfer_backorder_action,
 }
 for entity_name, entity_definition in ENTITY_CONFIG.items():
     module_document = entity_definition.get("document")
@@ -2369,7 +2621,16 @@ def _display_value(obj, field_name):
 def _form_class(config):
     if "form" in config:
         return config["form"]
-    return modelform_factory(config["model"], form=StyledModelForm, fields=config["form_fields"])
+    return modelform_factory(
+        config["model"],
+        form=StyledModelForm,
+        fields=_editable_model_fields(config["model"], config["form_fields"]),
+    )
+
+
+def _editable_model_fields(model, field_names):
+    fields = {field.name: field for field in model._meta.get_fields() if hasattr(field, "editable")}
+    return [name for name in field_names if fields.get(name) is not None and fields[name].editable]
 
 
 RELATION_DISPLAY_FIELD_NAMES = (
@@ -2554,6 +2815,43 @@ def entity_attachment(request, entity, pk):
     return handler(instance)
 
 
+@require_GET
+@login_required
+def construction_cost_sheet_attachment_download(request, pk):
+    """Download a Cost Sheet attachment through the parent document scope."""
+    attachment = get_object_or_404(
+        construction_models.ConstructionCostSheetAttachment.objects.select_related(
+            "cost_sheet",
+            "cost_sheet_item__cost_sheet",
+            "cost_sheet_resource__cost_sheet_item__cost_sheet",
+        ),
+        pk=pk,
+    )
+    owner = attachment.owner_cost_sheet()
+    if owner is None or not _can(request.user, "view", construction_models.ConstructionCostSheet, "construction-cost-sheets"):
+        raise Http404("Attachment not found.")
+    scoped_owner = _scope_queryset(
+        request.user,
+        "construction-cost-sheets",
+        construction_models.ConstructionCostSheet.objects.filter(pk=owner.pk),
+    ).first()
+    if scoped_owner is None:
+        raise Http404("Attachment not found.")
+    if not attachment.file or not attachment.file.name:
+        raise Http404("Attachment not found.")
+    try:
+        attachment.file.open("rb")
+    except (FileNotFoundError, OSError) as error:
+        raise Http404("Attachment not found.") from error
+    response = FileResponse(
+        attachment.file,
+        content_type=attachment.mime_type or mimetypes.guess_type(attachment.name)[0] or "application/octet-stream",
+    )
+    response["Content-Disposition"] = content_disposition_header(True, attachment.name)
+    response["X-Content-Type-Options"] = "nosniff"
+    return response
+
+
 def _build_document_tabs(document, form, line_sections, instance, user):
     tabs = []
     tabbed_field_names = set()
@@ -2635,7 +2933,11 @@ def _document_context(request, entity, config, instance=None, mode="Create"):
         SaleOrderDocumentForm if entity == "sales" else
         document.get("header_form")
         or config.get("form")
-        or modelform_factory(model, form=StyledModelForm, fields=document["header_fields"])
+            or modelform_factory(
+                model,
+                form=StyledModelForm,
+                fields=_editable_model_fields(model, document["header_fields"]),
+            )
     )
     form = header_form_class(request.POST or None, request.FILES or None, instance=instance)
     section_definitions = document.get("line_sections") or [{
@@ -2700,7 +3002,7 @@ def _document_context(request, entity, config, instance=None, mode="Create"):
             section["line_model"],
             form=line_form_class,
             formset=formset_base_class,
-            fields=section["line_fields"],
+            fields=_editable_model_fields(section["line_model"], section["line_fields"]),
             extra=section.get("extra", 1),
             can_delete=True,
             fk_name=section.get("fk_name"),
@@ -3314,6 +3616,22 @@ def entity_list(request, entity):
         )
     queryset = _scope_queryset(request.user, entity, model.objects.all())
     queryset = _apply_self_service_scope(request, config, model, queryset)
+    if entity == "sales":
+        sales_view = request.GET.get("sales_view", "").strip()
+        if sales_view == "quotations":
+            config = {**config, "title": "Quotations", "singular": "Quotation"}
+            queryset = queryset.filter(
+                status__in=(
+                    SaleOrder.Status.DRAFT,
+                    SaleOrder.Status.SENT,
+                    SaleOrder.Status.TO_APPROVE,
+                    SaleOrder.Status.EXPIRED,
+                    SaleOrder.Status.REJECTED,
+                )
+            )
+        elif sales_view == "orders":
+            config = {**config, "title": "Sales Orders", "singular": "Sales Order", "creatable": False}
+            queryset = queryset.filter(status__in=(SaleOrder.Status.SALE, SaleOrder.Status.CLOSED))
     exact_filters = dict(config.get("list_exact_filters", {}))
     try:
         status_field = model._meta.get_field("status")
@@ -3792,7 +4110,9 @@ def entity_edit(request, entity, pk):
         )
     if entity in {"cash-advances", "expenses"} and request.method == "POST":
         with transaction.atomic():
-            instance = get_object_or_404(scoped_queryset.select_for_update(), pk=pk)
+            # Expense/Cash Advance querysets may carry nullable select_related
+            # joins. Lock only the document row, not nullable joined tables.
+            instance = get_object_or_404(scoped_queryset.select_for_update(of=("self",)), pk=pk)
             context, response = _document_context(request, entity, config, instance=instance, mode="Edit")
             if response:
                 return response
@@ -4253,6 +4573,9 @@ def rental_line_delete(request, pk):
 @login_required
 def document_action(request, entity, pk, action):
     config = _config(entity)
+    # Add-on actions are registered during AppConfig.ready(); refresh here as
+    # well as in document rendering so a visible extension is executable.
+    apply_document_extensions(DOCUMENT_CONFIG)
 
     def return_to_record():
         next_url = request.POST.get("next", "").strip()
@@ -4268,6 +4591,15 @@ def document_action(request, entity, pk, action):
     if unavailable:
         return unavailable
     document = DOCUMENT_CONFIG.get(entity)
+    # Some entities expose both a line-oriented document editor and a
+    # module-owned workflow. Route module workflow actions through the entity
+    # workflow branch; the document branch is only for actions it owns.
+    if (
+        document is not None
+        and action not in document.get("actions", {})
+        and action in config.get("workflow", {})
+    ):
+        document = None
     if document is None:
         workflow = config.get("workflow", {})
         definition = workflow.get(action)
@@ -4474,6 +4806,12 @@ def document_action(request, entity, pk, action):
                             argument: request.POST.get(field_name)
                             for argument, field_name in definition.get("request_fields", {}).items()
                         }
+                        request_kwargs.update(
+                            {
+                                argument: request.POST.getlist(field_name)
+                                for argument, field_name in definition.get("request_list_fields", {}).items()
+                            }
+                        )
                         request_kwargs.update(
                             {
                                 argument: request.FILES.get(field_name)
@@ -4761,7 +5099,23 @@ def document_action(request, entity, pk, action):
             target_status = getattr(instance, workflow_field)
         elif definition.get("handler") is not None:
             try:
-                instance = definition["handler"](instance, request.user)
+                request_kwargs = {
+                    argument: request.POST.get(field_name)
+                    for argument, field_name in definition.get("request_fields", {}).items()
+                }
+                request_kwargs.update(
+                    {
+                        argument: request.POST.getlist(field_name)
+                        for argument, field_name in definition.get("request_list_fields", {}).items()
+                    }
+                )
+                request_kwargs.update(
+                    {
+                        argument: request.FILES.get(field_name)
+                        for argument, field_name in definition.get("request_file_fields", {}).items()
+                    }
+                )
+                instance = definition["handler"](instance, request.user, **request_kwargs)
             except ValidationError as exc:
                 messages.error(request, "; ".join(exc.messages))
                 return redirect("entity_edit", entity=entity, pk=pk)
@@ -4773,7 +5127,7 @@ def document_action(request, entity, pk, action):
                 messages.error(request, "; ".join(exc.messages))
                 return redirect("entity_edit", entity=entity, pk=pk)
             target_status = getattr(instance, workflow_field)
-        elif definition.get("service_controls_state"):
+        elif definition.get("service_controls_state") and model._meta.app_label != "gsshop_construction":
             try:
                 if entity in {
                     "purchases",
@@ -4863,6 +5217,9 @@ def document_action(request, entity, pk, action):
             instance = handled
             setattr(instance, workflow_field, target_status)
             instance.save(update_fields=[workflow_field, "updated_at"])
+            if definition.get("redirect_to_result") and instance.pk != pk:
+                messages.success(request, f"{config['singular']} revision {instance.number} created as Draft.")
+                return redirect("entity_edit", entity=entity, pk=instance.pk)
         else:
             instance.save(update_fields=update_fields)
         action_audit_logger = document.get("action_audit_logger")
@@ -4877,6 +5234,18 @@ def document_action(request, entity, pk, action):
                 request.user,
                 previous_status,
             )
+        try:
+            run_after_workflow_hooks(instance, action, request.user)
+        except ValidationError as exc:
+            messages.error(request, "; ".join(exc.messages))
+            transaction.set_rollback(True)
+            return redirect("entity_edit", entity=entity, pk=pk)
+    created_transfer_id = getattr(instance, "_created_inventory_transfer_id", None)
+    if created_transfer_id and entity in {"construction-material-demands", "construction-inventory-transfers"}:
+        created_line_count = getattr(instance, "_created_inventory_transfer_line_count", 0)
+        if created_line_count:
+            messages.success(request, f"Construction inventory transfer prepared with {created_line_count} line(s).")
+        return redirect("entity_edit", entity="construction-inventory-transfers", pk=created_transfer_id)
     display_method = getattr(instance, f"get_{workflow_field}_display", None)
     display_status = display_method() if display_method else str(getattr(instance, workflow_field, target_status)).replace("_", " ").title()
     messages.success(request, f"{config['singular']} moved to {display_status}.")
